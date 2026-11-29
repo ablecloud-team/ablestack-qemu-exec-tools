@@ -193,7 +193,7 @@ v2k_shell_quote_args() {
 v2k_cmd_run_foreground() {
   v2k_run_defaults
 
-  local shutdown="${V2K_RUN_DEFAULT_SHUTDOWN}"
+  local shutdown="${V2K_RUN_DEFAULT_SHUTDOWN}" shutdown_explicit=0 keep_source_power=0
   local kvm_vm_policy="${V2K_RUN_DEFAULT_KVM_POLICY}"
   local incr_interval="${V2K_RUN_DEFAULT_INCR_INTERVAL}"
   local max_incr="${V2K_RUN_DEFAULT_MAX_INCR}"
@@ -239,7 +239,8 @@ v2k_cmd_run_foreground() {
       --cred-file) cred_file_in="${2:-}"; shift 2;;
       --vddk-cred-file) vddk_cred_file_in="${2:-}"; shift 2;;
       --compat-profile) compat_profile="${2:-}"; shift 2;;
-      --shutdown) shutdown="${2:-}"; shift 2;;
+      --shutdown) shutdown="${2:-}"; shutdown_explicit=1; shift 2;;
+      --keep-source-vm-running) keep_source_power=1; shift;;
       --kvm-vm-policy) kvm_vm_policy="${2:-}"; shift 2;;
       --register-only) register_only=1; shift;;
       --incr-interval) incr_interval="${2:-}"; shift 2;;
@@ -493,6 +494,17 @@ v2k_cmd_run_foreground() {
     echo 'The existing V2K task uses a different guest configuration mode.' >&2
     return 44
   fi
+  if [[ "$have_manifest" == 1 ]] && v2k_registration_keep_source_power "$V2K_MANIFEST"; then
+    keep_source_power=1
+  elif [[ "$keep_source_power" == 1 && "$have_manifest" == 1 ]]; then
+    echo 'The existing V2K task uses a different VMware source power policy.' >&2
+    return 44
+  fi
+  if [[ "$keep_source_power" == 1 ]] && { [[ "$register_only" != 1 || "$shutdown_explicit" == 1 ]] ||
+      printf '%s\n' "${cutover_extra[@]}" | grep -Fxq -- '--shutdown'; }; then
+    echo 'Keeping VMware source power requires registration only and cannot use a shutdown override.' >&2
+    return 44
+  fi
   if [[ "$register_only" == 1 ]]; then
     if [[ "$target_provider" != ablestack-cloud && "$have_manifest" == 0 ]] ||
        [[ "${V2K_GUEST_CONFIG_POLICY:-off}" != off ]] ||
@@ -512,7 +524,8 @@ v2k_cmd_run_foreground() {
   fi
 
   local final_copy_reentry=0
-  if [[ "$have_manifest" == 1 ]] && v2k_guest_config_source_copy_frozen "$V2K_MANIFEST"; then
+  if [[ "$have_manifest" == 1 ]] && { v2k_guest_config_source_copy_frozen "$V2K_MANIFEST" ||
+      v2k_registration_snapshot_started "$V2K_MANIFEST"; }; then
     final_copy_reentry=1; skip_init=1; skip_cbt=1; skip_base=1
     [[ "$split" != phase1 ]] || { echo 'FINAL_COPY_FROZEN: resume full or phase2' >&2; return 44; }
   fi
@@ -563,6 +576,9 @@ v2k_cmd_run_foreground() {
     v2k_cmd_init "${init_args[@]}" || return $?
     if [[ "$register_only" == 1 ]]; then
       v2k_manifest_runtime_set "$V2K_MANIFEST" ".target.guest_config_completion" '"registration_only"' || return $?
+      if [[ "$keep_source_power" == 1 ]]; then
+        v2k_manifest_runtime_set "$V2K_MANIFEST" ".source.power_policy" '"keep"' || return $?
+      fi
     fi
   fi
 
@@ -685,7 +701,10 @@ v2k_cmd_run_foreground() {
     is_windows=1
   fi
 
-  local -a cutover_args=(--shutdown "${shutdown}")
+  local -a cutover_args=()
+  if [[ "$keep_source_power" == 0 ]]; then
+    cutover_args+=(--shutdown "$shutdown")
+  fi
   if [[ "$register_only" == 1 ]]; then
     cutover_policy_explicit=1
     cutover_args+=(--define-only --apply)

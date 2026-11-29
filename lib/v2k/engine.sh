@@ -3827,12 +3827,46 @@ v2k_libvirt_redefine_with_bootstrap_fallback() {
   v2k_target_define_libvirt "${xml_path}"
 }
 
+# Save the requested name before asking vCenter to create the snapshot. If
+# the response is lost, a retry can find the same snapshot and pin its MoRef.
+v2k_keep_source_final_snapshot() {
+  local manifest="$1" name ref expected power_state
+  name="$(jq -r '.runtime.keep_source_snapshot.name // empty' "$manifest")"
+  expected="$(jq -r '.runtime.keep_source_snapshot.ref // empty' "$manifest")"
+  if [[ -z "$name" ]]; then
+    power_state="$(v2k_vmware_vm_power_state "$manifest")"
+    case "$power_state" in
+      poweredOn|poweredOff|on|off) ;;
+      *) echo 'Cannot observe the VMware source power state before taking its disk snapshot.' >&2; return 60;;
+    esac
+    name="migr-final-$(date +%Y%m%d-%H%M%S-%N)"
+    v2k_manifest_runtime_set "$manifest" '.runtime.keep_source_snapshot' \
+      "$(jq -nc --arg name "$name" --arg power "$power_state" '{name:$name,source_power_state:$power}')" || return $?
+    v2k_event INFO cutover '' keep_vmware_source_power "$(jq -nc --arg power "$power_state" '{state:$power}')"
+  fi
+  ref="$(v2k_vmware_snapshot_moref_by_name "$manifest" "$name")" || return $?
+  if [[ -n "$expected" ]]; then
+    if [[ "$ref" == "$expected" ]]; then return 0; fi
+    echo 'The recorded VMware source snapshot was removed or replaced.' >&2
+    return 60
+  fi
+  if [[ -z "$ref" ]]; then
+    v2k_vmware_snapshot_create "$manifest" final "$name" || return $?
+    ref="$(v2k_vmware_snapshot_moref_by_name "$manifest" "$name")" || return $?
+  fi
+  if [[ -z "$ref" || "$ref" == null ]]; then
+    echo 'Could not resolve the VMware source disk snapshot for registration.' >&2
+    return 60
+  fi
+  v2k_manifest_record_keep_source_snapshot "$manifest" "$name" "$ref"
+}
+
 v2k_cmd_cutover() {
   v2k_require_manifest
   migration_disk_cache_configure v2k "${V2K_MANIFEST}" || return $?
   v2k_load_runtime_flags_from_manifest
   v2k_restore_runtime_env_from_workdir
-  local shutdown="guest" define_only=0 apply_define=0 start_vm=0
+  local shutdown="guest" shutdown_explicit=0 define_only=0 apply_define=0 start_vm=0
   local target_provider="" target_provider_arg_set=0
   local cloud_endpoint="" cloud_api_key="" cloud_secret_key="" cloud_cred_file=""
   local cloud_zone_id="" cloud_service_offering_id="" cloud_network_ids="" cloud_storage_id=""
@@ -3862,7 +3896,7 @@ v2k_cmd_cutover() {
       --guest-config-timeout) v2k_guest_config_timeout_validate "${2:-}" || return $?; export V2K_GUEST_CONFIG_TIMEOUT="$2"; shift 2;;
       --source-guest-user) export V2K_SOURCE_GUEST_USER="${2:-}"; shift 2;;
       --source-guest-password-fd) [[ "${2:-}" =~ ^[0-9]+$ ]] || return 44; export V2K_SOURCE_GUEST_PASSWORD_FD="$2"; shift 2;;
-      --shutdown) shutdown="${2:-}"; shift 2;;
+      --shutdown) shutdown="${2:-}"; shutdown_explicit=1; shift 2;;
       --shutdown-force) shutdown_force=1; shift 1;;
       --shutdown-timeout) shutdown_timeout="${2:-}"; shift 2;;
       --define-only) define_only=1; shift 1;;
@@ -3951,6 +3985,18 @@ v2k_cmd_cutover() {
   if v2k_guest_config_registration_only "$V2K_MANIFEST" && [[ "$start_vm" == 1 ]]; then
     echo 'Mold registration only cannot start the target VM.' >&2
     return 44
+  fi
+
+  case "$shutdown" in
+    manual|guest|poweroff) ;;
+    *) echo 'Unknown VMware source shutdown policy.' >&2; return 44;;
+  esac
+  if v2k_registration_keep_source_power "$V2K_MANIFEST"; then
+    if [[ "$shutdown_explicit" == 1 ]]; then
+      echo 'The stored VMware source power policy cannot be changed to shutdown.' >&2
+      return 44
+    fi
+    shutdown=keep-source
   fi
 
   # Once import has been attempted, reconcile only through Mold APIs.
@@ -4087,7 +4133,8 @@ v2k_cmd_cutover() {
     fi
   fi
 
-  if ! v2k_guest_config_source_copy_frozen "$V2K_MANIFEST"; then
+  if ! v2k_guest_config_source_copy_frozen "$V2K_MANIFEST" &&
+     ! v2k_registration_copy_frozen "$V2K_MANIFEST"; then
   v2k_guest_config_preflight_manifest "$V2K_MANIFEST" "$cloud_endpoint" "$cloud_api_key" "$cloud_secret_key" "$cloud_cred_file" || return $?
   v2k_guest_config_collect "$V2K_MANIFEST" || return $?
   v2k_guest_config_preflight_manifest "$V2K_MANIFEST" "${cloud_endpoint:-}" "${cloud_api_key:-}" "${cloud_secret_key:-}" "${cloud_cred_file:-}" || return $?
@@ -4095,7 +4142,8 @@ v2k_cmd_cutover() {
   v2k_event INFO "cutover" "" "phase_start" "{\"shutdown\":\"${shutdown}\"}"
 
   local _ts _rc
-  case "${shutdown}" in
+  case "$shutdown" in
+    keep-source) ;;
     manual)
       echo "Cutover requires VM to be shutdown on VMware side. Confirm shutdown before proceeding." >&2
       ;;
@@ -4133,17 +4181,23 @@ v2k_cmd_cutover() {
   # final snapshot (observable)
   # ---------------------------
   local name="migr-final-$(date +%Y%m%d-%H%M%S)"
-  _ts="$(v2k_now_ms)"
-  v2k_step_start "cutover" "final_snapshot" "{\"name\":\"${name}\"}"
-  if v2k_vmware_snapshot_create "${V2K_MANIFEST}" "final" "${name}"; then
-    v2k_manifest_snapshot_set "${V2K_MANIFEST}" "final" "${name}"
-    # status visibility: record snapshot completion under cutover flow
-    v2k_manifest_phase_done "${V2K_MANIFEST}" "final_snapshot" || true
-    v2k_step_done "cutover" "final_snapshot" "${_ts}" 0 "{\"name\":\"${name}\"}"
+  if [[ "$shutdown" == keep-source ]]; then
+    v2k_keep_source_final_snapshot "$V2K_MANIFEST" || return $?
+    name="$(jq -r '.runtime.keep_source_snapshot.name' "$V2K_MANIFEST")"
+    v2k_manifest_phase_done "$V2K_MANIFEST" final_snapshot || return $?
   else
-    v2k_step_fail "cutover" "final_snapshot" "${_ts}" 60 "{\"name\":\"${name}\"}"
-    echo "Final snapshot failed." >&2
-    exit 60
+    _ts="$(v2k_now_ms)"
+    v2k_step_start "cutover" "final_snapshot" "{\"name\":\"${name}\"}"
+    if v2k_vmware_snapshot_create "${V2K_MANIFEST}" "final" "${name}"; then
+      v2k_manifest_snapshot_set "${V2K_MANIFEST}" "final" "${name}"
+      # status visibility: record snapshot completion under cutover flow
+      v2k_manifest_phase_done "${V2K_MANIFEST}" "final_snapshot" || true
+      v2k_step_done "cutover" "final_snapshot" "${_ts}" 0 "{\"name\":\"${name}\"}"
+    else
+      v2k_step_fail "cutover" "final_snapshot" "${_ts}" 60 "{\"name\":\"${name}\"}"
+      echo "Final snapshot failed." >&2
+      exit 60
+    fi
   fi
 
   # ---------------------------
@@ -4152,7 +4206,7 @@ v2k_cmd_cutover() {
   _ts="$(v2k_now_ms)"
   v2k_step_start "cutover" "final_sync" "{\"jobs\":1,\"coalesce_gap\":$((64*1024)),\"chunk\":$((4*1024*1024))}"
   if v2k_transfer_patch_all "${V2K_MANIFEST}" "final" 1 $((64*1024)) $((4*1024*1024)); then
-    v2k_manifest_phase_done "${V2K_MANIFEST}" "final_sync" || true
+    v2k_manifest_phase_done "$V2K_MANIFEST" final_sync || return $?
     v2k_step_done "cutover" "final_sync" "${_ts}" 0 "{}"
   else
     _rc=$?

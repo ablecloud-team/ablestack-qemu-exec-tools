@@ -124,6 +124,14 @@ v2k_transfer_patch_all() {
     exit 30
   }
 
+  if [[ "$which" == final ]] && v2k_registration_keep_source_power "$manifest" &&
+     ! jq -e --arg name "$snap_name" --arg ref "$snap_moref" '
+        .runtime.keep_source_snapshot == (.runtime.keep_source_snapshot | .name=$name | .ref=$ref)
+      ' "$manifest" >/dev/null; then
+    echo 'The VMware source snapshot no longer matches the recorded final copy point.' >&2
+    return 30
+  fi
+
   v2k_require_patch_deps
 
   # Optional: aggressively cleanup leftover processes from the same run-id
@@ -133,7 +141,7 @@ v2k_transfer_patch_all() {
 
   local i
   for ((i=0;i<count;i++)); do
-    v2k_transfer_patch_one "${manifest}" "${which}" "${i}" "${server}" "${thumbprint}" "${vm_moref}" "${snap_name}" "${snap_moref}" "${coalesce_gap}" "${chunk}" "${passfile}"
+    v2k_transfer_patch_one "$manifest" "$which" "$i" "$server" "$thumbprint" "$vm_moref" "$snap_name" "$snap_moref" "$coalesce_gap" "$chunk" "$passfile" || return $?
   done
 }
 

@@ -630,7 +630,11 @@ v2k_vmware_snapshot_create() {
   local vm
   vm="$(jq -r '.source.vm.name' "${manifest}")"
   v2k_event INFO "snapshot.${which}" "" "snapshot_create_start" "{\"name\":$(v2k_json_s "${name}")}"
-  v2k_govc snapshot.create -vm "${vm}" -m=false -q=true "${name}" >/dev/null
+  local quiesce=true
+  if v2k_registration_keep_source_power "$manifest"; then
+    quiesce=false
+  fi
+  v2k_govc snapshot.create -vm "$vm" -m=false "-q=$quiesce" "$name" >/dev/null || return $?
   v2k_event INFO "snapshot.${which}" "" "snapshot_create_done" "{\"name\":$(v2k_json_s "${name}")}"
 }
 

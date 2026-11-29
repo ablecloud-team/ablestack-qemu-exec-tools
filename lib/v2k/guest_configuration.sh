@@ -174,6 +174,21 @@ v2k_guest_config_wizard() {
   [[ -n "${V2K_SOURCE_GUEST_USER:-}" && -n "${V2K_SOURCE_GUEST_PASSWORD:-}" ]] || { echo 'SOURCE_CONFIG_REQUIRED: supply runtime guest credentials or --guest-config-map-json' >&2; return 44; }
 }
 
+v2k_registration_keep_source_power() {
+  v2k_guest_config_registration_only "$1" &&
+    jq -e '.source.power_policy == "keep"' "$1" >/dev/null
+}
+
+v2k_registration_snapshot_started() {
+  v2k_registration_keep_source_power "$1" &&
+    jq -e '(.runtime.keep_source_snapshot.name // "") != ""' "$1" >/dev/null
+}
+
+v2k_registration_copy_frozen() {
+  v2k_registration_keep_source_power "$1" &&
+    jq -e '.phases.final_sync.done == true and (.runtime.keep_source_snapshot.ref // "") != ""' "$1" >/dev/null
+}
+
 v2k_guest_config_source_copy_frozen() {
   jq -e '.target.provider=="ablestack-cloud" and .target.guest_config_policy=="preserve" and .phases.final_sync.done==true and (.source.guest_configuration.capture_id|length)>0' "$1" >/dev/null
 }
