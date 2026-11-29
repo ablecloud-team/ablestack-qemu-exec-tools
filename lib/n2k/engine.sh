@@ -1185,7 +1185,7 @@ n2k_cmd_run() {
   local wait_seconds="180" retention_seconds
   retention_seconds="$(n2k_default_retention_seconds)"
   local snapshot_type="CRASH_CONSISTENT"
-  local shutdown="manual" cutover_policy="define-only" cutover_args_str=""
+  local shutdown="manual" cutover_policy="define-only" cutover_args_str="" register_only=false
   local shutdown_timeout_sec="${N2K_RUN_DEFAULT_SHUTDOWN_TIMEOUT_SEC:-300}"
   local shutdown_poll_sec="${N2K_RUN_DEFAULT_SHUTDOWN_POLL_SEC:-5}"
   local skip_plan=0 allow_experimental=false probe_legacy=false
@@ -1254,6 +1254,7 @@ n2k_cmd_run() {
       --nfs-mount-root) nfs_mount_root="${2:-}"; shift 2 ;;
       --deadline-sec) deadline_sec="${2:-}"; shift 2 ;;
       --max-incr-phase2) max_incr_phase2="${2:-}"; shift 2 ;;
+      --mold-register-only) register_only=true; shift ;;
       --max-final-bytes) max_final_bytes="${2:-}"; shift 2 ;;
       --wait-seconds) wait_seconds="${2:-}"; shift 2 ;;
       --retention-seconds) retention_seconds="${2:-}"; shift 2 ;;
@@ -1341,12 +1342,27 @@ n2k_cmd_run() {
   username="${username:-${NUTANIX_USERNAME:-${N2K_PC_USERNAME:-}}}"
   password="${password:-${NUTANIX_PASSWORD:-${N2K_PC_PASSWORD:-}}}"
 
+  if [[ "$register_only" == true ]]; then
+    [[ "$target_provider" == ablestack-cloud && "$cutover_policy" == apply && -z "$cutover_args_str"
+        && ( "$shutdown" == guest || "$shutdown" == none ) ]] ||
+      n2k_die "--mold-register-only requires the Mold target, --apply and --shutdown guest|none"
+    export N2K_GUEST_CONFIG_POLICY=off
+  fi
+
   local -a credential_args=(--insecure "${insecure}")
   [[ -n "${cred_file}" ]] && credential_args+=(--cred-file "${cred_file}")
   [[ -n "${username}" ]] && credential_args+=(--username "${username}")
   [[ -n "${password}" ]] && credential_args+=(--password "${password}")
 
   n2k_run_set_manifest_paths_from_workdir
+  if [[ -f "${N2K_MANIFEST:-}" ]]; then
+    if n2k_guest_config_registration_only "$N2K_MANIFEST"; then
+      [[ "$register_only" == true && "$shutdown" == "$(jq -r '.target.registration_shutdown' "$N2K_MANIFEST")" ]] ||
+        n2k_die "Mold registration mode and source shutdown policy are fixed for this workdir"
+    elif [[ "$register_only" == true ]]; then
+      n2k_die "Cannot change an existing migration to Mold registration only"
+    fi
+  fi
   if [[ -n "${N2K_MANIFEST:-}" && -f "${N2K_MANIFEST}" ]]; then
     target_storage="$(jq -r '.target.storage.type // "file"' "${N2K_MANIFEST}")"
     target_format="$(jq -r '.target.format // "qcow2"' "${N2K_MANIFEST}")"
@@ -1407,7 +1423,14 @@ n2k_cmd_run() {
     [[ -n "${cloud_display_name}" ]] && init_args+=(--cloud-display-name "${cloud_display_name}")
     [[ -n "${cloud_cpu_speed}" ]] && init_args+=(--cloud-cpu-speed "${cloud_cpu_speed}")
     init_args+=("${credential_args[@]}")
-    n2k_cmd_init "${init_args[@]}"
+    n2k_cmd_init "${init_args[@]}" || return $?
+    if [[ "$register_only" == true ]]; then
+      local registration_manifest
+      registration_manifest="$(mktemp "$N2K_MANIFEST.registration.XXXXXX")" || return $?
+      jq --arg shutdown "$shutdown" '.target += {
+        guest_config_policy:"off", guest_config_completion:"registration_only", registration_shutdown:$shutdown
+      }' "$N2K_MANIFEST" > "$registration_manifest" && mv -- "$registration_manifest" "$N2K_MANIFEST" || return $?
+    fi
   else
     n2k_require_manifest
   fi
@@ -1671,6 +1694,9 @@ n2k_cmd_run() {
   if ! n2k_run_manifest_phase_done "${N2K_MANIFEST}" "cutover" || { [[ "$target_provider" == ablestack-cloud ]] && n2k_cloud_handoff_started "$N2K_MANIFEST"; }; then
     n2k_event INFO "run" "" "step" '{"step":"cutover"}'
     n2k_cmd_cutover "${cutover_args[@]}"
+  fi
+  if [[ "$register_only" == true ]] && ! jq -e '.runtime.cloud.checkpoint.complete==true and .runtime.cloud.registration_only==true' "$N2K_MANIFEST" >/dev/null; then
+    n2k_die "Mold registration did not reach a verified stopped registration checkpoint"
   fi
   if jq -e '.runtime.cloud.inspection_required == true or .runtime.cloud.checkpoint.inspection_required == true' \
       "${N2K_MANIFEST}" >/dev/null 2>&1; then

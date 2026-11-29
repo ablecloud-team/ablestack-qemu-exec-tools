@@ -130,6 +130,29 @@ class Handoff(unittest.TestCase):
         self.assertFalse(manifest["runtime"]["cloud"]["checkpoint"]["complete"])
         self.assertNotIn("startVirtualMachine", [entry["api"] for entry in state["calls"]])
 
+    def test_n2k_register_only_completes_on_a_stopped_vm_and_reuses_it(self):
+        result, state, manifest = self.run_cutover("n2k", register_only=True, repeat=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cloud = manifest["runtime"]["cloud"]
+        self.assertTrue(cloud["checkpoint"]["complete"])
+        self.assertTrue(cloud["registration_only"])
+        self.assertEqual(cloud["registered_vm_state"], "Stopped")
+        self.assertTrue(cloud["validated"])
+        self.assertFalse(cloud["guest_configuration_verified"])
+        self.assertEqual(cloud["guest_configuration_status"], "SKIPPED")
+        self.assertEqual(state["vm"]["state"], "Stopped")
+        calls = [entry["api"] for entry in state["calls"]]
+        self.assertEqual(calls.count("deployVirtualMachineForVolume"), 1)
+        self.assertEqual(calls.count("importVolume"), 2)
+        self.assertNotIn("startVirtualMachine", calls)
+        self.assertNotIn("reconcileMigratedGuestConfiguration", calls)
+
+    def test_n2k_register_only_does_not_hide_volume_verification_failure(self):
+        result, state, manifest = self.run_cutover("n2k", register_only=True, bad_final=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(manifest["runtime"]["cloud"]["checkpoint"]["complete"])
+        self.assertNotIn("startVirtualMachine", [entry["api"] for entry in state["calls"]])
+
     def test_policy_lasts_through_both_actual_cutover_functions(self):
         for tool in ['v2k','n2k']:
             for fmt,modes in [('qcow2',['off','metadata','falloc','full']),('raw',['off','falloc','full'])]:

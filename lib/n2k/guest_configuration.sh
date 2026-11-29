@@ -9,6 +9,10 @@ n2k_guest_config_python() {
   done
  "${N2K_POLICY_PYTHON_BIN:-/usr/bin/python3}" "${N2K_MIGRATION_LIB_DIR}/$1" "${@:2}"; }
 n2k_guest_config_policy() { case "$1" in preserve|off) return 0;; *) echo 'Expected --guest-config-policy preserve|off' >&2; return 44;; esac; }
+n2k_guest_config_registration_only() {
+  jq -e '.target.provider=="ablestack-cloud" and .target.guest_config_policy=="off"
+         and .target.guest_config_completion=="registration_only"' "$1" >/dev/null
+}
 n2k_guest_config_timeout_validate() {
   [[ "$1" =~ ^[0-9]+$ && "$1" -ge 1 && "$1" -le 1800 ]] || { echo 'Expected --guest-config-timeout 1..1800' >&2; return 44; }
 }

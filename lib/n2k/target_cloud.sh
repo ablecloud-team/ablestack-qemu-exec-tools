@@ -1385,6 +1385,15 @@ n2k_cloud_target_preflight_json() {
   jq -nc --argjson ok "${ok}" --argjson apis "${available_json}" '{available:$ok,apis:$apis}'
 }
 
+n2k_cloud_target_verify_stopped_registration() {
+  local vm
+  vm="$(n2k_cloud_target_vm_json "$@")" || return $?
+  jq -e '.state == "Stopped"' <<<"$vm" >/dev/null || {
+    echo 'Mold registration requires a stopped target VM' >&2
+    return 78
+  }
+}
+
 n2k_cloud_target_cutover_impl() {
   local manifest="$1" define_only="$2" apply_define="$3" start_vm="$4"
   local endpoint_arg="${5:-}" api_key_arg="${6:-}" secret_key_arg="${7:-}" cred_file="${8:-}"
@@ -1392,8 +1401,12 @@ n2k_cloud_target_cutover_impl() {
   local disk_offering_id owner_params root_import root_volume_id deploy vm_id data_volumes_json jobs_json
   local import_result attach_result start_result result_json disk_name source_deploy_params root_volume_result root_volume_json root_volume_update_job root_volume_converted
   local nic_verification checkpoint checkpoint_state
-  local issues_json="[]" inspection_required=false started=false
+  local issues_json="[]" inspection_required=false started=false registration_only=false
   local pool_json pool_path import_volume_id disk_offering_json
+  if n2k_guest_config_registration_only "$manifest"; then
+    registration_only=true
+    [[ "$start_vm" == 0 && "$apply_define" == 1 ]] || return 44
+  fi
 
   runtime="$(n2k_cloud_target_resolve_runtime_json "${manifest}" "${endpoint_arg}" "${api_key_arg}" "${secret_key_arg}" "${cred_file}")"
   endpoint="$(jq -r '.endpoint // ""' <<<"${runtime}")"
@@ -1525,7 +1538,9 @@ n2k_cloud_target_cutover_impl() {
       else
         migration_disk_cache_verify_cloud n2k "$manifest" "$endpoint" "$api_key" "$secret_key" || return $?
         migration_cloud_allocation_verify_final n2k "${manifest}" "${endpoint}" "${api_key}" "${secret_key}" || return $?
-        if [[ "$start_vm" == 1 ]]; then
+        if [[ "$registration_only" == true ]]; then
+          n2k_cloud_target_verify_stopped_registration "$endpoint" "$api_key" "$secret_key" "$(jq -r '.vm_id' <<<"$checkpoint")" || return $?
+        elif [[ "$start_vm" == 1 ]]; then
           n2k_controller_cloud_verify "$manifest" "$endpoint" "$api_key" "$secret_key" running || return $?
           n2k_guest_config_reconcile "$manifest" "$endpoint" "$api_key" "$secret_key" verify || return $?
         fi
@@ -1857,8 +1872,19 @@ n2k_cloud_target_cutover_impl() {
   local guest_state guest_verified target_complete=true
   guest_state="$(jq -r '.runtime.guest_configuration.status // "LEGACY_UNVERIFIED"' "$manifest")"
   guest_verified="$(jq -r '.runtime.guest_configuration.verified // false' "$manifest")"
-  if [[ "$guest_state" == SKIPPED || "$guest_state" == BOUND || "$guest_state" == STAGED ]]; then target_complete=false; fi
-  result_json="$(jq --arg status "$guest_state" --argjson verified "$guest_verified" --argjson complete "$target_complete" '. + {complete:$complete,guest_configuration_status:$status,guest_configuration_verified:$verified} | if $complete then . else .validated=false | .status=(if $status=="SKIPPED" then "guest_config_skipped" else "bound" end) end' <<<"$result_json")"
+  if [[ "$registration_only" == true ]]; then
+    [[ "$inspection_required" == false && "$guest_state" == SKIPPED && "$guest_verified" == false ]] || return 78
+    n2k_cloud_target_verify_stopped_registration "$endpoint" "$api_key" "$secret_key" "$vm_id" || return $?
+  elif [[ "$guest_state" == SKIPPED || "$guest_state" == BOUND || "$guest_state" == STAGED ]]; then
+    target_complete=false
+  fi
+  result_json="$(jq --arg status "$guest_state" --argjson verified "$guest_verified" --argjson complete "$target_complete" \
+    --argjson registration_only "$registration_only" '
+    . + {complete:$complete,guest_configuration_status:$status,guest_configuration_verified:$verified}
+    | if $registration_only then . + {registration_only:true,registered_vm_state:"Stopped"}
+      elif $complete then .
+      else .validated=false | .status=(if $status=="SKIPPED" then "guest_config_skipped" else "bound" end)
+      end' <<<"$result_json")"
   n2k_cloud_target_record_result "${manifest}" "${result_json}" || return 78
   n2k_cloud_target_record_checkpoint "${manifest}" \
     "$(if [[ "$target_complete" == false ]]; then printf guest-config-unverified; elif [[ "${inspection_required}" == "true" ]]; then printf inspection-required; else printf complete; fi)" \

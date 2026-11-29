@@ -39,7 +39,7 @@ migration_cloud_retention_cutover() {
         .runtime.cloud as $cloud
         | $cloud.checkpoint.complete==true and $cloud.validated==true and $cloud.inspection_required!=true
         and ($cloud.checkpoint.started==true or (
-          $tool=="v2k" and .target.guest_config_completion=="registration_only"
+          ($tool=="v2k" or $tool=="n2k") and .target.guest_config_completion=="registration_only"
           and $cloud.registration_only==true and $cloud.registered_vm_state=="Stopped"
           and $cloud.guest_configuration_status=="SKIPPED" and $cloud.guest_configuration_verified==false
         ))' "$manifest" >/dev/null; then
