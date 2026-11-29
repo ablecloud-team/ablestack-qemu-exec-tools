@@ -452,7 +452,10 @@ v2k_cmd_run_foreground() {
     if [[ "${do_cleanup}" == "1" && "${__v2k_cleanup_done}" -eq 0 ]]; then
       __v2k_cleanup_done=1
       local -a __cleanup_args=()
-      [[ "${keep_snapshots}" == "1" ]] && __cleanup_args+=(--keep-snapshots)
+      if [[ "${keep_snapshots}" == "1" || "$keep_source_power" == 1 ]] ||
+         v2k_registration_keep_source_power "$V2K_MANIFEST"; then
+        __cleanup_args+=(--keep-snapshots)
+      fi
       [[ "${keep_workdir}" == "1" ]] && __cleanup_args+=(--keep-workdir)
       v2k_cmd_cleanup "${__cleanup_args[@]}" || true
       if declare -F v2k_event_storage_snapshot >/dev/null 2>&1; then

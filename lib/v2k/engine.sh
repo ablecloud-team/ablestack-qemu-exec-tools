@@ -3312,7 +3312,11 @@ v2k_cmd_snapshot() {
         v2k_json_or_text_ok "snapshot.incr" "{}" "Snapshot incr skipped by policy."
         return 0
       fi
-      if [[ -z "${name}" ]]; then
+      if v2k_registration_keep_source_power "$V2K_MANIFEST"; then
+        local prefix
+        prefix="$(v2k_vmware_keep_source_snapshot_prefix "$V2K_MANIFEST")" || return $?
+        name="${prefix}${which}-$(date +%Y%m%d-%H%M%S-%N)"
+      elif [[ -z "${name}" ]]; then
         name="migr-${which}-$(date +%Y%m%d-%H%M%S)"
       fi
       v2k_event INFO "snapshot.${which}" "" "phase_start" "{\"name\":\"${name}\"}"
@@ -3839,7 +3843,9 @@ v2k_keep_source_final_snapshot() {
       poweredOn|poweredOff|on|off) ;;
       *) echo 'Cannot observe the VMware source power state before taking its disk snapshot.' >&2; return 60;;
     esac
-    name="migr-final-$(date +%Y%m%d-%H%M%S-%N)"
+    local prefix
+    prefix="$(v2k_vmware_keep_source_snapshot_prefix "$manifest")" || return $?
+    name="${prefix}final-$(date +%Y%m%d-%H%M%S-%N)"
     v2k_manifest_runtime_set "$manifest" '.runtime.keep_source_snapshot' \
       "$(jq -nc --arg name "$name" --arg power "$power_state" '{name:$name,source_power_state:$power}')" || return $?
     v2k_event INFO cutover '' keep_vmware_source_power "$(jq -nc --arg power "$power_state" '{state:$power}')"
@@ -4519,11 +4525,16 @@ v2k_cmd_cleanup() {
     # Default: enabled. To disable: export V2K_PURGE_MIGR_SNAPSHOTS=0
     : "${V2K_PURGE_MIGR_SNAPSHOTS:=1}"
     if [[ "${V2K_PURGE_MIGR_SNAPSHOTS}" == "1" ]]; then
-      v2k_event INFO "cleanup" "" "vmware_snapshot_remove_migr_start" "{\"pattern\":\"migr-\"}"
-      if v2k_vmware_snapshot_remove_migr "${V2K_MANIFEST}" "migr-"; then
-        v2k_event INFO "cleanup" "" "vmware_snapshot_remove_migr_done" "{\"pattern\":\"migr-\"}"
+      local pattern=migr- prefix_only=0
+      if v2k_registration_keep_source_power "$V2K_MANIFEST"; then
+        pattern="$(v2k_vmware_keep_source_snapshot_prefix "$V2K_MANIFEST")" || return $?
+        prefix_only=1
+      fi
+      v2k_event INFO "cleanup" "" "vmware_snapshot_remove_migr_start" "{\"pattern\":\"$pattern\"}"
+      if v2k_vmware_snapshot_remove_migr "$V2K_MANIFEST" "$pattern" "$prefix_only"; then
+        v2k_event INFO "cleanup" "" "vmware_snapshot_remove_migr_done" "{\"pattern\":\"$pattern\"}"
       else
-        v2k_event WARN "cleanup" "" "vmware_snapshot_remove_migr_failed" "{\"pattern\":\"migr-\"}"
+        v2k_event WARN "cleanup" "" "vmware_snapshot_remove_migr_failed" "{\"pattern\":\"$pattern\"}"
       fi
     fi
     v2k_vmware_snapshot_cleanup "${V2K_MANIFEST}"
