@@ -50,7 +50,7 @@ class GuestNetworkObservation(unittest.TestCase):
     def test_networkmanager_confirms_infinite_dhcp_for_the_active_address(self):
         result, _ = self.observe(
             "NetworkManager", {"dhcp4": True},
-            "dhcp_server_identifier = 10.1.1.1\nip_address = 10.1.1.68"
+            "DHCP4.OPTION[4]:dhcp_server_identifier = 10.1.1.1\nDHCP4.OPTION[9]:ip_address = 10.1.1.68"
         )
         self.assertEqual(result["status"], "VERIFIED")
 
@@ -58,8 +58,8 @@ class GuestNetworkObservation(unittest.TestCase):
         for renderer, lease in [
             ("networkd", "Address: 10.1.1.68"),
             ("networkd", "Address: 10.1.1.69 (DHCP4 via 10.1.1.1)"),
-            ("NetworkManager", "ip_address = 10.1.1.68"),
-            ("NetworkManager", "ip_address = 10.1.1.68\ndhcp_server_identifier = 0.0.0.0"),
+            ("NetworkManager", "DHCP4.OPTION[9]:ip_address = 10.1.1.68"),
+            ("NetworkManager", "DHCP4.OPTION[9]:ip_address = 10.1.1.68\nDHCP4.OPTION[4]:dhcp_server_identifier = 0.0.0.0"),
         ]:
             with self.subTest(renderer=renderer, lease=lease), self.assertRaisesRegex(
                 ValueError, "NIC_DHCP_LEASE_PENDING"

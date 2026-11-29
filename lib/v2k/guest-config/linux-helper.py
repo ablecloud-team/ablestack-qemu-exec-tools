@@ -17,12 +17,13 @@ def active_dhcp4_lease(name, renderer, addresses):
             leases = [match.groups() for line in status.splitlines() if (match := re.fullmatch(
                 r'(?:Address:\s*)?([\d.]+)(?:/\d+)?\s+\(DHCP4 via ([\d.]+)\)', line.strip()))]
         elif renderer == 'NetworkManager':
-            options = command(['nmcli','--escape','no','-g','DHCP4.OPTION','device','show',name])
+            options = command(['nmcli','--escape','no','--terse','--fields','DHCP4.OPTION','device','show',name])
             values = {}
             for line in options.splitlines():
-                key, separator, value = line.partition('=')
-                if separator and key.strip() in ('ip_address','dhcp_server_identifier'):
-                    values[key.strip()] = value.strip()
+                match = re.fullmatch(r'DHCP4\.OPTION\[\d+\]:\s*(ip_address|dhcp_server_identifier)\s*=\s*([\d.]+)', line.strip())
+                if match:
+                    key, value = match.groups()
+                    values[key] = value
             leases = [(values.get('ip_address'), values.get('dhcp_server_identifier'))]
         else:
             return False
