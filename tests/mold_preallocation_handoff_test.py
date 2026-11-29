@@ -74,7 +74,14 @@ export N2K_ROOT_DIR="$REPO" N2K_LIB_DIR="$REPO/lib/n2k" N2K_WORKDIR="$CASE"
 source "$REPO/lib/$TOOL/engine.sh"
 v2k_cloud_api_get() { python3 "$CASE/fake.py" "$4" "$5"; }
 n2k_cloud_api_get() { python3 "$CASE/fake.py" "$4" "$5"; }
-v2k_guest_config_python() { [[ "$1" == guest_configuration.py && "$2" == validate ]]; }
+v2k_guest_config_python() {
+  [[ "$1" == guest_configuration.py ]] || return 1
+  case "$2" in
+    validate) return 0 ;;
+    cloud-static-ipv4) printf '%s' '{}' ;;
+    *) return 1 ;;
+  esac
+}
 n2k_guest_config_python() { [[ "$1" == guest_configuration.py && "$2" == validate ]]; }
 export V2K_GUEST_CONFIG_TIMEOUT=1 N2K_GUEST_CONFIG_TIMEOUT=1
 export V2K_GUEST_CONFIG_POLL_SECONDS=0 N2K_GUEST_CONFIG_POLL_SECONDS=0
