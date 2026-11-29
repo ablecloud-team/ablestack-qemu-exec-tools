@@ -4184,7 +4184,13 @@ v2k_cmd_cutover() {
       fi
     fi
 
-    if [[ "$do_cloud_linux_bootstrap" == 1 ]] && jq -e '.target.storage.type=="rbd" and .target.guest_config_policy=="preserve"' "$V2K_MANIFEST" >/dev/null; then
+    if [[ "$do_cloud_linux_bootstrap" == 1 ]] && v2k_guest_config_registration_only "$V2K_MANIFEST" &&
+       jq -e '.target.storage.type=="rbd"' "$V2K_MANIFEST" >/dev/null; then
+      # Prepare storage drivers in an isolated appliance without staging guest configuration.
+      v2k_guest_config_require_unmanaged_rbd "$V2K_MANIFEST" || return $?
+      v2k_guest_config_python guest_configuration_prepare.py prepare-registration-boot --manifest "$V2K_MANIFEST" >/dev/null || return $?
+      v2k_cloud_record_boot_readiness_ready "$V2K_MANIFEST" linux rbd-krbd-appliance || return $?
+    elif [[ "$do_cloud_linux_bootstrap" == 1 ]] && jq -e '.target.storage.type=="rbd" and .target.guest_config_policy=="preserve"' "$V2K_MANIFEST" >/dev/null; then
       # The private KRBD appliance prepares and verifies every boot image below.
       # Never activate an RBD guest's volume group in the worker host namespace.
       v2k_event INFO cutover '' cloud_linux_bootstrap_deferred_to_krbd_appliance '{}'

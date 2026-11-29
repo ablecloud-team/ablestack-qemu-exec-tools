@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 BASE = Path('/var/lib/ablestack-v2k/guest-config')
 MODULES = ['ahci', 'virtio_pci', 'virtio_scsi', 'virtio_blk', 'sd_mod', 'dm_mod']
@@ -43,20 +44,34 @@ def prepare_rocky_initramfs(kernel, image):
     return run('lsinitrd', image)
 
 
-def main():
-    plan = json.loads((BASE / 'plan.json').read_text())
-    if plan['os'] != 'linux' or plan['os_id'] not in ['ubuntu', 'rocky']:
+def main(registration_controller_hash=None):
+    if registration_controller_hash:
+        os_id = next(
+            (line.split('=', 1)[1].strip().strip('"').strip("'")
+             for line in Path('/etc/os-release').read_text().splitlines()
+             if line.startswith('ID=')),
+            None,
+        )
+        controller_hash = registration_controller_hash
+        target = BASE.parent / 'registration-boot-preparation.json'
+    else:
+        plan = json.loads((BASE / 'plan.json').read_text())
+        controller = json.loads((BASE / 'controller-plan.json').read_text())
+        controller_hash = plan['controller_plan_hash']
+        if plan['os'] != 'linux' or controller['hash'] != controller_hash or not all(
+                disk['target']['bus'] in ['sata', 'scsi'] for disk in controller['disks']):
+            raise ValueError('INITRAMFS_CONTROLLER_UNSUPPORTED')
+        os_id = plan['os_id']
+        target = BASE / 'driver-preparation.json'
+    if os_id not in ('ubuntu', 'rocky'):
         raise ValueError('INITRAMFS_GUEST_UNSUPPORTED')
-    controller = json.loads((BASE / 'controller-plan.json').read_text())
-    if controller['hash'] != plan['controller_plan_hash'] or not all(d['target']['bus'] in ['sata', 'scsi'] for d in controller['disks']):
-        raise ValueError('INITRAMFS_CONTROLLER_UNSUPPORTED')
     kernels = sorted(p.name for p in Path('/lib/modules').iterdir()
                      if p.is_dir() and Path('/boot/vmlinuz-' + p.name).is_file())
     if not kernels:
         raise ValueError('INITRAMFS_KERNEL_REQUIRED')
     evidence = []
     for kernel in kernels:
-        if plan['os_id'] == 'rocky':
+        if os_id == 'rocky':
             image = '/boot/initramfs-' + kernel + '.img'
             listing = prepare_rocky_initramfs(kernel, image)
         else:
@@ -72,9 +87,9 @@ def main():
         verify_modules(kernel, listing)
         evidence.append({'kernel': kernel, 'image': image, 'modules': MODULES,
                          'sha256': hashlib.sha256(Path(image).read_bytes()).hexdigest()})
-    report = {'version': 1, 'status': 'VERIFIED', 'controller_plan_hash': plan['controller_plan_hash'],
+    report = {'version': 1, 'status': 'VERIFIED', 'controller_plan_hash': controller_hash,
               'kernels': evidence, 'adapter': 'isolated-guest-initramfs-v1'}
-    target = BASE / 'driver-preparation.json'
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = target.with_suffix('.new')
     with temporary.open('w') as stream:
         os.chmod(temporary, 0o600)
@@ -85,4 +100,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    main(sys.argv[1] if len(sys.argv) == 2 else None)

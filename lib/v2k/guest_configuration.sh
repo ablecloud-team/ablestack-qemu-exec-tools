@@ -80,18 +80,23 @@ v2k_guest_config_preflight_cloud() {
   fi
 
 }
+v2k_guest_config_require_unmanaged_rbd() {
+  local manifest="$1"
+  local rt ep key secret pool uri visible
+  rt="$(v2k_cloud_target_resolve_runtime_json "$manifest" '' '' '')" || return $?
+  ep="$(jq -r .endpoint <<<"$rt")";key="$(jq -r .api_key <<<"$rt")";secret="$(jq -r .secret_key <<<"$rt")";pool="$(jq -r '.target.cloud.storage_id' "$manifest")"
+  while IFS= read -r uri; do
+    visible="$(v2k_cloud_api_get "$ep" "$key" "$secret" listVolumesForImport "$(jq -nc --arg pool "$pool" --arg path "${uri#rbd:}" '{storageid:$pool,path:$path}')")" || return $?
+    jq -e --arg path "${uri#rbd:}" 'to_entries[0].value | (.volume // .volumes // .volumeforimport // []) | any(.[]; .path==$path or .name==($path|split("/")|last) or .fullpath==$path)' <<<"$visible" >/dev/null || { echo 'RBD_PREPARATION_IMAGE_NOT_UNMANAGED' >&2; return 44; }
+  done < <(jq -r '.disks[].transfer.target_path' "$manifest")
+}
+
 v2k_guest_config_stage() {
   local manifest="$1" count idx path format size mode
   [[ "$(jq -r '.target.guest_config_policy // empty' "$manifest")" == preserve ]] || return 0
   v2k_cloud_require_unmanaged_target "$manifest" || return $?
   if [[ "$(jq -r '.target.storage.type' "$manifest")" == rbd ]]; then
-    local rt ep key secret pool uri visible
-    rt="$(v2k_cloud_target_resolve_runtime_json "$manifest" '' '' '')" || return $?
-    ep="$(jq -r .endpoint <<<"$rt")";key="$(jq -r .api_key <<<"$rt")";secret="$(jq -r .secret_key <<<"$rt")";pool="$(jq -r '.target.cloud.storage_id' "$manifest")"
-    while IFS= read -r uri; do
-      visible="$(v2k_cloud_api_get "$ep" "$key" "$secret" listVolumesForImport "$(jq -nc --arg pool "$pool" --arg path "${uri#rbd:}" '{storageid:$pool,path:$path}')")" || return $?
-      jq -e --arg path "${uri#rbd:}" 'to_entries[0].value | (.volume // .volumes // .volumeforimport // []) | any(.[]; .path==$path or .name==($path|split("/")|last) or .fullpath==$path)' <<<"$visible" >/dev/null || { echo 'RBD_PREPARATION_IMAGE_NOT_UNMANAGED' >&2; return 44; }
-    done < <(jq -r '.disks[].transfer.target_path' "$manifest")
+    v2k_guest_config_require_unmanaged_rbd "$manifest" || return $?
   fi
   v2k_guest_config_python guest_configuration_prepare.py prepare --manifest "$manifest" >/dev/null || return $?
   count="$(jq -r '.disks|length' "$manifest")";format="$(jq -r '.target.format' "$manifest")";mode="$(jq -r '.target.storage.preallocation' "$manifest")"

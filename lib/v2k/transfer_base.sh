@@ -565,7 +565,8 @@ v2k_transfer_base_one() {
           "${manifest}" "${idx}" "${disk_id}" 74 "rbd_staging_publish_failed" "${details_json}"
         return 74
       fi
-      if jq -e '.target.guest_config_policy == "preserve"' "$manifest" >/dev/null; then
+      if jq -e '.target.guest_config_policy == "preserve"' "$manifest" >/dev/null ||
+         v2k_guest_config_registration_only "$manifest"; then
         v2k_guest_config_python guest_configuration_rbd.py record --manifest "$manifest" --index "$idx" || return $?
       fi
       active_staging=""

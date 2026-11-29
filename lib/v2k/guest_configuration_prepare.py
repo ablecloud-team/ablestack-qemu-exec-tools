@@ -535,14 +535,58 @@ def _prepare(manifest_path, payload):
     return plan
 
 
+def prepare_registration_boot(manifest):
+    path = Path(manifest)
+    m = json.loads(path.read_text())
+    require_unsealed(m)
+    target = m["target"]
+    if (target.get("provider"), target.get("format"), target["storage"].get("type"),
+            target.get("guest_config_policy"), target.get("guest_config_completion")) != (
+            "ablestack-cloud", "raw", "rbd", "off", "registration_only"):
+        fail("REGISTRATION_BOOT_TARGET_UNSUPPORTED")
+    if target["storage"].get("rbd_access_mode") != "krbd":
+        fail("RBD_GUEST_PREPARATION_ACCESS_MODE_UNSUPPORTED")
+    controller = target.get("disk_controller_plan", {})
+    controller_hash = controller.get("hash", "")
+    if (not re.fullmatch("[a-f0-9]{64}", controller_hash) or not controller.get("disks")
+            or any(disk["target"]["bus"] not in ("sata", "scsi") for disk in controller["disks"])):
+        fail("INITRAMFS_CONTROLLER_UNSUPPORTED")
+
+    root_path = m["disks"][0]["transfer"]["target_path"]
+    helper = Path(__file__).with_name("guest-config") / "prepare-linux-drivers.py"
+    # virt-customize copies this script into the isolated appliance and runs it
+    # in the target chroot. Only initramfs drivers are changed.
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".sh") as script:
+        script.write("#!/bin/sh\npython3 - " + controller_hash + " <<'ABLESTACK_INITRAMFS'\n")
+        script.write(helper.read_text() + "\nABLESTACK_INITRAMFS\n")
+        os.fchmod(script.fileno(), 0o700)
+        script.flush()
+        with access_path(m, 0, False) as mapped_root:
+            subprocess.run(["virt-customize", "--no-network", "--format", "raw", "-a", mapped_root,
+                            "--run", script.name], check=True, timeout=900,
+                           env={**os.environ, "LIBGUESTFS_BACKEND": "direct"})
+
+    with Disk(root_path, "raw", manifest=m, index=0) as image:
+        image.mount_root()
+        boot = json.loads(image.read("/var/lib/ablestack-v2k/registration-boot-preparation.json"))
+    if (boot.get("status") != "VERIFIED" or boot.get("controller_plan_hash") != controller_hash
+            or not boot.get("kernels")):
+        fail("INITRAMFS_PREPARATION_UNVERIFIED")
+    m.setdefault("runtime", {}).setdefault("cloud", {})["registration_boot_preparation"] = boot
+    atomic(path, m)
+    return boot
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["preflight", "prepare"])
+    parser.add_argument("action", choices=["preflight", "prepare", "prepare-registration-boot"])
     parser.add_argument("--manifest", required=True)
     args = parser.parse_args()
     if args.action == "preflight":
         preflight(json.loads(Path(args.manifest).read_text()))
         print('{"supported":true}')
+    elif args.action == "prepare-registration-boot":
+        print(canonical(prepare_registration_boot(args.manifest)))
     else:
         print(canonical(prepare(args.manifest)))
 
