@@ -36,11 +36,13 @@ v2k_cloud_target_disk_offering_name() {
 }
 
 v2k_cloud_target_build_nic_mappings_json() {
-  local source_nics_json="${1:-[]}" network_ids_json="${2:-[]}"
+  local source_nics_json="${1:-[]}" network_ids_json="${2:-[]}" selection_json="${3:-}"
+  [[ -n "$selection_json" ]] || selection_json='{}'
 
   jq -nc \
     --argjson nics "${source_nics_json}" \
     --argjson networks "${network_ids_json}" \
+    --argjson selection "${selection_json}" \
     '
       def normalized_mac:
         (. // "" | tostring | ascii_downcase);
@@ -54,6 +56,13 @@ v2k_cloud_target_build_nic_mappings_json() {
         error("source.vm.nics must be an array")
       elif ($networks | type) != "array" then
         error("target.cloud.network_ids must be an array")
+      elif ($selection | type) != "object" then
+        error("Cloud NIC selection must be an object")
+      elif ($selection | length) > 0 and (
+        ($selection | keys) != ($nics | map(.key | tostring) | sort)
+        or ($selection | map(.network) | sort) != ($networks | sort)
+      ) then
+        error("Cloud NIC selection does not match the source NIC keys and target networks")
       elif ($nics | length) == 0 then
         error("Cloud target requires at least one source NIC")
       elif ($nics | length) != ($networks | length) then
@@ -67,6 +76,8 @@ v2k_cloud_target_build_nic_mappings_json() {
           $nics
           | to_entries[]
           | . as $entry
+          | ($entry.value.key // ("nic-" + ($entry.key | tostring)) | tostring) as $key
+          | ($selection[$key] // {}) as $selected
           | ($entry.value.mac // $entry.value.macAddress //
              $entry.value.mac_address // "" | normalized_mac) as $mac
           | if ($mac | valid_unicast_mac | not) then
@@ -74,11 +85,7 @@ v2k_cloud_target_build_nic_mappings_json() {
             else
               {
                 source_index: $entry.key,
-                source_key: (
-                  $entry.value.key //
-                  ("nic-" + ($entry.key | tostring))
-                  | tostring
-                ),
+                source_key: $key,
                 source_label: (
                   $entry.value.label //
                   $entry.value.type //
@@ -87,9 +94,11 @@ v2k_cloud_target_build_nic_mappings_json() {
                 ),
                 source_network: ($entry.value | source_network | tostring),
                 mac: $mac,
-                network_id: ($networks[$entry.key] | tostring),
+                network_id: (($selected.network // $networks[$entry.key]) | tostring),
                 default: ($entry.key == 0)
               }
+              | ($selected.ip4Address // $selected.ip4address // "" | ascii_downcase) as $requested
+              | if $requested != "" and $requested != "auto" then . + {explicit_ipv4:true} else . end
             end
         ]
         | if ((map(.mac) | unique | length) != length) then
@@ -103,12 +112,18 @@ v2k_cloud_target_build_nic_mappings_json() {
 
 v2k_cloud_target_ensure_manifest_nic_mappings() {
   local manifest="$1"
-  local source_nics_json network_ids_json mappings tmp
+  local source_nics_json network_ids_json selection_json mappings tmp
+
+  selection_json="$(jq -ce --argjson supplied "${V2K_CLOUD_NIC_SELECTION_JSON:-null}" \
+    '($supplied // .target.cloud.nic_selection // {}) | select(type == "object")' "$manifest")" || return $?
 
   source_nics_json="$(jq -c '.source.vm.nics // []' "${manifest}")"
   network_ids_json="$(jq -c '.target.cloud.network_ids // []' "${manifest}")"
   if ! mappings="$(v2k_cloud_target_build_nic_mappings_json \
-      "${source_nics_json}" "${network_ids_json}")"; then
+      "${source_nics_json}" "${network_ids_json}" "$selection_json")"; then
+    if jq -e 'length > 0' <<<"$selection_json" >/dev/null; then
+      return 2
+    fi
     if ! jq -e 'type == "array" and length > 0
         and all(.[]; (tostring | length) > 0)
         and ((map(tostring) | unique | length) == length)' \
@@ -139,9 +154,10 @@ v2k_cloud_target_ensure_manifest_nic_mappings() {
   fi
 
   tmp="$(mktemp)"
-  jq --argjson mappings "${mappings}" '
+  jq --argjson mappings "${mappings}" --argjson selection "$selection_json" '
     .target.cloud = (.target.cloud // {})
     | .target.cloud.nic_mappings = $mappings
+    | if ($selection | length) > 0 then .target.cloud.nic_selection = $selection else . end
     | del(.target.cloud.network_fallback)
     | del(.runtime.cloud.readiness.components.network)
     | if ([.runtime.cloud.readiness.components[]? | select((.status // "") == "degraded")] | length) == 0 then
@@ -608,6 +624,35 @@ v2k_cloud_target_source_deploy_params_legacy_json() {
   ' "${manifest}"
 }
 
+v2k_cloud_target_prepare_static_ipv4() {
+  local manifest="$1" endpoint="$2" api_key="$3" secret_key="$4"
+  local static_ipv4 eligible_nics network_id address response network_type reservations='{}' tmp
+  jq -e '.target.guest_configuration_plan != null' "$manifest" >/dev/null || return 0
+  static_ipv4="$(v2k_guest_config_python guest_configuration.py cloud-static-ipv4 --manifest "$manifest")" || return $?
+  eligible_nics="$(jq -r --argjson static "$static_ipv4" '
+    .target.cloud.nic_mappings[]
+    | select(.explicit_ipv4 != true and $static[.mac] != null)
+    | [.network_id, $static[.mac]] | @tsv
+  ' "$manifest")" || return $?
+  [[ -n "$eligible_nics" ]] || return 0
+  while IFS=$'\t' read -r network_id address; do
+    response="$(v2k_cloud_api_get "$endpoint" "$api_key" "$secret_key" listNetworks \
+      "$(jq -nc --arg id "$network_id" '{id:$id,listall:true}')")" || return $?
+    network_type="$(jq -er --arg id "$network_id" '
+      .listnetworksresponse.network[] | select(.id == $id) | .type | select(type == "string")
+    ' <<<"$response")" || return $?
+    # L2 networks have no Mold-managed IPv4 allocation or DHCP reservation.
+    [[ "$network_type" == L2 ]] && continue
+    reservations="$(jq -c --arg id "$network_id" --arg ip "$address" '.[$id] = $ip' <<<"$reservations")" || return $?
+  done <<<"$eligible_nics"
+  tmp="$(mktemp)"
+  jq --argjson reservations "$reservations" '
+    .target.cloud.nic_mappings |= map(
+      if $reservations[.network_id] then . + {ipv4:$reservations[.network_id]} else . end
+    )
+  ' "$manifest" >"$tmp" && mv "$tmp" "$manifest"
+}
+
 v2k_cloud_target_nic_request_params_json() {
   local cfg="$1"
   jq -c '
@@ -619,6 +664,9 @@ v2k_cloud_target_nic_request_params_json() {
       + (if (($entry.value.mac // "") | tostring | length) > 0 then {
           ("iptonetworklist[" + ($entry.key | tostring) + "].mac"):
             ($entry.value.mac | tostring | ascii_downcase)
+        } else {} end)
+      + (if $entry.value.ipv4 then {
+          ("iptonetworklist[" + ($entry.key | tostring) + "].ip"): $entry.value.ipv4
         } else {} end)
     )
   ' <<<"${cfg}"
@@ -1103,6 +1151,7 @@ v2k_cloud_target_verify_vm_nics_json() {
               source_key: $wanted.source_key,
               network_id: $wanted.network_id,
               expected_mac: ($wanted.mac | ascii_downcase),
+              expected_ipv4: $wanted.ipv4,
               actual: (
                 [
                   $actual[]
@@ -1118,6 +1167,7 @@ v2k_cloud_target_verify_vm_nics_json() {
                 .actual != null
                 and ((.actual.macaddress // "") | tostring | ascii_downcase) ==
                   .expected_mac
+                and (.expected_ipv4 == null or .actual.ipaddress == .expected_ipv4)
                 and (
                   ($wanted.default // false) != true
                   or ((.actual.isdefault // false) | tostring | ascii_downcase) ==
@@ -1155,7 +1205,7 @@ v2k_cloud_target_wait_for_vm_nic_match() {
     fi
   done
 
-  echo "Cloud VM NIC network/MAC verification failed; VM ${vm_id} remains stopped." >&2
+  echo "Cloud VM NIC network, MAC, or IPv4 verification failed for VM ${vm_id}." >&2
   printf '%s\n' "${verification}" >&2
   printf '%s' "${verification}"
   return 1
@@ -1358,6 +1408,7 @@ v2k_cloud_target_cutover_impl() {
   v2k_controller_resume_check "$manifest" || return $?
   v2k_controller_check_target "$manifest" "$endpoint" "$api_key" "$secret_key" || return $?
   v2k_cloud_target_ensure_manifest_nic_mappings "${manifest}" || return $?
+  v2k_cloud_target_prepare_static_ipv4 "$manifest" "$endpoint" "$api_key" "$secret_key" || return $?
   cfg="$(v2k_cloud_target_required_config_json "${manifest}")"
   v2k_cloud_target_validate_config "${manifest}" "${runtime}" || return $?
 
@@ -1370,6 +1421,9 @@ v2k_cloud_target_cutover_impl() {
     guest_existing_id="$(jq -r '.runtime.cloud.checkpoint.vm_id' "$manifest")"
     guest_existing_vm="$(v2k_cloud_target_vm_json "$endpoint" "$api_key" "$secret_key" "$guest_existing_id")" || return $?
     if jq -e '.state=="Running"' <<<"$guest_existing_vm" >/dev/null; then
+      if jq -e 'any(.nic_mappings[]; .ipv4 != null)' <<<"$cfg" >/dev/null; then
+        v2k_cloud_target_wait_for_vm_nic_match "$endpoint" "$api_key" "$secret_key" "$cfg" "$guest_existing_id" >/dev/null || return $?
+      fi
       migration_disk_cache_verify_cloud v2k "$manifest" "$endpoint" "$api_key" "$secret_key" || return $?
       migration_cloud_allocation_verify_final v2k "$manifest" "$endpoint" "$api_key" "$secret_key" || return $?
       v2k_controller_cloud_verify "$manifest" "$endpoint" "$api_key" "$secret_key" running || return $?

@@ -138,6 +138,50 @@ fi
 jq -e '.matched == false' <<<"${wait_failure}" >/dev/null
 unset V2K_CLOUD_NIC_VERIFY_ATTEMPTS V2K_CLOUD_NIC_VERIFY_INTERVAL
 
+
+static_manifest="${WORK_DIR}/static.json"
+jq '.target.guest_configuration_plan = {}' "$manifest" >"$static_manifest"
+selection='{"4001":{"network":"network-a","ip4address":"10.1.1.211"},"4000":{"network":"network-b","ip4address":"auto"}}'
+V2K_CLOUD_NIC_SELECTION_JSON="$selection" v2k_cloud_target_ensure_manifest_nic_mappings "$static_manifest"
+# The next run can restore the saved keyed selection even without the agent environment.
+v2k_cloud_target_ensure_manifest_nic_mappings "$static_manifest"
+jq -e '
+  .target.cloud.nic_mappings[0] | .network_id == "network-b" and .explicit_ipv4 == null
+' "$static_manifest" >/dev/null
+jq -e '
+  .target.cloud.nic_mappings[1] | .network_id == "network-a" and .explicit_ipv4 == true
+' "$static_manifest" >/dev/null
+
+v2k_guest_config_python() {
+  [[ "$1 $2" == "guest_configuration.py cloud-static-ipv4" ]]
+  printf '%s' '{"52:54:00:12:34:56":"10.1.1.210","52:54:00:65:43:20":"10.1.1.212"}'
+}
+fixture_network_type=Isolated
+v2k_cloud_api_get() {
+  [[ "$4" == listNetworks ]]
+  jq -e '.id=="network-b"' <<<"$5" >/dev/null
+  jq -nc --arg type "$fixture_network_type" '{listnetworksresponse:{network:[{id:"network-b",type:$type}]}}'
+}
+v2k_cloud_target_prepare_static_ipv4 "$static_manifest" endpoint key secret
+static_cfg="$(v2k_cloud_target_required_config_json "$static_manifest")"
+v2k_cloud_target_nic_request_params_json "$static_cfg" | jq -e '
+  .["iptonetworklist[0].ip"] == "10.1.1.210" and
+  .["iptonetworklist[0].networkid"] == "network-b" and
+  (has("iptonetworklist[1].ip") | not)
+' >/dev/null
+
+actual_static_vm='{"nic":[
+  {"networkid":"network-b","macaddress":"52:54:00:12:34:56","isdefault":true,"ipaddress":"10.1.1.210"},
+  {"networkid":"network-a","macaddress":"52:54:00:65:43:20","isdefault":false,"ipaddress":"10.1.1.211"}
+]}'
+v2k_cloud_target_verify_vm_nics_json "$static_cfg" "$actual_static_vm" | jq -e '.matched' >/dev/null
+wrong_ip_vm="$(jq '.nic[0].ipaddress = "10.1.1.250"' <<<"$actual_static_vm")"
+v2k_cloud_target_verify_vm_nics_json "$static_cfg" "$wrong_ip_vm" | jq -e '.matched == false' >/dev/null
+v2k_cloud_target_ensure_manifest_nic_mappings "$static_manifest"
+fixture_network_type=L2
+v2k_cloud_target_prepare_static_ipv4 "$static_manifest" endpoint key secret
+jq -e '.target.cloud.nic_mappings | all(.ipv4 == null)' "$static_manifest" >/dev/null
+
 inventory_json="$(jq -c '{vm:{nics:.source.vm.nics}}' "${manifest}")"
 choices=$'network-a\tNetwork A\tL2\nnetwork-b\tNetwork B\tL2'
 selected_networks="$(

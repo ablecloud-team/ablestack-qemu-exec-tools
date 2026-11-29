@@ -5,6 +5,7 @@ import argparse
 import copy
 import difflib
 import hashlib
+import ipaddress
 import json
 import os
 import sys
@@ -384,10 +385,35 @@ def atomic(path, value):
     temp.replace(path)
 
 
+def cloud_static_ipv4(plan):
+    """Return one primary static IPv4 per preserved NIC, keyed by source MAC."""
+    addresses = {}
+    for nic in plan.get("network", {}).get("interfaces", []):
+        if plan["os"] == "linux":
+            config = nic["config"]
+            if config.get("dhcp4"):
+                continue
+            candidates = (ipaddress.ip_interface(value).ip for value in config.get("addresses", []))
+            mac = nic["mac"]
+        else:
+            if nic["ipv4"]["dhcp"]:
+                continue
+            candidates = (
+                ipaddress.IPv4Address(value["address"])
+                for value in nic["ipv4"]["addresses"] if not value["skip_as_source"]
+            )
+            mac = nic["source_mac"]
+        for address in candidates:
+            if address.version == 4:
+                addresses[mac.lower()] = str(address)
+                break
+    return addresses
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "action", choices=["validate", "params", "validate-capture", "preview"]
+        "action", choices=["validate", "params", "validate-capture", "preview", "cloud-static-ipv4"]
     )
     parser.add_argument("--manifest", required=True)
     args = parser.parse_args()
@@ -400,7 +426,9 @@ def main():
         return
     plan = m["target"]["guest_configuration_plan"]
     verify(plan)
-    if args.action == "params":
+    if args.action == "cloud-static-ipv4":
+        print(json.dumps(cloud_static_ipv4(plan), separators=(",", ":")))
+    elif args.action == "params":
         print(
             json.dumps(
                 {"details[0].migration.guest.config.plan": canonical(plan)},

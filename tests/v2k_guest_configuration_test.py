@@ -10,6 +10,29 @@ import guest_configuration as policy
 from guest_configuration_prepare import require_unsealed, normalize_capture
 
 
+class CloudStaticIPv4(unittest.TestCase):
+    def test_linux_static_primary_excludes_dhcp_and_ipv6_only_interfaces(self):
+        plan = {"os": "linux", "network": {"interfaces": [
+            {"mac": "00:50:56:B5:81:37", "config": {"dhcp4": False, "addresses": [
+                "2001:db8::10/64", "10.1.1.210/24", "10.1.1.211/24",
+            ]}},
+            {"mac": "00:50:56:b5:81:38", "config": {"dhcp4": True, "addresses": ["10.1.1.214/24"]}},
+            {"mac": "00:50:56:b5:81:39", "config": {"addresses": ["2001:db8::11/64"]}},
+        ]}}
+        self.assertEqual(policy.cloud_static_ipv4(plan), {"00:50:56:b5:81:37": "10.1.1.210"})
+
+    def test_windows_reserves_only_an_address_eligible_as_the_source(self):
+        plan = {"os": "windows", "network": {"interfaces": [
+            {"source_mac": "00:50:56:B5:81:37", "ipv4": {"dhcp": False, "addresses": [
+                {"address": "10.1.1.210", "skip_as_source": True},
+                {"address": "10.1.1.211", "skip_as_source": False},
+            ]}},
+            {"source_mac": "00:50:56:b5:81:38", "ipv4": {"dhcp": True, "addresses": []}},
+        ]}}
+        self.assertEqual(policy.cloud_static_ipv4(plan), {"00:50:56:b5:81:37": "10.1.1.211"})
+        self.assertEqual(policy.cloud_static_ipv4({"os": "windows"}), {})
+
+
 class GuestNetworkObservation(unittest.TestCase):
     def setUp(self):
         spec = importlib.util.spec_from_file_location(
