@@ -46,4 +46,54 @@ class HandoffResume(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stderr);self.assertNotIn('unsafe-',result.stderr)
         self.assertTrue(json.loads(self.path.read_text())['phases']['cutover']['done'])
 
+    def test_keep_source_snapshot_reuses_intent_after_lost_create_response(self):
+        for state in ('poweredOn', 'poweredOff'):
+            with self.subTest(state=state):
+                marker = self.work / 'created-snapshot'
+                marker.unlink(missing_ok=True)
+                self.document['source']['power_policy'] = 'keep'
+                self.document['target'].update(guest_config_policy='off', guest_config_completion='registration_only')
+                self.document['runtime'] = {}
+                self.path.write_text(json.dumps(self.document))
+                code = f'TEST_POWER={state}; ' + r"""
+v2k_vmware_vm_power_state() { printf '%s' "$TEST_POWER"; }
+v2k_require_govc_env() { :; }
+v2k_vmware_snapshot_moref_by_name() {
+  if [ -f "$V2K_WORKDIR/created-snapshot" ]; then
+    grep -Fxq -- "$2" "$V2K_WORKDIR/created-snapshot" && printf '%s' snapshot-123
+  fi
+}
+v2k_govc() {
+  if [[ "$1" != snapshot.create || "$4" != '-m=false' || "$5" != '-q=false' ]] ||
+     [ -f "$V2K_WORKDIR/created-snapshot" ]; then return 87; fi
+  printf '%s\n' "$6" >"$V2K_WORKDIR/created-snapshot"
+  return 68
+}
+v2k_keep_source_final_snapshot "$V2K_MANIFEST"
+"""
+                failed = self.shell(code)
+                self.assertEqual(failed.returncode, 68, failed.stderr)
+                intent = json.loads(self.path.read_text())['runtime']['keep_source_snapshot']
+                self.assertEqual(intent['source_power_state'], state)
+                self.assertNotIn('ref', intent)
+
+                resumed = self.shell(code)
+                self.assertEqual(resumed.returncode, 0, resumed.stderr)
+                captured = json.loads(self.path.read_text())
+                self.assertEqual(captured['runtime']['keep_source_snapshot']['ref'], 'snapshot-123')
+                self.assertEqual(captured['disks'][0]['snapshots']['final'],
+                                 {'name': intent['name'], 'ref': 'snapshot-123'})
+                marker.unlink()
+                missing = self.shell(code)
+                self.assertEqual(missing.returncode, 60, missing.stderr)
+                self.assertIn('removed or replaced', missing.stderr)
+
+    def test_keep_source_cutover_rejects_explicit_shutdown(self):
+        self.document['source']['power_policy'] = 'keep'
+        self.document['target'].update(guest_config_policy='off', guest_config_completion='registration_only')
+        self.path.write_text(json.dumps(self.document))
+        result = self.shell('v2k_cmd_cutover --shutdown guest --define-only --apply')
+        self.assertEqual(result.returncode, 44, result.stderr)
+        self.assertIn('cannot be changed to shutdown', result.stderr)
+
 if __name__=='__main__':unittest.main(verbosity=2)
