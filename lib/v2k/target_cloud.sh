@@ -1398,8 +1398,12 @@ v2k_cloud_target_cutover_impl() {
   local import_result attach_result start_result result_json disk_name source_deploy_params root_volume_result root_volume_json root_volume_update_job root_volume_converted
   local nic_verification checkpoint checkpoint_state
   local service_offering_json="{}" offering_cpu_speed=""
-  local issues_json="[]" inspection_required=false started=false
+  local issues_json="[]" inspection_required=false started=false registration_only=false
   local pool_json pool_path import_volume_id disk_offering_json
+  if v2k_guest_config_registration_only "$manifest"; then
+    registration_only=true
+    [[ "$start_vm" == 0 ]] || return 44
+  fi
 
   runtime="$(v2k_cloud_target_resolve_runtime_json "${manifest}" "${endpoint_arg}" "${api_key_arg}" "${secret_key_arg}" "${cred_file}")"
   endpoint="$(jq -r '.endpoint // ""' <<<"${runtime}")"
@@ -1530,6 +1534,18 @@ v2k_cloud_target_cutover_impl() {
   checkpoint_state="$(v2k_cloud_target_checkpoint_reentry_state "${checkpoint}")"
   case "${checkpoint_state}" in
     complete)
+      if [[ "$registration_only" == true ]] && jq -e '
+        .runtime.cloud as $cloud | $cloud.registration_only==true and $cloud.validated==true
+          and $cloud.guest_configuration_status=="SKIPPED" and $cloud.guest_configuration_verified==false
+      ' "$manifest" >/dev/null; then
+        vm_id="$(jq -r '.vm_id // empty' <<<"$checkpoint")"
+        local registered_vm
+        [[ -n "$vm_id" ]] || return 78
+        registered_vm="$(v2k_cloud_target_vm_json "$endpoint" "$api_key" "$secret_key" "$vm_id")" || return $?
+        jq -e --arg id "$vm_id" '.id==$id' <<<"$registered_vm" >/dev/null || return 78
+        jq -c '.runtime.cloud + {idempotent:true,reused_checkpoint:true}' "$manifest"
+        return 0
+      fi
       migration_cloud_allocation_intent "${manifest}" || return $?
       if [[ "${CLOUD_ALLOCATION_ACTIVE}" == 1 ]] &&
           { jq -e '.inspection_required == true' <<<"${checkpoint}" >/dev/null ||
@@ -1832,6 +1848,17 @@ v2k_cloud_target_cutover_impl() {
     fi
   fi
 
+  if [[ "$registration_only" == true ]]; then
+    local registered_vm
+    registered_vm="$(v2k_cloud_target_vm_json "$endpoint" "$api_key" "$secret_key" "$vm_id")" || return $?
+    if [[ "$inspection_required" == true ]] ||
+       ! jq -e --arg id "$vm_id" '.id==$id and .state=="Stopped"' <<<"$registered_vm" >/dev/null ||
+       ! jq -e '.matched==true' <<<"$nic_verification" >/dev/null; then
+      echo 'Mold registration requires a stopped VM with all volumes and NICs verified.' >&2
+      return 78
+    fi
+  fi
+
   if [[ "$started" == true ]]; then
     local guest_rc=0
     v2k_guest_config_reconcile "$manifest" "$endpoint" "$api_key" "$secret_key" verify || guest_rc=$?
@@ -1866,8 +1893,18 @@ v2k_cloud_target_cutover_impl() {
   local guest_state guest_verified target_complete=true
   guest_state="$(jq -r '.runtime.guest_configuration.status // "LEGACY_UNVERIFIED"' "$manifest")"
   guest_verified="$(jq -r '.runtime.guest_configuration.verified // false' "$manifest")"
-  if [[ "$guest_state" == SKIPPED || "$guest_state" == BOUND || "$guest_state" == STAGED ]]; then target_complete=false; fi
-  result_json="$(jq --arg status "$guest_state" --argjson verified "$guest_verified" --argjson complete "$target_complete" '. + {complete:$complete,guest_configuration_status:$status,guest_configuration_verified:$verified} | if $complete then . else .validated=false | .status=(if $status=="SKIPPED" then "guest_config_skipped" else "bound" end) end' <<<"$result_json")"
+  if [[ "$registration_only" == true ]]; then
+    [[ "$guest_state" == SKIPPED && "$guest_verified" == false ]] || return 78
+  elif [[ "$guest_state" == SKIPPED || "$guest_state" == BOUND || "$guest_state" == STAGED ]]; then
+    target_complete=false
+  fi
+  result_json="$(jq --arg status "$guest_state" --argjson verified "$guest_verified" --argjson complete "$target_complete" \
+    --argjson registration_only "$registration_only" '
+    . + {complete:$complete,guest_configuration_status:$status,guest_configuration_verified:$verified}
+    | if $registration_only then . + {registration_only:true,registered_vm_state:"Stopped"}
+      elif $complete then .
+      else .validated=false | .status=(if $status=="SKIPPED" then "guest_config_skipped" else "bound" end)
+      end' <<<"$result_json")"
   v2k_cloud_target_record_result "${manifest}" "${result_json}" || return 78
   v2k_cloud_target_record_checkpoint "${manifest}" \
     "$(if [[ "$target_complete" == false ]]; then printf guest-config-unverified; elif [[ "${inspection_required}" == "true" ]]; then printf inspection-required; else printf complete; fi)" \

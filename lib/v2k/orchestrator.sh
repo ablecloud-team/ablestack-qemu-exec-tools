@@ -222,7 +222,7 @@ v2k_cmd_run_foreground() {
   local cloud_zone_id="" cloud_service_offering_id="" cloud_network_ids="" cloud_storage_id=""
   local cloud_disk_offering_id="" cloud_host_id="" cloud_account="" cloud_domain_id="" cloud_project_id=""
   local cloud_name="" cloud_display_name="" cloud_cpu_speed=""
-  local init_force_block_device="0"
+  local init_force_block_device="0" register_only=0
 
   # ---------------------------------------------------------------------------
   # 1. Parse Arguments
@@ -241,6 +241,7 @@ v2k_cmd_run_foreground() {
       --compat-profile) compat_profile="${2:-}"; shift 2;;
       --shutdown) shutdown="${2:-}"; shift 2;;
       --kvm-vm-policy) kvm_vm_policy="${2:-}"; shift 2;;
+      --register-only) register_only=1; shift;;
       --incr-interval) incr_interval="${2:-}"; shift 2;;
       --max-incr) max_incr="${2:-}"; shift 2;;
       --converge-threshold-sec) converge_threshold_sec="${2:-}"; shift 2;;
@@ -486,6 +487,22 @@ v2k_cmd_run_foreground() {
   local skip_base=0
   local have_manifest=0
   [[ -f "${V2K_MANIFEST}" ]] && have_manifest=1
+  if [[ "$have_manifest" == 1 ]] && v2k_guest_config_registration_only "$V2K_MANIFEST"; then
+    register_only=1
+  elif [[ "$register_only" == 1 && "$have_manifest" == 1 ]]; then
+    echo 'The existing V2K task uses a different guest configuration mode.' >&2
+    return 44
+  fi
+  if [[ "$register_only" == 1 ]]; then
+    if [[ "$target_provider" != ablestack-cloud && "$have_manifest" == 0 ]] ||
+       [[ "${V2K_GUEST_CONFIG_POLICY:-off}" != off ]] ||
+       [[ -n "${V2K_SOURCE_GUEST_USER:-}${V2K_SOURCE_GUEST_PASSWORD:-}${V2K_SOURCE_GUEST_PASSWORD_FD:-}${V2K_GUEST_CONFIG_MAP_JSON:-}" ]] ||
+       [[ "$kvm_vm_policy" == define-and-start ]]; then
+      echo 'Mold registration only requires guest policy off and cannot start the VM or use guest credentials.' >&2
+      return 44
+    fi
+    export V2K_GUEST_CONFIG_POLICY=off
+  fi
   local cloud_handoff_reentry=0
   if [[ "$have_manifest" == 1 ]] && v2k_cloud_handoff_started "$V2K_MANIFEST"; then
     cloud_handoff_reentry=1
@@ -543,7 +560,10 @@ v2k_cmd_run_foreground() {
   fi
 
   if [[ "${skip_init}" -eq 0 ]]; then
-    v2k_cmd_init "${init_args[@]}"
+    v2k_cmd_init "${init_args[@]}" || return $?
+    if [[ "$register_only" == 1 ]]; then
+      v2k_manifest_runtime_set "$V2K_MANIFEST" ".target.guest_config_completion" '"registration_only"' || return $?
+    fi
   fi
 
   if [[ "${V2K_DRY_RUN:-0}" != 1 ]]; then migration_cloud_allocation_allow_copy "${V2K_MANIFEST}" "${cloud_allocation_copy}" || return $?; fi
@@ -666,6 +686,10 @@ v2k_cmd_run_foreground() {
   fi
 
   local -a cutover_args=(--shutdown "${shutdown}")
+  if [[ "$register_only" == 1 ]]; then
+    cutover_policy_explicit=1
+    cutover_args+=(--define-only --apply)
+  fi
 
   if [[ "${is_windows}" -eq 1 && "${V2K_RUN_WINPE_BOOTSTRAP_AUTO}" == "1" ]]; then
     if [[ "${kvm_vm_policy}" == "none" && "${cutover_policy_explicit}" -eq 0 ]]; then
@@ -727,7 +751,11 @@ v2k_cmd_run_foreground() {
   [[ -n "${cloud_display_name}" ]] && cutover_args+=(--cloud-display-name "${cloud_display_name}")
   [[ -n "${cloud_cpu_speed}" ]] && cutover_args+=(--cloud-cpu-speed "${cloud_cpu_speed}")
 
-  v2k_cmd_cutover "${cutover_args[@]}"
+  v2k_cmd_cutover "${cutover_args[@]}" || return $?
+  if [[ "$register_only" == 1 ]] && ! jq -e '.runtime.cloud.complete==true and .runtime.cloud.registration_only==true' "$V2K_MANIFEST" >/dev/null; then
+    echo 'Mold registration did not reach a verified registration checkpoint.' >&2
+    return 78
+  fi
 
   # Cleanup
   if [[ "${do_cleanup}" == "1" ]]; then

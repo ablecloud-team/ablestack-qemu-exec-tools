@@ -87,25 +87,49 @@ export V2K_GUEST_CONFIG_TIMEOUT=1 N2K_GUEST_CONFIG_TIMEOUT=1
 export V2K_GUEST_CONFIG_POLL_SECONDS=0 N2K_GUEST_CONFIG_POLL_SECONDS=0
 "${TOOL}_cloud_target_cutover" "$CASE/manifest.json" "${DEFINE_ONLY:-0}" 1 "${START:-1}" https://mold.invalid fixture-key fixture-secret ''
 if [[ "${REPEAT:-0}" == 1 ]]; then
-"${TOOL}_cloud_target_cutover" "$CASE/manifest.json" 0 1 1 https://mold.invalid fixture-key fixture-secret ''
+"${TOOL}_cloud_target_cutover" "$CASE/manifest.json" "${DEFINE_ONLY:-0}" 1 "${START:-1}" https://mold.invalid fixture-key fixture-secret ''
 fi
 """
 
 class Handoff(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(prefix='mold-allocation-test-');self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name)
-    def run_cutover(self,tool,policy='falloc',fmt='qcow2',copy=False,bad_cap=False,bad_final=False,bad_start=False,bad_start_state=False,repeat=False,cache="none",guest_status=None,define_only=False,guest_off=False):
+    def run_cutover(self,tool,policy='falloc',fmt='qcow2',copy=False,bad_cap=False,bad_final=False,bad_start=False,bad_start_state=False,repeat=False,cache="none",guest_status=None,define_only=False,guest_off=False,register_only=False):
         case=self.root/(tool+'-'+policy+fmt+str(len(list(self.root.iterdir()))));case.mkdir();(case/'target').mkdir();(case/'fake.py').write_text(FAKE)
         disks=[{'disk_id':'scsi0:'+str(i),'size_bytes':1073741824,'controller':{'kind':'scsi','type':'VirtualLsiLogicSASController'},'transfer':{'base_done':True,'target_path':str(case/'target'/('disk'+str(i)+'.'+fmt))}} for i in range(2)]
         manifest={'source':{'vm':{'name':'fixture','cpu':1,'memory_mb':1024,'firmware':'bios','nics':[{'key':'nic0','label':'nic0','mac':'52:54:00:87:00:01'}]}},'target':{'provider':'ablestack-cloud','format':fmt,'storage':{'type':'file','preallocation':policy,'preallocation_source':'cli',**({'cache_mode':cache} if cache else {})},'dst_root':str(case/'target'),'cloud':{'endpoint':'https://mold.invalid','zone_id':'zone','service_offering_id':'offering','network_ids':['network'],'storage_id':'pool','name':'fixture','allocation_allow_copy':copy}},'disks':disks}
         if guest_status:
             manifest['target']['guest_configuration_plan']={'version':1,'hash':'a'*64,'operation_id':'fixture-operation'}
-        if guest_off:manifest['target']['guest_config_policy']='off'
+        if guest_off or register_only:manifest['target']['guest_config_policy']='off'
+        if register_only:manifest['target']['guest_config_completion']='registration_only'
         (case/'manifest.json').write_text(json.dumps(manifest))
-        env={**os.environ,'REPO':str(ROOT),'CASE':str(case),'TOOL':tool,'BAD_CAP':str(int(bad_cap)),'BAD_FINAL':str(int(bad_final)),'BAD_START':str(int(bad_start)),'BAD_START_STATE':str(int(bad_start_state)),'REPEAT':str(int(repeat)),'GUEST_STATUS':guest_status or 'VERIFIED','DEFINE_ONLY':str(int(define_only)),'START':str(int(not define_only))}
+        env={**os.environ,'REPO':str(ROOT),'CASE':str(case),'TOOL':tool,'BAD_CAP':str(int(bad_cap)),'BAD_FINAL':str(int(bad_final)),'BAD_START':str(int(bad_start)),'BAD_START_STATE':str(int(bad_start_state)),'REPEAT':str(int(repeat)),'GUEST_STATUS':guest_status or 'VERIFIED','DEFINE_ONLY':str(int(define_only or register_only)),'START':str(int(not (define_only or register_only)))}
         r=subprocess.run(['bash','-euo','pipefail','-c',SHELL],env=env,text=True,capture_output=True,timeout=60)
         state=json.loads((case/'mold.json').read_text()) if (case/'mold.json').exists() else {'calls':[]}
         return r,state,json.loads((case/'manifest.json').read_text())
+    def test_v2k_register_only_completes_on_a_stopped_vm_and_reuses_it(self):
+        result, state, manifest = self.run_cutover("v2k", register_only=True, repeat=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cloud = manifest["runtime"]["cloud"]
+        self.assertTrue(cloud["checkpoint"]["complete"])
+        self.assertTrue(cloud["registration_only"])
+        self.assertEqual(cloud["registered_vm_state"], "Stopped")
+        self.assertTrue(cloud["validated"])
+        self.assertFalse(cloud["guest_configuration_verified"])
+        self.assertEqual(cloud["guest_configuration_status"], "SKIPPED")
+        self.assertEqual(state["vm"]["state"], "Stopped")
+        calls = [entry["api"] for entry in state["calls"]]
+        self.assertEqual(calls.count("deployVirtualMachineForVolume"), 1)
+        self.assertEqual(calls.count("importVolume"), 2)
+        self.assertNotIn("startVirtualMachine", calls)
+        self.assertNotIn("reconcileMigratedGuestConfiguration", calls)
+
+    def test_v2k_register_only_does_not_hide_volume_verification_failure(self):
+        result, state, manifest = self.run_cutover("v2k", register_only=True, bad_final=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(manifest["runtime"]["cloud"]["checkpoint"]["complete"])
+        self.assertNotIn("startVirtualMachine", [entry["api"] for entry in state["calls"]])
+
     def test_policy_lasts_through_both_actual_cutover_functions(self):
         for tool in ['v2k','n2k']:
             for fmt,modes in [('qcow2',['off','metadata','falloc','full']),('raw',['off','falloc','full'])]:

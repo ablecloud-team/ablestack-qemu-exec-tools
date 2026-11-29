@@ -3948,6 +3948,11 @@ v2k_cmd_cutover() {
     define_only=1
   fi
 
+  if v2k_guest_config_registration_only "$V2K_MANIFEST" && [[ "$start_vm" == 1 ]]; then
+    echo 'Mold registration only cannot start the target VM.' >&2
+    return 44
+  fi
+
   # Once import has been attempted, reconcile only through Mold APIs.
   # Never shut down the source again or patch/bootstrap an owned image.
   if v2k_cloud_handoff_started "$V2K_MANIFEST"; then
