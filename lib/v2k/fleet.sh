@@ -1022,7 +1022,9 @@ _v2k_fleet_run_core() {
   local slots_per_vm=2
 
   for vm in "${vms[@]}"; do
-    if [[ "${split}" == "phase2" ]]; then
+    if [[ -n "${V2K_CLOUD_TASK_WORKDIR:-}" ]]; then
+      workdir_of["${vm}"]="${V2K_CLOUD_TASK_WORKDIR}"
+    elif [[ "${split}" == "phase2" ]]; then
       if ! v2k_fleet_vm_has_phase1_done "${vm}"; then
         v2k_fleet_log "${fleet_log}" "[${vm}] phase2 skip: no phase1-done history found"
         v2k_fleet_update_state_simple "${state_json_of[${vm}]}" "${vm}" "${split}" "skipped" ""
@@ -1152,7 +1154,22 @@ v2k_fleet_cmd_run() {
   # [?˜ì •] VM ?°ì´?°ê? ?ˆëŠ” ?¤ì œ ë£¨íŠ¸ ?”ë ‰? ë¦¬ ì§€??
   local data_root="${V2K_WORKDIR:-/var/lib/ablestack-v2k}"
 
+  # An API task owns a particular manifest. Fleet CLI callers without this
+  # setting can still discover and queue several VMs using the default root.
+  if [[ -n "${V2K_CLOUD_TASK_WORKDIR:-}" ]]; then
+    [[ "${V2K_CLOUD_TASK_WORKDIR}" == /* && "${V2K_CLOUD_TASK_WORKDIR}" == "${V2K_WORKDIR}" && ${#vms[@]} -eq 1 ]] ||
+      v2k_fleet_die "Cloud task workdir requires one VM and an explicit absolute workdir"
+    if [[ "${split}" == phase2 ]]; then
+      jq -e --arg vm "${vms[0]}" '.source.vm.name == $vm and .phases["split.phase1"].done == true'         "${V2K_CLOUD_TASK_WORKDIR}/manifest.json" >/dev/null 2>&1 ||
+        v2k_fleet_die "Cloud task workdir is missing the matching completed phase1 manifest"
+    fi
+  fi
+
   for vm in "${vms[@]}"; do
+      if [[ -n "${V2K_CLOUD_TASK_WORKDIR:-}" ]]; then
+          pending_vms+=("${vm}")
+          continue
+      fi
       local skip=0
       # [?˜ì •] VMë³??”ë ‰? ë¦¬ ê²½ë¡œ ?˜ì • (fleet ?œì™¸)
       local current_vm_dir="${data_root}/${vm}"
@@ -1689,13 +1706,20 @@ v2k_fleet_cmd_status() {
   local root_dir="${V2K_WORKDIR:-/var/lib/ablestack-v2k}"
   [[ -d "${root_dir}" ]] || { echo "No data found in ${root_dir}"; return 0; }
 
-  local -a items_json=()
+  local -a items_json=() vm_dirs=("${root_dir}"/*)
   local d vm_name
+  if [[ -n "${V2K_CLOUD_TASK_WORKDIR:-}" ]]; then
+    [[ "${V2K_CLOUD_TASK_WORKDIR}" == "${root_dir}" && ${#filter_vms[@]} -eq 1 ]] ||
+      v2k_fleet_die "Cloud task status requires a matching workdir and one VM"
+    vm_dirs=("${root_dir}")
+  fi
 
-  # Iterate through all VM directories in the work root
-  for d in "${root_dir}"/*; do
+  for d in "${vm_dirs[@]}"; do
     [[ -d "$d" ]] || continue
     vm_name="$(basename "$d")"
+    if [[ -n "${V2K_CLOUD_TASK_WORKDIR:-}" ]]; then
+      vm_name="${filter_vms[0]}"
+    fi
 
     # Skip metadata directory
     [[ "${vm_name}" == "fleet" ]] && continue
@@ -1714,14 +1738,19 @@ v2k_fleet_cmd_status() {
 
     # Find latest run_id
     local latest_run_id
-    latest_run_id=$(ls -1t "$d" 2>/dev/null | head -n 1 || true)
-    
-    if [[ -z "${latest_run_id}" ]]; then
-      continue
+    local current_vm_dir
+    if [[ -n "${V2K_CLOUD_TASK_WORKDIR:-}" ]]; then
+      latest_run_id="$(basename "$d")"
+      current_vm_dir="$d"
+    else
+      latest_run_id=$(ls -1t "$d" 2>/dev/null | head -n 1 || true)
+      [[ -n "${latest_run_id}" ]] || continue
+      current_vm_dir="$d/${latest_run_id}"
     fi
-
-    local current_vm_dir="$d/${latest_run_id}"
     local current_manifest="${current_vm_dir}/manifest.json"
+    if [[ -n "${V2K_CLOUD_TASK_WORKDIR:-}" && -f "${current_manifest}" ]]; then
+      jq -e --arg vm "${vm_name}" '.source.vm.name == $vm' "${current_manifest}" >/dev/null 2>&1 || continue
+    fi
     local phase="unknown"
     local state="unknown"
     local step="-"
@@ -1815,7 +1844,7 @@ v2k_fleet_cmd_status() {
       fi
     fi
 
-    local short_wd="${vm_name}/${latest_run_id}"
+    local short_wd="${V2K_CLOUD_TASK_WORKDIR:-${vm_name}/${latest_run_id}}"
 
     if [[ "${json_out}" -eq 1 ]]; then
       items_json+=("$(jq -cn --arg vm "${vm_name}" --arg ph "${phase}" --arg st "${state}" \
