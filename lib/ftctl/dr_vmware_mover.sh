@@ -1566,6 +1566,7 @@ data = {
     "cleanedAtEpochMs": now_ms if lifecycle_state == "CLEANED" else None,
     "cleanupErrorCode": error_code if lifecycle_state == "CLEANUP_FAILED" else "",
     "cleanupMessage": message if lifecycle_state == "CLEANUP_FAILED" else "",
+    "cleanupRetryable": lifecycle_state == "CLEANUP_FAILED",
 }
 tmp = path + ".tmp"
 with open(tmp, "w", encoding="utf-8") as fh:
@@ -1743,117 +1744,6 @@ ftctl_vmware_mover_snapshot_ref_from_object_collect() {
   ftctl_vmware_mover_snapshot_ref_from_tree "$@"
 }
 
-ftctl_vmware_mover_snapshot_name_from_tree() {
-  local json_path="${1-}" snapshot_ref="${2-}"
-  [[ -s "${json_path}" && -n "${snapshot_ref}" ]] || return 1
-  python3 - "${json_path}" "${snapshot_ref}" <<'PY'
-import json
-import sys
-
-path, expected_ref = sys.argv[1:3]
-try:
-    with open(path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-except (OSError, UnicodeError, json.JSONDecodeError):
-    sys.exit(1)
-
-def scalar(value):
-    return "" if value is None or isinstance(value, (dict, list)) else str(value)
-
-def ref_value(value):
-    if isinstance(value, str):
-        return value
-    if isinstance(value, dict):
-        for key in ("Value", "value", "MoRef", "moRef", "moid", "id"):
-            result = scalar(value.get(key))
-            if result:
-                return result
-    return ""
-
-def walk(value):
-    if isinstance(value, dict):
-        node_ref = ref_value(value.get("Snapshot") or value.get("snapshot"))
-        if node_ref == expected_ref:
-            name = scalar(value.get("Name") or value.get("name"))
-            if name:
-                return name
-        for child in value.values():
-            result = walk(child)
-            if result:
-                return result
-    elif isinstance(value, list):
-        for child in value:
-            result = walk(child)
-            if result:
-                return result
-    return ""
-
-result = walk(data)
-if result:
-    print(result)
-    sys.exit(0)
-sys.exit(1)
-PY
-}
-
-ftctl_vmware_mover_snapshot_subtree_is_owned() {
-  local json_path="${1-}" snapshot_ref="${2-}" snapshot_name="${3-}"
-  [[ -s "${json_path}" && -n "${snapshot_ref}" && -n "${snapshot_name}" ]] || return 1
-  python3 - "${json_path}" "${snapshot_ref}" "${snapshot_name}" <<'PY'
-import json
-import re
-import sys
-
-path, expected_ref, expected_name = sys.argv[1:4]
-try:
-    with open(path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-except (OSError, UnicodeError, json.JSONDecodeError):
-    sys.exit(1)
-
-prefix = re.sub(r"-cycle-[0-9]+$", "-cycle-", expected_name)
-
-def ref_value(value):
-    if isinstance(value, str):
-        return value
-    if isinstance(value, dict):
-        for key in ("Value", "value", "MoRef", "moRef", "moid", "id"):
-            result = value.get(key)
-            if result is not None and not isinstance(result, (dict, list)):
-                return str(result)
-    return ""
-
-def find(value):
-    if isinstance(value, dict):
-        if ref_value(value.get("Snapshot") or value.get("snapshot")) == expected_ref:
-            return value
-        for child in value.values():
-            result = find(child)
-            if result is not None:
-                return result
-    elif isinstance(value, list):
-        for child in value:
-            result = find(child)
-            if result is not None:
-                return result
-    return None
-
-def owned(value):
-    if isinstance(value, dict):
-        if "Snapshot" in value or "snapshot" in value:
-            name = str(value.get("Name") or value.get("name") or "")
-            if not name or not (name == expected_name or name.startswith(prefix)):
-                return False
-        return all(owned(child) for child in value.values())
-    if isinstance(value, list):
-        return all(owned(child) for child in value)
-    return True
-
-node = find(data)
-sys.exit(0 if node is not None and owned(node) else 1)
-PY
-}
-
 ftctl_vmware_mover_resolve_run_snapshot_ref() {
   local govc_bin="${1-}" endpoint="${2-}" username="${3-}" password_file="${4-}" tls_verify="${5-}" source_vm_ref="${6-}" snapshot_name="${7-}"
   local object_collect_json snapshot_tree snapshot_ref
@@ -1896,48 +1786,9 @@ ftctl_vmware_mover_resolve_run_snapshot_ref() {
   return 1
 }
 
-ftctl_vmware_mover_resolve_snapshot_name_by_ref() {
-  local govc_bin="${1-}" endpoint="${2-}" username="${3-}" password_file="${4-}" tls_verify="${5-}" source_vm_ref="${6-}" snapshot_ref="${7-}"
-  local object_collect_json snapshot_tree snapshot_name
-
-  FTCTL_DR_VMWARE_LAST_SNAPSHOT_NAME=""
-  [[ -x "${govc_bin}" && -n "${source_vm_ref}" && -n "${snapshot_ref}" && -s "${password_file}" ]] || return 1
-
-  object_collect_json="$(mktemp -p "${FTCTL_DR_VMWARE_MOVER_LOG_DIR}" vmware-snapshot-object-collect.XXXXXX.json)"
-  if GOVC_URL="$(ftctl_vmware_mover_govc_url "${endpoint}")" \
-    GOVC_USERNAME="${username}" \
-    GOVC_PASSWORD="$(cat "${password_file}")" \
-    GOVC_INSECURE="$([[ "${tls_verify}" == "true" ]] && printf 'false' || printf 'true')" \
-      "${govc_bin}" object.collect -json "${source_vm_ref}" snapshot.rootSnapshotList > "${object_collect_json}" 2>/dev/null; then
-    snapshot_name="$(ftctl_vmware_mover_snapshot_name_from_tree "${object_collect_json}" "${snapshot_ref}" || true)"
-    if [[ -n "${snapshot_name}" ]]; then
-      FTCTL_DR_VMWARE_LAST_SNAPSHOT_NAME="${snapshot_name}"
-      rm -f "${object_collect_json}"
-      return 0
-    fi
-  fi
-  rm -f "${object_collect_json}"
-
-  snapshot_tree="$(mktemp -p "${FTCTL_DR_VMWARE_MOVER_LOG_DIR}" vmware-snapshot-tree.XXXXXX.json)"
-  if GOVC_URL="$(ftctl_vmware_mover_govc_url "${endpoint}")" \
-    GOVC_USERNAME="${username}" \
-    GOVC_PASSWORD="$(cat "${password_file}")" \
-    GOVC_INSECURE="$([[ "${tls_verify}" == "true" ]] && printf 'false' || printf 'true')" \
-      "${govc_bin}" snapshot.tree -vm "${source_vm_ref}" -json > "${snapshot_tree}" 2>/dev/null; then
-    snapshot_name="$(ftctl_vmware_mover_snapshot_name_from_tree "${snapshot_tree}" "${snapshot_ref}" || true)"
-    if [[ -n "${snapshot_name}" ]]; then
-      FTCTL_DR_VMWARE_LAST_SNAPSHOT_NAME="${snapshot_name}"
-      rm -f "${snapshot_tree}"
-      return 0
-    fi
-  fi
-  rm -f "${snapshot_tree}"
-  return 1
-}
-
 ftctl_vmware_mover_create_run_snapshot() {
   local govc_bin="${1-}" endpoint="${2-}" username="${3-}" password_file="${4-}" tls_verify="${5-}" source_vm_ref="${6-}" snapshot_name="${7-}"
-  local snapshot_error pending_cleanup_rc=0
+  local snapshot_error pending_cleanup_rc=0 snapshot_rc=0
   [[ -x "${govc_bin}" ]] || return 73
   [[ -n "${source_vm_ref}" && -n "${snapshot_name}" ]] || return 73
   mkdir -p "${FTCTL_DR_VMWARE_MOVER_LOG_DIR}"
@@ -1949,21 +1800,26 @@ ftctl_vmware_mover_create_run_snapshot() {
     [[ "${pending_cleanup_rc}" == "0" ]] || return "${pending_cleanup_rc}"
   fi
   snapshot_error="$(mktemp -p "${FTCTL_DR_VMWARE_MOVER_LOG_DIR}" vmware-snapshot-create.XXXXXX.log)"
-  if ! GOVC_URL="$(ftctl_vmware_mover_govc_url "${endpoint}")" \
+  GOVC_URL="$(ftctl_vmware_mover_govc_url "${endpoint}")" \
     GOVC_USERNAME="${username}" \
     GOVC_PASSWORD="$(cat "${password_file}")" \
     GOVC_INSECURE="$([[ "${tls_verify}" == "true" ]] && printf 'false' || printf 'true')" \
-      "${govc_bin}" snapshot.create -vm "${source_vm_ref}" -m=false -q=false "${snapshot_name}" >/dev/null 2>"${snapshot_error}"; then
-    if ftctl_vmware_mover_is_source_transport_failure "$(cat "${snapshot_error}" 2>/dev/null || true)"; then
-      ftctl_vmware_mover_write_source_snapshot_status false "DR_SOURCE_SITE_UNAVAILABLE" \
-        "VMware source site is temporarily unreachable" "${source_vm_ref}" "${snapshot_name}" "" false false ""
-      rm -f "${snapshot_error}"
-      return 98
-    fi
-    ftctl_vmware_mover_write_source_snapshot_status false "DR_VMWARE_VDDK_CONNECT_INVALID" \
-      "Failed to create VMware source snapshot" "${source_vm_ref}" "${snapshot_name}" "" false false ""
+      "${govc_bin}" snapshot.create -vm "${source_vm_ref}" -m=false -q=false "${snapshot_name}" \
+        >/dev/null 2>"${snapshot_error}" || snapshot_rc=$?
+  if [[ "${snapshot_rc}" != "0" ]]; then
+    ftctl_vmware_mover_snapshot_command_error "snapshot creation" "${snapshot_error}" "${snapshot_rc}"
+    case "${FTCTL_DR_VMWARE_SNAPSHOT_ERROR_CODE}" in
+      DR_SOURCE_SITE_UNAVAILABLE) snapshot_rc=98 ;;
+      DR_VMWARE_SNAPSHOT_ACCESS_DENIED) snapshot_rc=117 ;;
+      *)
+        FTCTL_DR_VMWARE_SNAPSHOT_ERROR_CODE="DR_VMWARE_SNAPSHOT_CREATE_FAILED"
+        snapshot_rc=118
+        ;;
+    esac
+    ftctl_vmware_mover_write_source_snapshot_status false "${FTCTL_DR_VMWARE_SNAPSHOT_ERROR_CODE}" \
+      "${FTCTL_DR_VMWARE_SNAPSHOT_ERROR_MESSAGE}" "${source_vm_ref}" "${snapshot_name}" "" false false ""
     rm -f "${snapshot_error}"
-    return 73
+    return "${snapshot_rc}"
   fi
   rm -f "${snapshot_error}"
 
@@ -1986,51 +1842,142 @@ ftctl_vmware_mover_create_run_snapshot() {
     "${FTCTL_DR_VMWARE_LAST_SNAPSHOT_RESOLVE_METHOD}" "ACTIVE" "${FTCTL_DR_VMWARE_LAST_SNAPSHOT_REF}"
 }
 
+# Collect one authoritative property. A failed or malformed read cannot prove absence.
+ftctl_vmware_mover_read_snapshot_tree() {
+  local govc_bin="$1" source_vm_ref="$2" snapshot_error="$3" rc=0
+  FTCTL_DR_VMWARE_SNAPSHOT_TREE="$(timeout "${FTCTL_DR_VMWARE_SNAPSHOT_CLEANUP_TIMEOUT:-60}" \
+    "${govc_bin}" object.collect -json "${source_vm_ref}" snapshot.rootSnapshotList 2>"${snapshot_error}")" || rc=$?
+  if [[ "${rc}" != "0" ]]; then
+    ftctl_vmware_mover_snapshot_command_error "snapshot inventory" "${snapshot_error}" "${rc}"
+    return 1
+  fi
+}
+
+ftctl_vmware_mover_snapshot_command_error() {
+  local operation="$1" error_file="$2" rc="$3" detail
+  detail="$(cat "${error_file}")"
+  if [[ "${rc}" == "124" ]] || ftctl_vmware_mover_is_source_transport_failure "${detail}" \
+      || grep -Eiq 'x509:|tls handshake' <<< "${detail}"; then
+    FTCTL_DR_VMWARE_SNAPSHOT_ERROR_CODE="DR_SOURCE_SITE_UNAVAILABLE"
+    FTCTL_DR_VMWARE_SNAPSHOT_ERROR_MESSAGE="VMware source site did not respond during ${operation}"
+  elif grep -Eiq 'NoPermission|InvalidLogin|NotAuthenticated|Permission to perform this operation was denied|permission denied|not authorized|incorrect user name or password|401[[:space:]]|403[[:space:]]' <<< "${detail}"; then
+    FTCTL_DR_VMWARE_SNAPSHOT_ERROR_CODE="DR_VMWARE_SNAPSHOT_ACCESS_DENIED"
+    FTCTL_DR_VMWARE_SNAPSHOT_ERROR_MESSAGE="VMware credentials lack authentication or permission for ${operation}"
+  else
+    FTCTL_DR_VMWARE_SNAPSHOT_ERROR_CODE="DR_VMWARE_SNAPSHOT_CLEANUP_FAILED"
+    FTCTL_DR_VMWARE_SNAPSHOT_ERROR_MESSAGE="VMware ${operation} did not complete"
+  fi
+}
+
+ftctl_vmware_mover_owned_snapshot_refs() {
+  local snapshot_ref="$1" snapshot_name="$2"
+  python3 -c '
+import json
+import re
+import sys
+
+ref, name = sys.argv[1:]
+
+def identity(node):
+    value = node.get("Snapshot") or node.get("snapshot")
+    if isinstance(value, dict):
+        value = value.get("Value") or value.get("value")
+    return value
+
+def snapshot_name(node):
+    return node.get("Name") or node.get("name")
+
+def snapshot_nodes(children):
+    if not isinstance(children, list):
+        raise ValueError("Invalid snapshot tree")
+    for node in children:
+        if not re.fullmatch(r"snapshot-[0-9]+", identity(node) or "") or not snapshot_name(node):
+            raise ValueError("Invalid snapshot identity")
+        yield node
+        child_nodes = node.get("childSnapshotList", node.get("ChildSnapshotList"))
+        yield from snapshot_nodes([] if child_nodes is None else child_nodes)
+
+try:
+    result = json.load(sys.stdin)
+    if not isinstance(result, list) or len(result) != 1:
+        raise ValueError("Invalid property response")
+    prop = result[0]
+    if prop.get("name") != "snapshot.rootSnapshotList" or "val" not in prop:
+        raise ValueError("Missing snapshot property")
+    tree = prop["val"]
+    if isinstance(tree, dict):
+        tree = tree["_value"]
+    nodes = list(snapshot_nodes([] if tree is None else tree))
+    matches = [node for node in nodes if (identity(node) == ref if ref else snapshot_name(node) == name)]
+    if not matches:
+        sys.exit(0)
+    if len(matches) != 1:
+        raise ValueError("Ambiguous snapshot identity")
+    root = matches[0]
+    descendants = list(snapshot_nodes([root]))[1:]
+    owner_prefix = re.fullmatch(r"(ftctl-dr-.+-cycle-)[0-9]+", snapshot_name(root))
+    for child in descendants:
+        child_name = snapshot_name(child)
+        if not owner_prefix or not re.fullmatch(re.escape(owner_prefix[1]) + r"[0-9]+", child_name):
+            sys.exit(3)
+    # Process individual stable references from leaves to root, with no recursive delete.
+    print(json.dumps({"name": snapshot_name(root), "refs": [identity(node) for node in reversed([root, *descendants])]}))
+except (AttributeError, KeyError, TypeError, ValueError):
+    sys.exit(2)
+' "${snapshot_ref}" "${snapshot_name}"
+}
+
 ftctl_vmware_mover_remove_run_snapshot() {
   local govc_bin="${1-}" endpoint="${2-}" username="${3-}" password_file="${4-}" tls_verify="${5-}" source_vm_ref="${6-}" snapshot_name="${7-}" snapshot_ref="${8-}"
-  local verified_name="${snapshot_name}" remove_selector="${snapshot_name}" remove_children="false" object_collect_json
-  [[ -x "${govc_bin}" && -n "${source_vm_ref}" ]] || return 0
-  [[ -s "${password_file}" ]] || return 0
+  local snapshot_error selection selected_ref root_ref rc=0
+  local GOVC_URL GOVC_USERNAME GOVC_PASSWORD GOVC_INSECURE
   FTCTL_DR_VMWARE_REMOVED_SNAPSHOT_NAME=""
-  if [[ -n "${snapshot_ref}" ]]; then
-    if ! ftctl_vmware_mover_resolve_snapshot_name_by_ref "${govc_bin}" "${endpoint}" "${username}" \
-        "${password_file}" "${tls_verify}" "${source_vm_ref}" "${snapshot_ref}"; then
-      return 0
+  FTCTL_DR_VMWARE_SNAPSHOT_ERROR_CODE="DR_VMWARE_SNAPSHOT_CLEANUP_FAILED"
+  FTCTL_DR_VMWARE_SNAPSHOT_ERROR_MESSAGE="Could not verify VMware source snapshot cleanup"
+  if [[ ! -x "${govc_bin}" || -z "${source_vm_ref}" || ( -z "${snapshot_name}" && -z "${snapshot_ref}" ) ]]; then
+    return 1
+  fi
+  if [[ ! -s "${password_file}" ]]; then
+    FTCTL_DR_VMWARE_SNAPSHOT_ERROR_CODE="DR_VMWARE_SNAPSHOT_ACCESS_DENIED"
+    FTCTL_DR_VMWARE_SNAPSHOT_ERROR_MESSAGE="VMware credentials are unavailable for source snapshot cleanup"
+    return 1
+  fi
+  GOVC_URL="$(ftctl_vmware_mover_govc_url "${endpoint}")"
+  GOVC_USERNAME="${username}"
+  GOVC_PASSWORD="$(cat "${password_file}")"
+  GOVC_INSECURE="$([[ "${tls_verify}" == "true" ]] && printf 'false' || printf 'true')"
+  export GOVC_URL GOVC_USERNAME GOVC_PASSWORD GOVC_INSECURE
+  snapshot_error="$(mktemp -p "${FTCTL_DR_VMWARE_MOVER_LOG_DIR}" vmware-snapshot-cleanup.XXXXXX.log)" || return 1
+  if ! ftctl_vmware_mover_read_snapshot_tree "${govc_bin}" "${source_vm_ref}" "${snapshot_error}"; then
+    rm -f "${snapshot_error}"
+    return 1
+  fi
+  selection="$(ftctl_vmware_mover_owned_snapshot_refs "${snapshot_ref}" "${snapshot_name}" <<< "${FTCTL_DR_VMWARE_SNAPSHOT_TREE}")" || rc=$?
+  if [[ "${rc}" != "0" || -z "${selection}" ]]; then
+    rm -f "${snapshot_error}"
+    if [[ "${rc}" == "3" ]]; then
+      FTCTL_DR_VMWARE_SNAPSHOT_ERROR_CODE="DR_VMWARE_SNAPSHOT_OWNERSHIP_CONFLICT"
+      FTCTL_DR_VMWARE_SNAPSHOT_ERROR_MESSAGE="VMware source snapshot has an externally owned descendant"
     fi
-    verified_name="${FTCTL_DR_VMWARE_LAST_SNAPSHOT_NAME}"
-    object_collect_json="$(mktemp -p "${FTCTL_DR_VMWARE_MOVER_LOG_DIR}" vmware-snapshot-owned.XXXXXX.json)"
-    if ! GOVC_URL="$(ftctl_vmware_mover_govc_url "${endpoint}")" \
-      GOVC_USERNAME="${username}" \
-      GOVC_PASSWORD="$(cat "${password_file}")" \
-      GOVC_INSECURE="$([[ "${tls_verify}" == "true" ]] && printf 'false' || printf 'true')" \
-        "${govc_bin}" object.collect -json "${source_vm_ref}" snapshot.rootSnapshotList > "${object_collect_json}" 2>/dev/null \
-        || ! ftctl_vmware_mover_snapshot_subtree_is_owned "${object_collect_json}" "${snapshot_ref}" "${verified_name}"; then
-      rm -f "${object_collect_json}"
+    return "${rc}"
+  fi
+  FTCTL_DR_VMWARE_REMOVED_SNAPSHOT_NAME="$(jq -r '.name' <<< "${selection}")"
+  while IFS= read -r selected_ref; do
+    timeout "${FTCTL_DR_VMWARE_SNAPSHOT_CLEANUP_TIMEOUT:-60}" "${govc_bin}" snapshot.remove \
+      -vm "${source_vm_ref}" -r=false "${selected_ref}" >/dev/null 2>"${snapshot_error}" || rc=$?
+    if [[ "${rc}" != "0" ]]; then
+      ftctl_vmware_mover_snapshot_command_error "snapshot deletion" "${snapshot_error}" "${rc}"
+      rm -f "${snapshot_error}"
       return 1
     fi
-    rm -f "${object_collect_json}"
-    remove_selector="${snapshot_ref}"
-    remove_children="true"
-  fi
-  [[ -n "${verified_name}" ]] || return 0
-  FTCTL_DR_VMWARE_REMOVED_SNAPSHOT_NAME="${verified_name}"
-  if ! GOVC_URL="$(ftctl_vmware_mover_govc_url "${endpoint}")" \
-    GOVC_USERNAME="${username}" \
-    GOVC_PASSWORD="$(cat "${password_file}")" \
-    GOVC_INSECURE="$([[ "${tls_verify}" == "true" ]] && printf 'false' || printf 'true')" \
-      timeout "${FTCTL_DR_VMWARE_SNAPSHOT_CLEANUP_TIMEOUT:-60}" "${govc_bin}" snapshot.remove \
-        -vm "${source_vm_ref}" "-r=${remove_children}" "${remove_selector}" >/dev/null 2>&1; then
-    return 1
-  fi
-  if [[ -n "${snapshot_ref}" ]] && ftctl_vmware_mover_resolve_snapshot_name_by_ref \
-      "${govc_bin}" "${endpoint}" "${username}" "${password_file}" "${tls_verify}" "${source_vm_ref}" "${snapshot_ref}"; then
-    return 1
-  fi
-  if [[ -z "${snapshot_ref}" ]] && ftctl_vmware_mover_resolve_run_snapshot_ref \
-      "${govc_bin}" "${endpoint}" "${username}" "${password_file}" "${tls_verify}" "${source_vm_ref}" "${verified_name}"; then
-    return 1
-  fi
-  return 0
+  done < <(jq -r '.refs[]' <<< "${selection}")
+
+  ftctl_vmware_mover_read_snapshot_tree "${govc_bin}" "${source_vm_ref}" "${snapshot_error}" || rc=$?
+  rm -f "${snapshot_error}"
+  [[ "${rc}" == "0" ]] || return 1
+  root_ref="$(jq -r '.refs[-1]' <<< "${selection}")"
+  selection="$(ftctl_vmware_mover_owned_snapshot_refs "${root_ref}" "" <<< "${FTCTL_DR_VMWARE_SNAPSHOT_TREE}")" || return 1
+  [[ -z "${selection}" ]]
 }
 
 ftctl_vmware_mover_cleanup_pending_snapshot() {
@@ -2050,8 +1997,8 @@ ftctl_vmware_mover_cleanup_pending_snapshot() {
       "snapshot-ref" "CLEANED" "${snapshot_ref}" "${snapshot_name}"
     return 0
   fi
-  ftctl_vmware_mover_write_source_snapshot_status false "DR_VMWARE_SNAPSHOT_CLEANUP_PENDING" \
-    "Previous VMware source snapshot cleanup is not complete" "${source_vm_ref}" "" "${snapshot_ref}" true true \
+  ftctl_vmware_mover_write_source_snapshot_status false "${FTCTL_DR_VMWARE_SNAPSHOT_ERROR_CODE}" \
+    "${FTCTL_DR_VMWARE_SNAPSHOT_ERROR_MESSAGE}" "${source_vm_ref}" "" "${snapshot_ref}" true true \
     "snapshot-ref" "CLEANUP_FAILED" "${snapshot_ref}" "${snapshot_name}"
   return 99
 }
@@ -2077,8 +2024,8 @@ ftctl_vmware_mover_cleanup() {
         "${FTCTL_DR_VMWARE_LAST_SNAPSHOT_RESOLVE_METHOD:-}" "CLEANED" "${last_ref}"
     else
       cleanup_rc=1
-      ftctl_vmware_mover_write_source_snapshot_status false "DR_VMWARE_SNAPSHOT_CLEANUP_FAILED" \
-        "VMware source snapshot cleanup failed" \
+      ftctl_vmware_mover_write_source_snapshot_status false "${FTCTL_DR_VMWARE_SNAPSHOT_ERROR_CODE}" \
+        "${FTCTL_DR_VMWARE_SNAPSHOT_ERROR_MESSAGE}" \
         "${FTCTL_DR_VMWARE_SOURCE_VM_REF_EFFECTIVE:-}" "${FTCTL_DR_VMWARE_RUN_SNAPSHOT_NAME:-}" "${last_ref}" true true \
         "${FTCTL_DR_VMWARE_LAST_SNAPSHOT_RESOLVE_METHOD:-}" "CLEANUP_FAILED" "${last_ref}"
     fi
@@ -2325,10 +2272,11 @@ main() {
       if [[ "${mover_rc}" == "81" ]]; then
         ftctl_vmware_mover_die 81 "DR_VMWARE_SNAPSHOT_REF_UNRESOLVED: VMware source snapshot was created but its MoRef could not be resolved"
       fi
-      if [[ "${mover_rc}" == "98" ]]; then
-        ftctl_vmware_mover_die 98 "DR_SOURCE_SITE_UNAVAILABLE: VMware source site is temporarily unreachable"
+      if [[ -n "${FTCTL_DR_VMWARE_SNAPSHOT_ERROR_CODE:-}" ]]; then
+        ftctl_vmware_mover_die "${mover_rc}" \
+          "${FTCTL_DR_VMWARE_SNAPSHOT_ERROR_CODE}: ${FTCTL_DR_VMWARE_SNAPSHOT_ERROR_MESSAGE}"
       fi
-      ftctl_vmware_mover_die "${mover_rc:-73}" "DR_VMWARE_VDDK_CONNECT_INVALID: failed to create VMware source snapshot"
+      ftctl_vmware_mover_die "${mover_rc}" "DR_VMWARE_SNAPSHOT_CREATE_FAILED: VMware source snapshot could not be prepared"
     fi
     snapshot_ref="${FTCTL_DR_VMWARE_LAST_SNAPSHOT_REF}"
     snapshot_created="true"
