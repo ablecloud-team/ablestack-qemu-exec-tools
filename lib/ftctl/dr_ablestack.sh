@@ -2545,7 +2545,7 @@ ftctl_dr_ablestack_transfer_target_format() {
   printf -v "${out_var}" '%s' "${transfer_format}"
 }
 
-ftctl_dr_ablestack_full_seed_once() {
+ftctl_dr_ablestack_full_seed_once() (
   local plan="${1-}" run="${2-}" profile_file="${3-}" disk_map="${4-}" manifest_path="${5-}" checkpoint_path="${6-}"
   local requested_mode="${7-FULL_SEED}" effective_mode="${8-FULL_SEED}" reseed_reason="${9-}"
   local cycle_sequence="${10-}"
@@ -2554,6 +2554,8 @@ ftctl_dr_ablestack_full_seed_once() {
   local remote_transport="0" remote_path="" export_name="" export_port="" export_host="" vm_name=""
   local qcow2_transfer_mode="generic" disk_count="0" disk_index=0 backup_result=""
   local disk_transferred_bytes="0" total_transferred_bytes="0"
+  local seed_snapshot="" source_spec="" baseline="" input_path="" rbd_copy_started=0
+  local -A seed_sources=() seed_baselines=() previous_seeds=()
   local FTCTL_DR_TRANSFER_AGGREGATE_TOTAL_BYTES="0" FTCTL_DR_TRANSFER_AGGREGATE_COMPLETED_BYTES="0"
 
   ftctl_dr_ablestack_prepare_targets "${plan}" "${run}" "${profile_file}" "${disk_map}" "${manifest_path}" "${checkpoint_path}" || return $?
@@ -2577,10 +2579,44 @@ ftctl_dr_ablestack_full_seed_once() {
         "${plan}" "${cycle_sequence:-${run}}" "${disk_map}" 1 || return $?
       qcow2_transfer_mode="offline"
     fi
+  elif [[ "${site_agent_transport}" == "1" ]]; then
+    # The seed must copy the same point that subsequent RBD diffs use.
+    # Taking the first snapshot after the copy can skip concurrent writes.
+    seed_snapshot="$(ftctl_dr_ablestack_snapshot_name "${plan}" "seed-${BASHPID}-${RANDOM}")"
+    ftctl_ensure_dir "$(ftctl_dr_ablestack_checkpoint_dir "${plan}")" "0755"
+    trap '
+      for device in "${!seed_sources[@]}"; do
+        rbd snap rm "${seed_sources[${device}]}@${seed_snapshot}" >/dev/null 2>&1 || true
+        baseline="${seed_baselines[${device}]}"
+        rm -f -- "${baseline}.${seed_snapshot}"
+        if [[ "${rbd_copy_started}" == "1" ]]; then
+          # A partial seed has changed the target. Force a full retry.
+          rm -f -- "${baseline}"
+          if [[ -n "${previous_seeds[${device}]}" ]]; then
+            rbd snap rm "${seed_sources[${device}]}@${previous_seeds[${device}]}" >/dev/null 2>&1 || true
+          fi
+        fi
+      done
+    ' EXIT
+    source_at="$(ftctl_now_iso8601)"
+    while IFS= read -r disk_json; do
+      device="$(ftctl_dr_ablestack_disk_json_field "${disk_json}" device)"
+      source_path="$(ftctl_dr_ablestack_disk_json_field "${disk_json}" sourcePath)"
+      ftctl_dr_ablestack_rbd_spec_from_path "${source_path}" source_spec || return 32
+      baseline="$(ftctl_dr_ablestack_baseline_path "${plan}" "${device}")"
+      rbd snap create "${source_spec}@${seed_snapshot}" || return $?
+      seed_sources["${device}"]="${source_spec}"
+      seed_baselines["${device}"]="${baseline}"
+      previous_seeds["${device}"]=""
+      if [[ -s "${baseline}" ]]; then
+        previous_seeds["${device}"]="$(head -n 1 "${baseline}")"
+      fi
+      printf '%s\n' "${seed_snapshot}" > "${baseline}.${seed_snapshot}" || return $?
+    done < <(ftctl_dr_ablestack_disk_rows "${disk_map}")
   fi
   ftctl_log_event "dr-runtime" "dr.ablestack.full_seed_mode" "ok" "" "" \
     "plan=${plan} run=${run} mode=${qcow2_transfer_mode} disks=${disk_count}"
-  source_at="$(ftctl_now_iso8601)"
+  source_at="${source_at:-$(ftctl_now_iso8601)}"
   while IFS= read -r disk_json; do
     disk_index=$((disk_index + 1))
     device="$(ftctl_dr_ablestack_disk_json_field "${disk_json}" device)"
@@ -2630,9 +2666,14 @@ ftctl_dr_ablestack_full_seed_once() {
         -f "${source_format}" -O raw "${source_path}" "${target_uri}" || true
       [[ "${rc}" == "0" ]] || rc=115
     else
+      input_path="${source_path}"
+      if [[ -n "${seed_snapshot}" ]]; then
+        input_path="rbd:${seed_sources[${device}]}@${seed_snapshot}"
+        rbd_copy_started=1
+      fi
       ftctl_cmd_run "${FTCTL_DR_FULL_SEED_TIMEOUT_SEC:-3600}" out err rc -- \
         qemu-img convert --force-share -p -n -S "${FTCTL_THIN_SPARSE_SIZE:-4k}" \
-        -f "${source_format}" -O "${transfer_target_format}" "${source_path}" "${target_uri}" || true
+        -f "${source_format}" -O "${transfer_target_format}" "${input_path}" "${target_uri}" || true
     fi
     : "${out}${err}${resolved_size}"
     if [[ "${remote_transport}" == "1" && "${site_agent_transport}" != "1" ]]; then
@@ -2652,22 +2693,28 @@ ftctl_dr_ablestack_full_seed_once() {
   if [[ "${source_epoch}" =~ ^[0-9]+$ && "${target_epoch}" =~ ^[0-9]+$ && "${target_epoch}" -ge "${source_epoch}" ]]; then
     rpo="$((target_epoch - source_epoch))"
   fi
+  for device in "${!seed_baselines[@]}"; do
+    baseline="${seed_baselines[${device}]}"
+    mv -f -- "${baseline}.${seed_snapshot}" "${baseline}" || return $?
+  done
   ftctl_dr_ablestack_write_manifest "${disk_map}" "${manifest_path}.records.jsonl" "${manifest_path}" "full-seed-complete" || return $?
   ftctl_dr_ablestack_write_checkpoint "${disk_map}" "${manifest_path}" "${checkpoint_path}" "TARGET_READY" \
     "${source_at}" "${target_at}" "${rpo}" "${requested_mode}" "${effective_mode}" false \
     "${total_transferred_bytes}" "${reseed_reason}" "${cycle_sequence}" 0 0 || return $?
-  if [[ "${remote_transport}" == "1" && "${qcow2_transfer_mode}" != "qmp" ]]; then
-    if [[ "${qcow2_transfer_mode}" == "offline" ]]; then
-      :
-    elif [[ "${site_agent_transport}" == "1" ]]; then
-      ftctl_dr_ablestack_initialize_source_baselines "${plan}" "${run}" "${disk_map}" || return $?
-    else
-      ftctl_dr_ablestack_initialize_baselines "${plan}" "${run}" "${disk_map}" || return $?
-    fi
+  if [[ "${remote_transport}" == "1" && "${site_agent_transport}" == "0" ]]; then
+    ftctl_dr_ablestack_initialize_baselines "${plan}" "${run}" "${disk_map}" || return $?
+  fi
+  if [[ -n "${seed_snapshot}" ]]; then
+    trap - EXIT
+    for device in "${!seed_sources[@]}"; do
+      if [[ -n "${previous_seeds[${device}]}" ]]; then
+        rbd snap rm "${seed_sources[${device}]}@${previous_seeds[${device}]}" >/dev/null 2>&1 || true
+      fi
+    done
   fi
   ftctl_log_event "dr-runtime" "dr.ablestack.full_seed" "ok" "" "" \
     "plan=${plan} run=${run} checkpoint=${checkpoint_path} rpo=${rpo}"
-}
+)
 
 ftctl_dr_ablestack_baseline_path() {
   local plan="${1-}" device="${2-}"
