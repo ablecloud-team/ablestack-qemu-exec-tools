@@ -144,8 +144,7 @@ jobs:
           ROCKY_MINOR="${{ matrix.host_os_minor }}"
           REPO_PREFIX="rocky-build-${ROCKY_MINOR}"
           case "${ROCKY_MINOR}" in
-            9.6|9.7) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
-            9.8) REPO_ROOT="https://dl.rockylinux.org/pub/rocky/${ROCKY_MINOR}" ;;
+            9.6|9.7|9.8) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
             *) echo "[ERR] Unsupported Rocky minor for core RPM build: ${ROCKY_MINOR}" >&2; exit 2 ;;
           esac
 
@@ -261,8 +260,7 @@ jobs:
           ROCKY_MINOR="${{ matrix.host_os_minor }}"
           REPO_PREFIX="rocky-build-${ROCKY_MINOR}"
           case "${ROCKY_MINOR}" in
-            9.6|9.7) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
-            9.8) REPO_ROOT="https://dl.rockylinux.org/pub/rocky/${ROCKY_MINOR}" ;;
+            9.6|9.7|9.8) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
             *) echo "[ERR] Unsupported Rocky minor for HANGCTL build: ${ROCKY_MINOR}" >&2; exit 2 ;;
           esac
 
@@ -379,8 +377,7 @@ jobs:
           ROCKY_MINOR="${{ matrix.host_os_minor }}"
           REPO_PREFIX="rocky-build-${ROCKY_MINOR}"
           case "${ROCKY_MINOR}" in
-            9.6|9.7) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
-            9.8) REPO_ROOT="https://dl.rockylinux.org/pub/rocky/${ROCKY_MINOR}" ;;
+            9.6|9.7|9.8) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
             *) echo "[ERR] Unsupported Rocky minor for FTCTL build: ${ROCKY_MINOR}" >&2; exit 2 ;;
           esac
 
@@ -461,8 +458,7 @@ jobs:
           ROCKY_MINOR="${{ matrix.host_os_minor }}"
           REPO_PREFIX="rocky-build-${ROCKY_MINOR}"
           case "${ROCKY_MINOR}" in
-            9.6|9.7) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
-            9.8) REPO_ROOT="https://dl.rockylinux.org/pub/rocky/${ROCKY_MINOR}" ;;
+            9.6|9.7|9.8) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
             *)
               echo "[ERR] Unsupported Rocky minor for V2K build: ${ROCKY_MINOR}" >&2
               exit 2
@@ -470,7 +466,7 @@ jobs:
           esac
 
           # Keep V2K build inputs pinned to the intended Rocky minor.
-          # 9.6/9.7 are archived in vault; 9.8 is the current published minor.
+          # Rocky 9.6, 9.7, and 9.8 are archived in the official vault.
           cat > "/etc/yum.repos.d/${REPO_PREFIX}.repo" <<EOF
           [${REPO_PREFIX}-baseos]
           name=Rocky Linux ${ROCKY_MINOR} - BaseOS
@@ -510,8 +506,7 @@ jobs:
           ROCKY_MINOR="${{ matrix.host_os_minor }}"
           REPO_PREFIX="rocky-build-${ROCKY_MINOR}"
           case "${ROCKY_MINOR}" in
-            9.6|9.7) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
-            9.8) REPO_ROOT="https://dl.rockylinux.org/pub/rocky/${ROCKY_MINOR}" ;;
+            9.6|9.7|9.8) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
             *)
               echo "[ERR] Unsupported Rocky minor for V2K build: ${ROCKY_MINOR}" >&2
               exit 2
@@ -784,8 +779,7 @@ jobs:
           ROCKY_MINOR="${{ matrix.host_os_minor }}"
           REPO_PREFIX="rocky-n2k-${ROCKY_MINOR}"
           case "${ROCKY_MINOR}" in
-            9.6|9.7) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
-            9.8) REPO_ROOT="https://dl.rockylinux.org/pub/rocky/${ROCKY_MINOR}" ;;
+            9.6|9.7|9.8) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
             *)
               echo "[ERR] Unsupported Rocky minor for N2K build: ${ROCKY_MINOR}" >&2
               exit 2

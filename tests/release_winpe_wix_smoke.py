@@ -78,8 +78,8 @@ for required in (
         fail(f"build.yml is missing release guard: {required}")
 if workflow.count('host_os_minor: ["9.6", "9.7", "9.8"]') != 5:
     fail("build.yml does not build core, HANGCTL, FTCTL, V2K, and N2K for every Rocky minor")
-if workflow.count('9.8) REPO_ROOT="https://dl.rockylinux.org/pub/rocky/${ROCKY_MINOR}"') != 6:
-    fail("build.yml does not route every Rocky 9.8 package repo setup to pub")
+if workflow.count('9.6|9.7|9.8) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}"') != 6:
+    fail("build.yml does not route every Rocky 9.6, 9.7 and 9.8 package repo setup to the vault")
 if workflow.count("for ver in 9.6 9.7 9.8; do") != 6:
     fail("build.yml does not collect and package every Rocky package repository")
 for artifact_pattern in (
