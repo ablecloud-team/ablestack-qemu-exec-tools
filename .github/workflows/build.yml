@@ -108,14 +108,14 @@ jobs:
           path: process-launchers/
           if-no-files-found: error
 
-  # 1) RPM BUILD (Rocky 9.6 / 9.7 / 9.8)
+  # 1) RPM BUILD (Rocky 9.6 / 9.7 / 9.8 / 9.9)
   # ======================================================================
   build-rpm:
     needs: [build-process-tools, build-process-launchers]
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        host_os_minor: ["9.6", "9.7", "9.8"]
+        host_os_minor: ["9.6", "9.7", "9.8", "9.9"]
     container:
       image: rockylinux/rockylinux:9
       options: --user 0
@@ -145,6 +145,7 @@ jobs:
           REPO_PREFIX="rocky-build-${ROCKY_MINOR}"
           case "${ROCKY_MINOR}" in
             9.6|9.7|9.8) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
+            9.9) REPO_ROOT="https://dl.rockylinux.org/pub/rocky/${ROCKY_MINOR}" ;;
             *) echo "[ERR] Unsupported Rocky minor for core RPM build: ${ROCKY_MINOR}" >&2; exit 2 ;;
           esac
 
@@ -193,7 +194,7 @@ jobs:
         run: |
           set -euo pipefail
           id="host-${GITHUB_SHA::12}-${GITHUB_RUN_ID}"
-          PYTHONDONTWRITEBYTECODE=1 python3 scripts/append_guest_adapter_compat.py --directory lib/process --family windows --id "$id"
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/append_guest_adapter_compat.py --directory process-payload --family windows --id "$id"
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/append_guest_adapter_compat.py --directory lib/process --family rocky --id "$id"
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/append_guest_adapter_compat.py --directory lib/process --family ubuntu --id "$id"
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.guest_adapter_compat_test
@@ -244,7 +245,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        host_os_minor: ["9.6", "9.7", "9.8"]
+        host_os_minor: ["9.6", "9.7", "9.8", "9.9"]
     container:
       image: rockylinux/rockylinux:9
       options: --user 0
@@ -261,6 +262,7 @@ jobs:
           REPO_PREFIX="rocky-build-${ROCKY_MINOR}"
           case "${ROCKY_MINOR}" in
             9.6|9.7|9.8) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
+            9.9) REPO_ROOT="https://dl.rockylinux.org/pub/rocky/${ROCKY_MINOR}" ;;
             *) echo "[ERR] Unsupported Rocky minor for HANGCTL build: ${ROCKY_MINOR}" >&2; exit 2 ;;
           esac
 
@@ -355,13 +357,13 @@ jobs:
           path: release/hangctl-rpm/**
 
   # ======================================================================
-  # 1-B) FTCTL RPM BUILD (Rocky 9.6 / 9.7 / 9.8)
+  # 1-B) FTCTL RPM BUILD (Rocky 9.6 / 9.7 / 9.8 / 9.9)
   # ======================================================================
   build-ftctl-rpm:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        host_os_minor: ["9.6", "9.7", "9.8"]
+        host_os_minor: ["9.6", "9.7", "9.8", "9.9"]
     container:
       image: rockylinux/rockylinux:9
       options: --user 0
@@ -378,6 +380,7 @@ jobs:
           REPO_PREFIX="rocky-build-${ROCKY_MINOR}"
           case "${ROCKY_MINOR}" in
             9.6|9.7|9.8) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
+            9.9) REPO_ROOT="https://dl.rockylinux.org/pub/rocky/${ROCKY_MINOR}" ;;
             *) echo "[ERR] Unsupported Rocky minor for FTCTL build: ${ROCKY_MINOR}" >&2; exit 2 ;;
           esac
 
@@ -432,7 +435,7 @@ jobs:
           path: release/ftctl-rpm/**
 
           
-  # 1-C) V2K RPM BUILD (Rocky 9.6 / 9.7 / 9.8)
+  # 1-C) V2K RPM BUILD (Rocky 9.6 / 9.7 / 9.8 / 9.9)
   # 1-C) V2K RPM BUILD (isolated path to avoid overlap with other RPM jobs)
   # ======================================================================
   build-v2k-rpm:
@@ -441,7 +444,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        host_os_minor: ["9.6", "9.7", "9.8"]
+        host_os_minor: ["9.6", "9.7", "9.8", "9.9"]
     container:
       image: rockylinux/rockylinux:9
       options: --user 0
@@ -459,6 +462,7 @@ jobs:
           REPO_PREFIX="rocky-build-${ROCKY_MINOR}"
           case "${ROCKY_MINOR}" in
             9.6|9.7|9.8) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
+            9.9) REPO_ROOT="https://dl.rockylinux.org/pub/rocky/${ROCKY_MINOR}" ;;
             *)
               echo "[ERR] Unsupported Rocky minor for V2K build: ${ROCKY_MINOR}" >&2
               exit 2
@@ -466,7 +470,7 @@ jobs:
           esac
 
           # Keep V2K build inputs pinned to the intended Rocky minor.
-          # Rocky 9.6, 9.7, and 9.8 are archived in the official vault.
+          # Rocky 9.6–9.8 are archived; Rocky 9.9 is the current release.
           cat > "/etc/yum.repos.d/${REPO_PREFIX}.repo" <<EOF
           [${REPO_PREFIX}-baseos]
           name=Rocky Linux ${ROCKY_MINOR} - BaseOS
@@ -507,6 +511,7 @@ jobs:
           REPO_PREFIX="rocky-build-${ROCKY_MINOR}"
           case "${ROCKY_MINOR}" in
             9.6|9.7|9.8) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
+            9.9) REPO_ROOT="https://dl.rockylinux.org/pub/rocky/${ROCKY_MINOR}" ;;
             *)
               echo "[ERR] Unsupported Rocky minor for V2K build: ${ROCKY_MINOR}" >&2
               exit 2
@@ -687,9 +692,9 @@ jobs:
           EFFECTIVE_BASELINE_FILE="${BASELINE_FILE}"
           if [[ -f "${BASELINE_FILE}" ]]; then
             echo "[INFO] Using ABLESTACK baseline file: ${BASELINE_FILE}"
-          elif [[ "${ROCKY_MINOR}" == "9.8" && -f "${COMPAT_BASELINE_FILE}" ]]; then
+          elif [[ "${ROCKY_MINOR}" == 9.[89] && -f "${COMPAT_BASELINE_FILE}" ]]; then
             EFFECTIVE_BASELINE_FILE="${COMPAT_BASELINE_FILE}"
-            echo "[INFO] Using Rocky 9.7 ABLESTACK baseline for Rocky 9.8 compatibility: ${COMPAT_BASELINE_FILE}"
+            echo "[INFO] Using Rocky 9.7 ABLESTACK baseline for Rocky ${ROCKY_MINOR} compatibility: ${COMPAT_BASELINE_FILE}"
           elif [[ -f "${SHARED_BASELINE_FILE}" ]]; then
             EFFECTIVE_BASELINE_FILE="${SHARED_BASELINE_FILE}"
             echo "[WARN] Missing minor-specific baseline: ${BASELINE_FILE}"
@@ -755,13 +760,13 @@ jobs:
           path: release/v2k/**
 
   # ======================================================================
-  # 1-D) N2K RPM BUILD (Rocky 9.6 / 9.7 / 9.8)
+  # 1-D) N2K RPM BUILD (Rocky 9.6 / 9.7 / 9.8 / 9.9)
   # ======================================================================
   build-n2k-rpm:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        host_os_minor: ["9.6", "9.7", "9.8"]
+        host_os_minor: ["9.6", "9.7", "9.8", "9.9"]
     container:
       image: rockylinux/rockylinux:9
       options: --user 0
@@ -780,6 +785,7 @@ jobs:
           REPO_PREFIX="rocky-n2k-${ROCKY_MINOR}"
           case "${ROCKY_MINOR}" in
             9.6|9.7|9.8) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}" ;;
+            9.9) REPO_ROOT="https://dl.rockylinux.org/pub/rocky/${ROCKY_MINOR}" ;;
             *)
               echo "[ERR] Unsupported Rocky minor for N2K build: ${ROCKY_MINOR}" >&2
               exit 2
@@ -892,7 +898,7 @@ jobs:
         run: |
           set -euo pipefail
           id="host-${GITHUB_SHA::12}-${GITHUB_RUN_ID}"
-          PYTHONDONTWRITEBYTECODE=1 python3 scripts/append_guest_adapter_compat.py --directory lib/process --family windows --id "$id"
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/append_guest_adapter_compat.py --directory process-payload --family windows --id "$id"
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/append_guest_adapter_compat.py --directory lib/process --family rocky --id "$id"
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/append_guest_adapter_compat.py --directory lib/process --family ubuntu --id "$id"
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.guest_adapter_compat_test
@@ -1082,7 +1088,7 @@ jobs:
           mkdir -p release/rpm release/deb release/msi release/assets/v2k/wheels release/v2k release/completions release/bin
 
           echo "[INFO] Collecting RPM repos..."
-          for ver in 9.6 9.7 9.8; do
+          for ver in 9.6 9.7 9.8 9.9; do
             SRC_DIR=$(find dist -type d -path "*/rpm-package-${ver}/release/rpm/repo/rpm-rocky${ver}" | head -n 1)
             if [ -d "$SRC_DIR" ]; then
               echo "[INFO] Found $SRC_DIR"
@@ -1101,7 +1107,7 @@ jobs:
             fi
           done
 
-          for ver in 9.6 9.7 9.8; do
+          for ver in 9.6 9.7 9.8 9.9; do
             echo "[INFO] Collecting HANGCTL RPM repo (Rocky ${ver})..."
             HANGCTL_DIR="$(find dist -type d \( \
                             -path "*/hangctl-rpm-package-rocky${ver}/release/hangctl-rpm/repo/hangctl-rpm-rocky${ver}" -o \
@@ -1173,7 +1179,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for ver in 9.6 9.7 9.8; do
+          for ver in 9.6 9.7 9.8 9.9; do
             SRC_DIR=$(find dist -type d -path "*/v2k-rpm-rocky${ver}" | head -n 1 || true)
             if [[ -z "${SRC_DIR}" || ! -d "${SRC_DIR}" ]]; then
               echo "[ERR] No V2K RPM repo found for Rocky ${ver} in workflow artifacts." >&2
@@ -1192,7 +1198,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          for ver in 9.6 9.7 9.8; do
+          for ver in 9.6 9.7 9.8 9.9; do
             SRC_DIR="$(find dist -type d \( \
                         -path "*/n2k-rpm-package-rocky${ver}/release/n2k/n2k-rpm-rocky${ver}" -o \
                         -path "*/n2k-rpm-package-rocky${ver}/n2k-rpm-rocky${ver}" \
@@ -1540,12 +1546,14 @@ jobs:
                 v2k/v2k-rpm-rocky9.6 (offline RPM repo for ablestack_v2k)
                 v2k/v2k-rpm-rocky9.7 (offline RPM repo for ablestack_v2k)
                 v2k/v2k-rpm-rocky9.8 (offline RPM repo for ablestack_v2k)
+                v2k/v2k-rpm-rocky9.9 (offline RPM repo for ablestack_v2k)
                 Runtime assets are bundled inside the ablestack_v2k RPM:
                   govc, VDDK, pyVmomi wheels, compatibility profiles, WinPE ISO
             - N2K (ABLESTACK Host add-on):
                 n2k/n2k-rpm-rocky9.6 (offline RPM repo for ablestack_n2k)
                 n2k/n2k-rpm-rocky9.7 (offline RPM repo for ablestack_n2k)
                 n2k/n2k-rpm-rocky9.8 (offline RPM repo for ablestack_n2k)
+                n2k/n2k-rpm-rocky9.9 (offline RPM repo for ablestack_n2k)
 
 
           Windows (recommended)
@@ -2143,7 +2151,7 @@ jobs:
             - install.ps1
           EOF
 
-          for ver in 9.6 9.7 9.8; do
+          for ver in 9.6 9.7 9.8 9.9; do
             rocky_staging="build/iso-staging/rocky${ver}"
             mkdir -p "${rocky_staging}"/{rpm,v2k,n2k,completions,bin}
 
@@ -2264,9 +2272,11 @@ jobs:
             release/v2k/v2k-rpm-rocky9.6/ablestack_v2k-*.x86_64.rpm
             release/v2k/v2k-rpm-rocky9.7/ablestack_v2k-*.x86_64.rpm
             release/v2k/v2k-rpm-rocky9.8/ablestack_v2k-*.x86_64.rpm
+            release/v2k/v2k-rpm-rocky9.9/ablestack_v2k-*.x86_64.rpm
             release/n2k/n2k-rpm-rocky9.6/ablestack_n2k-*.noarch.rpm
             release/n2k/n2k-rpm-rocky9.7/ablestack_n2k-*.noarch.rpm
             release/n2k/n2k-rpm-rocky9.8/ablestack_n2k-*.noarch.rpm
+            release/n2k/n2k-rpm-rocky9.9/ablestack_n2k-*.noarch.rpm
             release/winpe/*.iso
             release/winpe/SHA256SUMS
             release_notes.md
@@ -2314,7 +2324,7 @@ jobs:
             copy_plain "${winpe_asset}"
           done
 
-          for ver in 9.6 9.7 9.8; do
+          for ver in 9.6 9.7 9.8 9.9; do
             for rpm in "release/rpm/rpm-rocky${ver}"/ablestack-qemu-exec-tools-*.rpm; do
               copy_rpm_with_suffix "${rpm}" "rocky${ver}"
             done
@@ -2345,8 +2355,8 @@ jobs:
           fi
 
           asset_count="$(find "${OUT_DIR}" -maxdepth 1 -type f | wc -l)"
-          if [[ "${asset_count}" -ne 22 ]]; then
-            echo "[ERR] Expected exactly 22 GitHub Release assets, found ${asset_count}." >&2
+          if [[ "${asset_count}" -ne 29 ]]; then
+            echo "[ERR] Expected exactly 29 GitHub Release assets, found ${asset_count}." >&2
             find "${OUT_DIR}" -maxdepth 1 -type f -printf '%f\n' | sort >&2
             exit 2
           fi

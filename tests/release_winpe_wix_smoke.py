@@ -69,18 +69,20 @@ for required in (
     "sha256sum -c SHA256SUMS",
     "Required WinPE artifact directory was not found",
     "RPM-installed WinPE ISO metadata/link/checksum validation failed.",
-    "Expected exactly 22 GitHub Release assets",
+    "Expected exactly 29 GitHub Release assets",
     'ABLESTACK-Tools-rocky${ver}-${VERSION}.iso',
     "GitHub Release asset must be smaller than 2 GiB",
     "-size +2147483647c",
 ):
     if required not in workflow:
         fail(f"build.yml is missing release guard: {required}")
-if workflow.count('host_os_minor: ["9.6", "9.7", "9.8"]') != 5:
+if workflow.count('host_os_minor: ["9.6", "9.7", "9.8", "9.9"]') != 5:
     fail("build.yml does not build core, HANGCTL, FTCTL, V2K, and N2K for every Rocky minor")
 if workflow.count('9.6|9.7|9.8) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}"') != 6:
     fail("build.yml does not route every Rocky 9.6, 9.7 and 9.8 package repo setup to the vault")
-if workflow.count("for ver in 9.6 9.7 9.8; do") != 6:
+if workflow.count('9.9) REPO_ROOT="https://dl.rockylinux.org/pub/rocky/${ROCKY_MINOR}"') != 6:
+    fail("build.yml does not route every Rocky 9.9 package repo setup to the public mirror")
+if workflow.count("for ver in 9.6 9.7 9.8 9.9; do") != 6:
     fail("build.yml does not collect and package every Rocky package repository")
 for artifact_pattern in (
     "rpm-package-${{ matrix.host_os_minor }}",
@@ -92,9 +94,11 @@ for artifact_pattern in (
 for required_path in (
     "v2k/v2k-rpm-rocky9.8",
     "n2k/n2k-rpm-rocky9.8",
+    "v2k/v2k-rpm-rocky9.9",
+    "n2k/n2k-rpm-rocky9.9",
 ):
     if required_path not in workflow:
-        fail(f"build.yml is missing Rocky 9.8 release path: {required_path}")
+        fail(f"build.yml is missing Rocky release path: {required_path}")
 if "os_version: [22.04, 24.04, 26.04]" not in workflow:
     fail("build.yml does not build DEB packages on the Ubuntu 26.04 runner")
 if "for ver in 22.04 24.04 26.04; do" not in workflow:
