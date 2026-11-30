@@ -323,6 +323,7 @@ Options:
   --nfs-mount-root <dir>  Local NFS mount root
   --deadline-sec <sec>    Phase2 incremental round deadline before final sync
   --max-incr-phase2 <n>   Maximum Phase2 incremental rounds
+  --mold-register-only    Register the target stopped and skip guest configuration (with --apply)
   --max-final-bytes <n>   Optional changed-byte threshold for Phase2 final gate
   --wait-seconds <N>      Source snapshot wait timeout
   --retention-seconds <N> Source snapshot retention time (default: 1209600, 14 days)

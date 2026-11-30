@@ -10,6 +10,99 @@ import guest_configuration as policy
 from guest_configuration_prepare import require_unsealed, normalize_capture
 
 
+class CloudStaticIPv4(unittest.TestCase):
+    def test_linux_static_primary_excludes_dhcp_and_ipv6_only_interfaces(self):
+        plan = {"os": "linux", "network": {"interfaces": [
+            {"mac": "00:50:56:B5:81:37", "config": {"dhcp4": False, "addresses": [
+                "2001:db8::10/64", "10.1.1.210/24", "10.1.1.211/24",
+            ]}},
+            {"mac": "00:50:56:b5:81:38", "config": {"dhcp4": True, "addresses": ["10.1.1.214/24"]}},
+            {"mac": "00:50:56:b5:81:39", "config": {"addresses": ["2001:db8::11/64"]}},
+        ]}}
+        self.assertEqual(policy.cloud_static_ipv4(plan), {"00:50:56:b5:81:37": "10.1.1.210"})
+
+    def test_windows_reserves_only_an_address_eligible_as_the_source(self):
+        plan = {"os": "windows", "network": {"interfaces": [
+            {"source_mac": "00:50:56:B5:81:37", "ipv4": {"dhcp": False, "addresses": [
+                {"address": "10.1.1.210", "skip_as_source": True},
+                {"address": "10.1.1.211", "skip_as_source": False},
+            ]}},
+            {"source_mac": "00:50:56:b5:81:38", "ipv4": {"dhcp": True, "addresses": []}},
+        ]}}
+        self.assertEqual(policy.cloud_static_ipv4(plan), {"00:50:56:b5:81:37": "10.1.1.211"})
+        self.assertEqual(policy.cloud_static_ipv4({"os": "windows"}), {})
+
+
+class GuestNetworkObservation(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location(
+            "v2k_guest_linux_helper", ROOT / "lib/v2k/guest-config/linux-helper.py"
+        )
+        self.helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.helper)
+        self.mac = "00:50:56:39:90:01"
+        self.address = {
+            "local": "10.1.1.68", "prefixlen": 24, "family": "inet",
+            "scope": "global", "valid_life_time": 4294967295,
+        }
+        self.report = [{"ifname": "ens192", "address": self.mac, "flags": ["UP"],
+                        "addr_info": [self.address], "mtu": 1500}]
+        self.binding = {"nics": [{"mac": self.mac}]}
+
+    def observe(self, renderer, config, lease_response=""):
+        plan = {"network": {"interfaces": [{
+            "mac": self.mac, "ifname": "ens192", "renderer": renderer, "config": config,
+        }]}}
+        def command(args):
+            if args[:3] == ["ip", "-j", "address"]:
+                return json.dumps(self.report)
+            if args[0] == "ip":
+                return "[]"
+            return lease_response
+        with patch.object(self.helper, "command", side_effect=command) as runner:
+            result = self.helper.observe(plan, self.binding)
+        return result, [args.args[0][0] for args in runner.call_args_list]
+
+    def test_networkd_confirms_infinite_dhcp_for_the_active_address(self):
+        result, _ = self.observe(
+            "networkd", {"dhcp4": True},
+            "    Address: 10.1.1.68 (DHCP4 via 10.1.1.1)\n             fe80::1"
+        )
+        self.assertEqual(result["status"], "VERIFIED")
+
+    def test_networkmanager_confirms_infinite_dhcp_for_the_active_address(self):
+        result, _ = self.observe(
+            "NetworkManager", {"dhcp4": True},
+            "DHCP4.OPTION[4]:dhcp_server_identifier = 10.1.1.1\nDHCP4.OPTION[9]:ip_address = 10.1.1.68"
+        )
+        self.assertEqual(result["status"], "VERIFIED")
+
+    def test_dhcp_does_not_accept_static_or_different_lease_address(self):
+        for renderer, lease in [
+            ("networkd", "Address: 10.1.1.68"),
+            ("networkd", "Address: 10.1.1.69 (DHCP4 via 10.1.1.1)"),
+            ("NetworkManager", "DHCP4.OPTION[9]:ip_address = 10.1.1.68"),
+            ("NetworkManager", "DHCP4.OPTION[9]:ip_address = 10.1.1.68\nDHCP4.OPTION[4]:dhcp_server_identifier = 0.0.0.0"),
+        ]:
+            with self.subTest(renderer=renderer, lease=lease), self.assertRaisesRegex(
+                ValueError, "NIC_DHCP_LEASE_PENDING"
+            ):
+                self.observe(renderer, {"dhcp4": True}, lease)
+
+    def test_static_profile_keeps_its_address_without_dhcp(self):
+        result, calls = self.observe("networkd", {"dhcp4": False, "addresses": ["10.1.1.68/24"]})
+        self.assertEqual(result["interfaces"][0]["addresses"], ["10.1.1.68/24"])
+        self.assertEqual(calls, ["ip", "ip", "ip"])
+        with self.assertRaisesRegex(ValueError, "NIC_STATIC_ADDRESS_MISMATCH"):
+            self.observe("networkd", {"addresses": ["10.1.1.69/24"]})
+
+    def test_finite_dhcp_still_uses_the_existing_address_evidence(self):
+        self.address["valid_life_time"] = 240
+        result, calls = self.observe("NetworkManager", {"dhcp4": True})
+        self.assertEqual(result["status"], "VERIFIED")
+        self.assertEqual(calls, ["ip", "ip", "ip"])
+
+
 class GuestConfiguration(unittest.TestCase):
     def network(self):
         files = [

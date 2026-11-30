@@ -193,7 +193,7 @@ v2k_shell_quote_args() {
 v2k_cmd_run_foreground() {
   v2k_run_defaults
 
-  local shutdown="${V2K_RUN_DEFAULT_SHUTDOWN}"
+  local shutdown="${V2K_RUN_DEFAULT_SHUTDOWN}" shutdown_explicit=0 keep_source_power=0
   local kvm_vm_policy="${V2K_RUN_DEFAULT_KVM_POLICY}"
   local incr_interval="${V2K_RUN_DEFAULT_INCR_INTERVAL}"
   local max_incr="${V2K_RUN_DEFAULT_MAX_INCR}"
@@ -222,7 +222,7 @@ v2k_cmd_run_foreground() {
   local cloud_zone_id="" cloud_service_offering_id="" cloud_network_ids="" cloud_storage_id=""
   local cloud_disk_offering_id="" cloud_host_id="" cloud_account="" cloud_domain_id="" cloud_project_id=""
   local cloud_name="" cloud_display_name="" cloud_cpu_speed=""
-  local init_force_block_device="0"
+  local init_force_block_device="0" register_only=0
 
   # ---------------------------------------------------------------------------
   # 1. Parse Arguments
@@ -239,8 +239,10 @@ v2k_cmd_run_foreground() {
       --cred-file) cred_file_in="${2:-}"; shift 2;;
       --vddk-cred-file) vddk_cred_file_in="${2:-}"; shift 2;;
       --compat-profile) compat_profile="${2:-}"; shift 2;;
-      --shutdown) shutdown="${2:-}"; shift 2;;
+      --shutdown) shutdown="${2:-}"; shutdown_explicit=1; shift 2;;
+      --keep-source-vm-running) keep_source_power=1; shift;;
       --kvm-vm-policy) kvm_vm_policy="${2:-}"; shift 2;;
+      --register-only) register_only=1; shift;;
       --incr-interval) incr_interval="${2:-}"; shift 2;;
       --max-incr) max_incr="${2:-}"; shift 2;;
       --converge-threshold-sec) converge_threshold_sec="${2:-}"; shift 2;;
@@ -450,7 +452,10 @@ v2k_cmd_run_foreground() {
     if [[ "${do_cleanup}" == "1" && "${__v2k_cleanup_done}" -eq 0 ]]; then
       __v2k_cleanup_done=1
       local -a __cleanup_args=()
-      [[ "${keep_snapshots}" == "1" ]] && __cleanup_args+=(--keep-snapshots)
+      if [[ "${keep_snapshots}" == "1" || "$keep_source_power" == 1 ]] ||
+         v2k_registration_keep_source_power "$V2K_MANIFEST"; then
+        __cleanup_args+=(--keep-snapshots)
+      fi
       [[ "${keep_workdir}" == "1" ]] && __cleanup_args+=(--keep-workdir)
       v2k_cmd_cleanup "${__cleanup_args[@]}" || true
       if declare -F v2k_event_storage_snapshot >/dev/null 2>&1; then
@@ -486,6 +491,33 @@ v2k_cmd_run_foreground() {
   local skip_base=0
   local have_manifest=0
   [[ -f "${V2K_MANIFEST}" ]] && have_manifest=1
+  if [[ "$have_manifest" == 1 ]] && v2k_guest_config_registration_only "$V2K_MANIFEST"; then
+    register_only=1
+  elif [[ "$register_only" == 1 && "$have_manifest" == 1 ]]; then
+    echo 'The existing V2K task uses a different guest configuration mode.' >&2
+    return 44
+  fi
+  if [[ "$have_manifest" == 1 ]] && v2k_registration_keep_source_power "$V2K_MANIFEST"; then
+    keep_source_power=1
+  elif [[ "$keep_source_power" == 1 && "$have_manifest" == 1 ]]; then
+    echo 'The existing V2K task uses a different VMware source power policy.' >&2
+    return 44
+  fi
+  if [[ "$keep_source_power" == 1 ]] && { [[ "$register_only" != 1 || "$shutdown_explicit" == 1 ]] ||
+      printf '%s\n' "${cutover_extra[@]}" | grep -Fxq -- '--shutdown'; }; then
+    echo 'Keeping VMware source power requires registration only and cannot use a shutdown override.' >&2
+    return 44
+  fi
+  if [[ "$register_only" == 1 ]]; then
+    if [[ "$target_provider" != ablestack-cloud && "$have_manifest" == 0 ]] ||
+       [[ "${V2K_GUEST_CONFIG_POLICY:-off}" != off ]] ||
+       [[ -n "${V2K_SOURCE_GUEST_USER:-}${V2K_SOURCE_GUEST_PASSWORD:-}${V2K_SOURCE_GUEST_PASSWORD_FD:-}${V2K_GUEST_CONFIG_MAP_JSON:-}" ]] ||
+       [[ "$kvm_vm_policy" == define-and-start ]]; then
+      echo 'Mold registration only requires guest policy off and cannot start the VM or use guest credentials.' >&2
+      return 44
+    fi
+    export V2K_GUEST_CONFIG_POLICY=off
+  fi
   local cloud_handoff_reentry=0
   if [[ "$have_manifest" == 1 ]] && v2k_cloud_handoff_started "$V2K_MANIFEST"; then
     cloud_handoff_reentry=1
@@ -495,7 +527,8 @@ v2k_cmd_run_foreground() {
   fi
 
   local final_copy_reentry=0
-  if [[ "$have_manifest" == 1 ]] && v2k_guest_config_source_copy_frozen "$V2K_MANIFEST"; then
+  if [[ "$have_manifest" == 1 ]] && { v2k_guest_config_source_copy_frozen "$V2K_MANIFEST" ||
+      v2k_registration_snapshot_started "$V2K_MANIFEST"; }; then
     final_copy_reentry=1; skip_init=1; skip_cbt=1; skip_base=1
     [[ "$split" != phase1 ]] || { echo 'FINAL_COPY_FROZEN: resume full or phase2' >&2; return 44; }
   fi
@@ -543,7 +576,13 @@ v2k_cmd_run_foreground() {
   fi
 
   if [[ "${skip_init}" -eq 0 ]]; then
-    v2k_cmd_init "${init_args[@]}"
+    v2k_cmd_init "${init_args[@]}" || return $?
+    if [[ "$register_only" == 1 ]]; then
+      v2k_manifest_runtime_set "$V2K_MANIFEST" ".target.guest_config_completion" '"registration_only"' || return $?
+      if [[ "$keep_source_power" == 1 ]]; then
+        v2k_manifest_runtime_set "$V2K_MANIFEST" ".source.power_policy" '"keep"' || return $?
+      fi
+    fi
   fi
 
   if [[ "${V2K_DRY_RUN:-0}" != 1 ]]; then migration_cloud_allocation_allow_copy "${V2K_MANIFEST}" "${cloud_allocation_copy}" || return $?; fi
@@ -665,7 +704,14 @@ v2k_cmd_run_foreground() {
     is_windows=1
   fi
 
-  local -a cutover_args=(--shutdown "${shutdown}")
+  local -a cutover_args=()
+  if [[ "$keep_source_power" == 0 ]]; then
+    cutover_args+=(--shutdown "$shutdown")
+  fi
+  if [[ "$register_only" == 1 ]]; then
+    cutover_policy_explicit=1
+    cutover_args+=(--define-only --apply)
+  fi
 
   if [[ "${is_windows}" -eq 1 && "${V2K_RUN_WINPE_BOOTSTRAP_AUTO}" == "1" ]]; then
     if [[ "${kvm_vm_policy}" == "none" && "${cutover_policy_explicit}" -eq 0 ]]; then
@@ -727,7 +773,11 @@ v2k_cmd_run_foreground() {
   [[ -n "${cloud_display_name}" ]] && cutover_args+=(--cloud-display-name "${cloud_display_name}")
   [[ -n "${cloud_cpu_speed}" ]] && cutover_args+=(--cloud-cpu-speed "${cloud_cpu_speed}")
 
-  v2k_cmd_cutover "${cutover_args[@]}"
+  v2k_cmd_cutover "${cutover_args[@]}" || return $?
+  if [[ "$register_only" == 1 ]] && ! jq -e '.runtime.cloud.complete==true and .runtime.cloud.registration_only==true' "$V2K_MANIFEST" >/dev/null; then
+    echo 'Mold registration did not reach a verified registration checkpoint.' >&2
+    return 78
+  fi
 
   # Cleanup
   if [[ "${do_cleanup}" == "1" ]]; then

@@ -35,7 +35,14 @@ migration_cloud_retention_cutover() {
   output="$(mktemp "${manifest}.cutover-output.XXXXXX")" || return $?
   if "${tool}_cloud_target_cutover_impl" "$manifest" "$@" > "$output"; then
     if migration_disk_cache_handed_off "$manifest"; then
-      if jq -e '.runtime.cloud.checkpoint.complete==true and .runtime.cloud.checkpoint.started==true and .runtime.cloud.validated==true and .runtime.cloud.inspection_required!=true' "$manifest" >/dev/null; then
+      if jq -e --arg tool "$tool" '
+        .runtime.cloud as $cloud
+        | $cloud.checkpoint.complete==true and $cloud.validated==true and $cloud.inspection_required!=true
+        and ($cloud.checkpoint.started==true or (
+          ($tool=="v2k" or $tool=="n2k") and .target.guest_config_completion=="registration_only"
+          and $cloud.registration_only==true and $cloud.registered_vm_state=="Stopped"
+          and $cloud.guest_configuration_status=="SKIPPED" and $cloud.guest_configuration_verified==false
+        ))' "$manifest" >/dev/null; then
         migration_cloud_retention_resolve "$manifest" || rc=$?
       else
         migration_cloud_retention_record "$tool" "$manifest" 0 || rc=$?

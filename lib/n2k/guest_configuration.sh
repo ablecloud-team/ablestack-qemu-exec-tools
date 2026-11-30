@@ -9,6 +9,10 @@ n2k_guest_config_python() {
   done
  "${N2K_POLICY_PYTHON_BIN:-/usr/bin/python3}" "${N2K_MIGRATION_LIB_DIR}/$1" "${@:2}"; }
 n2k_guest_config_policy() { case "$1" in preserve|off) return 0;; *) echo 'Expected --guest-config-policy preserve|off' >&2; return 44;; esac; }
+n2k_guest_config_registration_only() {
+  jq -e '.target.provider=="ablestack-cloud" and .target.guest_config_policy=="off"
+         and .target.guest_config_completion=="registration_only"' "$1" >/dev/null
+}
 n2k_guest_config_timeout_validate() {
   [[ "$1" =~ ^[0-9]+$ && "$1" -ge 1 && "$1" -le 1800 ]] || { echo 'Expected --guest-config-timeout 1..1800' >&2; return 44; }
 }
@@ -83,12 +87,13 @@ n2k_guest_config_preflight_cloud() {
 
 }
 n2k_guest_config_stage() {
-  local manifest="$1" count idx path format size mode
+  local manifest="$1" endpoint="${2:-}" api_key="${3:-}" secret_key="${4:-}" cred_file="${5:-}"
+  local count idx path format size mode
   [[ "$(jq -r '.target.guest_config_policy // empty' "$manifest")" == preserve ]] || return 0
   n2k_cloud_require_unmanaged_target "$manifest" || return $?
   if [[ "$(jq -r '.target.storage.type' "$manifest")" == rbd ]]; then
     local rt ep key secret pool uri visible
-    rt="$(n2k_cloud_target_resolve_runtime_json "$manifest" '' '' '')" || return $?
+    rt="$(n2k_cloud_target_resolve_runtime_json "$manifest" "$endpoint" "$api_key" "$secret_key" "$cred_file")" || return $?
     ep="$(jq -r .endpoint <<<"$rt")";key="$(jq -r .api_key <<<"$rt")";secret="$(jq -r .secret_key <<<"$rt")";pool="$(jq -r '.target.cloud.storage_id' "$manifest")"
     while IFS= read -r uri; do
       visible="$(n2k_cloud_api_get "$ep" "$key" "$secret" listVolumesForImport "$(jq -nc --arg pool "$pool" --arg path "${uri#rbd:}" '{storageid:$pool,path:$path}')")" || return $?

@@ -624,13 +624,27 @@ v2k_assign_target_paths() {
 }
 
 
+v2k_vmware_keep_source_snapshot_prefix() {
+  local run_id
+  run_id="$(jq -r '.run.run_id // empty' "$1")"
+  if [[ ! "$run_id" =~ ^[[:alnum:]_-]+$ ]]; then
+    echo 'Cannot identify the VMware snapshots owned by this V2K run.' >&2
+    return 60
+  fi
+  printf 'v2k-%s-keep-' "$run_id"
+}
+
 v2k_vmware_snapshot_create() {
   local manifest="$1" which="$2" name="$3"
   v2k_require_govc_env
   local vm
   vm="$(jq -r '.source.vm.name' "${manifest}")"
   v2k_event INFO "snapshot.${which}" "" "snapshot_create_start" "{\"name\":$(v2k_json_s "${name}")}"
-  v2k_govc snapshot.create -vm "${vm}" -m=false -q=true "${name}" >/dev/null
+  local quiesce=true
+  if v2k_registration_keep_source_power "$manifest"; then
+    quiesce=false
+  fi
+  v2k_govc snapshot.create -vm "$vm" -m=false "-q=$quiesce" "$name" >/dev/null || return $?
   v2k_event INFO "snapshot.${which}" "" "snapshot_create_done" "{\"name\":$(v2k_json_s "${name}")}"
 }
 
@@ -876,7 +890,13 @@ v2k_vmware_snapshot_remove_all() {
 
 v2k_vmware_snapshot_remove_migr() {
   local manifest="$1"
-  local pattern="${2:-migr-}"
+  local pattern="${2:-migr-}" prefix_only="${3:-0}"
+  local -a match=(-F)
+  if [[ "$prefix_only" == 1 ]]; then
+    [[ "$pattern" =~ ^[[:alnum:]_-]+$ ]] || return 60
+    match=(-E)
+    pattern="^$pattern"
+  fi
 
   local vm
   vm="$(jq -r '.source.vm.name // empty' "${manifest}" 2>/dev/null || true)"
@@ -905,7 +925,7 @@ v2k_vmware_snapshot_remove_migr() {
 
     names="$(printf '%s' "${tree_json}" \
       | jq -r '.. | objects | (.name? // .Name? // empty)' 2>/dev/null \
-      | grep -F "${pattern}" \
+      | grep "${match[@]}" -- "$pattern" \
       | sort -u || true)"
 
     if [[ -z "${names}" ]]; then
@@ -937,7 +957,7 @@ v2k_vmware_snapshot_remove_migr() {
   local remain
   remain="$(v2k_govc snapshot.tree -vm "${vm}" -json 2>/dev/null \
       | jq -r '.. | objects | (.name? // .Name? // empty)' 2>/dev/null \
-      | grep -F "${pattern}" || true)"
+      | grep "${match[@]}" -- "$pattern" || true)"
       
   if [[ -n "${remain}" ]]; then
     echo "[ERR] Failed to purge all migr snapshots. Remaining: ${remain}" >&2

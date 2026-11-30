@@ -3,6 +3,10 @@
 
 v2k_guest_config_python() { "${V2K_POLICY_PYTHON_BIN:-/usr/bin/python3}" "${V2K_LIB_DIR}/$1" "${@:2}"; }
 v2k_guest_config_policy() { case "$1" in preserve|off) return 0;; *) echo 'Expected --guest-config-policy preserve|off' >&2; return 44;; esac; }
+v2k_guest_config_registration_only() {
+  jq -e '.target.provider=="ablestack-cloud" and .target.guest_config_policy=="off"
+         and .target.guest_config_completion=="registration_only"' "$1" >/dev/null
+}
 v2k_guest_config_timeout_validate() {
   [[ "$1" =~ ^[0-9]+$ && "$1" -ge 1 && "$1" -le 1800 ]] || { echo 'Expected --guest-config-timeout 1..1800' >&2; return 44; }
 }
@@ -76,18 +80,23 @@ v2k_guest_config_preflight_cloud() {
   fi
 
 }
+v2k_guest_config_require_unmanaged_rbd() {
+  local manifest="$1"
+  local rt ep key secret pool uri visible
+  rt="$(v2k_cloud_target_resolve_runtime_json "$manifest" '' '' '')" || return $?
+  ep="$(jq -r .endpoint <<<"$rt")";key="$(jq -r .api_key <<<"$rt")";secret="$(jq -r .secret_key <<<"$rt")";pool="$(jq -r '.target.cloud.storage_id' "$manifest")"
+  while IFS= read -r uri; do
+    visible="$(v2k_cloud_api_get "$ep" "$key" "$secret" listVolumesForImport "$(jq -nc --arg pool "$pool" --arg path "${uri#rbd:}" '{storageid:$pool,path:$path}')")" || return $?
+    jq -e --arg path "${uri#rbd:}" 'to_entries[0].value | (.volume // .volumes // .volumeforimport // []) | any(.[]; .path==$path or .name==($path|split("/")|last) or .fullpath==$path)' <<<"$visible" >/dev/null || { echo 'RBD_PREPARATION_IMAGE_NOT_UNMANAGED' >&2; return 44; }
+  done < <(jq -r '.disks[].transfer.target_path' "$manifest")
+}
+
 v2k_guest_config_stage() {
   local manifest="$1" count idx path format size mode
   [[ "$(jq -r '.target.guest_config_policy // empty' "$manifest")" == preserve ]] || return 0
   v2k_cloud_require_unmanaged_target "$manifest" || return $?
   if [[ "$(jq -r '.target.storage.type' "$manifest")" == rbd ]]; then
-    local rt ep key secret pool uri visible
-    rt="$(v2k_cloud_target_resolve_runtime_json "$manifest" '' '' '')" || return $?
-    ep="$(jq -r .endpoint <<<"$rt")";key="$(jq -r .api_key <<<"$rt")";secret="$(jq -r .secret_key <<<"$rt")";pool="$(jq -r '.target.cloud.storage_id' "$manifest")"
-    while IFS= read -r uri; do
-      visible="$(v2k_cloud_api_get "$ep" "$key" "$secret" listVolumesForImport "$(jq -nc --arg pool "$pool" --arg path "${uri#rbd:}" '{storageid:$pool,path:$path}')")" || return $?
-      jq -e --arg path "${uri#rbd:}" 'to_entries[0].value | (.volume // .volumes // .volumeforimport // []) | any(.[]; .path==$path or .name==($path|split("/")|last) or .fullpath==$path)' <<<"$visible" >/dev/null || { echo 'RBD_PREPARATION_IMAGE_NOT_UNMANAGED' >&2; return 44; }
-    done < <(jq -r '.disks[].transfer.target_path' "$manifest")
+    v2k_guest_config_require_unmanaged_rbd "$manifest" || return $?
   fi
   v2k_guest_config_python guest_configuration_prepare.py prepare --manifest "$manifest" >/dev/null || return $?
   count="$(jq -r '.disks|length' "$manifest")";format="$(jq -r '.target.format' "$manifest")";mode="$(jq -r '.target.storage.preallocation' "$manifest")"
@@ -163,6 +172,21 @@ v2k_guest_config_wizard() {
     export V2K_SOURCE_GUEST_USER V2K_SOURCE_GUEST_PASSWORD
   fi
   [[ -n "${V2K_SOURCE_GUEST_USER:-}" && -n "${V2K_SOURCE_GUEST_PASSWORD:-}" ]] || { echo 'SOURCE_CONFIG_REQUIRED: supply runtime guest credentials or --guest-config-map-json' >&2; return 44; }
+}
+
+v2k_registration_keep_source_power() {
+  v2k_guest_config_registration_only "$1" &&
+    jq -e '.source.power_policy == "keep"' "$1" >/dev/null
+}
+
+v2k_registration_snapshot_started() {
+  v2k_registration_keep_source_power "$1" &&
+    jq -e '(.runtime.keep_source_snapshot.name // "") != ""' "$1" >/dev/null
+}
+
+v2k_registration_copy_frozen() {
+  v2k_registration_keep_source_power "$1" &&
+    jq -e '.phases.final_sync.done == true and (.runtime.keep_source_snapshot.ref // "") != ""' "$1" >/dev/null
 }
 
 v2k_guest_config_source_copy_frozen() {

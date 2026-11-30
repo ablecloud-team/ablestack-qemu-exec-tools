@@ -1,11 +1,44 @@
 #!/usr/bin/env python3
 # Copyright 2026 ABLECLOUD. Licensed under the Apache License, Version 2.0.
 """Observe prepared network configuration without network access or arbitrary RPC."""
-import hashlib,ipaddress,json,os,subprocess,time,uuid
+import hashlib,ipaddress,json,os,re,subprocess,time,uuid
 from pathlib import Path
 
 ROOT=Path('/var/lib/ablestack-v2k/guest-config')
-def command(args):return subprocess.check_output(args,text=True,timeout=15).strip()
+def command(args):
+    return subprocess.check_output(args,text=True,timeout=15,env={**os.environ,'LC_ALL':'C'}).strip()
+
+def active_dhcp4_lease(name, renderer, addresses):
+    # Infinite DHCP leases may be marked permanent by the kernel. Require
+    # the renderer to confirm the active address and DHCP server in that case.
+    try:
+        if renderer == 'networkd':
+            status = command(['networkctl','--no-pager','--lines=0','status',name])
+            leases = [match.groups() for line in status.splitlines() if (match := re.fullmatch(
+                r'(?:Address:\s*)?([\d.]+)(?:/\d+)?\s+\(DHCP4 via ([\d.]+)\)', line.strip()))]
+        elif renderer == 'NetworkManager':
+            options = command(['nmcli','--escape','no','--terse','--fields','DHCP4.OPTION','device','show',name])
+            values = {}
+            for line in options.splitlines():
+                match = re.fullmatch(r'DHCP4\.OPTION\[\d+\]:\s*(ip_address|dhcp_server_identifier)\s*=\s*([\d.]+)', line.strip())
+                if match:
+                    key, value = match.groups()
+                    values[key] = value
+            leases = [(values.get('ip_address'), values.get('dhcp_server_identifier'))]
+        else:
+            return False
+    except (OSError, subprocess.SubprocessError):
+        return False
+    for address, server in leases:
+        if address not in addresses or not server:
+            continue
+        try:
+            identifier = ipaddress.IPv4Address(server)
+        except ValueError:
+            continue
+        if not identifier.is_unspecified and not identifier.is_multicast:
+            return True
+    return False
 def atomic(name,value):
     path=ROOT/name;temp=path.with_suffix('.tmp');temp.write_text(json.dumps(value,separators=(',',':')));temp.chmod(0o600);temp.replace(path)
 def binding(plan):
@@ -28,8 +61,15 @@ def observe(plan,bind):
         if want.get('profile_uuid') and command(['nmcli','-g','GENERAL.CON-UUID','device','show',name])!=want['profile_uuid']:raise ValueError('NIC_PROFILE_MISMATCH')
         cfg=want['config'];addresses={a['local']+'/'+str(a['prefixlen']) for a in item['addr_info']};global_addresses=[a for a in item['addr_info'] if a.get('scope')=='global']
         if not all(str(ipaddress.ip_interface(a)) in addresses for a in cfg.get('addresses',[])):raise ValueError('NIC_STATIC_ADDRESS_MISMATCH')
-        for version in [4,6]:
-            if cfg.get('dhcp'+str(version)) and not any(a['family']==('inet' if version==4 else 'inet6') and (a.get('dynamic') or a.get('valid_life_time',4294967295)!=4294967295) for a in global_addresses):raise ValueError('NIC_DHCP_LEASE_PENDING')
+        for version in (4,6):
+            if not cfg.get('dhcp'+str(version)):
+                continue
+            family_addresses = [a for a in global_addresses if a['family']==('inet' if version==4 else 'inet6')]
+            if any(a.get('dynamic') or a.get('valid_life_time',4294967295)!=4294967295 for a in family_addresses):
+                continue
+            if version==4 and family_addresses and active_dhcp4_lease(name,want['renderer'],{a['local'] for a in family_addresses}):
+                continue
+            raise ValueError('NIC_DHCP_LEASE_PENDING')
         if cfg.get('accept-ra') and not any(a['family']=='inet6' for a in global_addresses):raise ValueError('NIC_IPV6_RA_PENDING')
         if cfg.get('mtu') and item['mtu']!=cfg['mtu']:raise ValueError('NIC_MTU_MISMATCH')
         for route in cfg.get('routes',[]):

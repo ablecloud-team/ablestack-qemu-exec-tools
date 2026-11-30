@@ -784,6 +784,16 @@ v2k_manifest_snapshot_set() {
   mv "${tmp}" "${manifest}"
 }
 
+v2k_manifest_record_keep_source_snapshot() {
+  local manifest="$1" name="$2" ref="$3" tmp
+  tmp="$(mktemp "${manifest}.tmp.XXXXXX")" || return $?
+  chmod 600 "$tmp"
+  jq --arg name "$name" --arg ref "$ref" '
+    .runtime.keep_source_snapshot.ref = $ref
+    | .disks |= map(.snapshots.final = {name:$name,ref:$ref})
+  ' "$manifest" >"$tmp" && mv -f -- "$tmp" "$manifest"
+}
+
 v2k_manifest_get_vm_name() { jq -r '.source.vm.name' "$1"; }
 v2k_manifest_get_vcenter() { jq -r '.source.vcenter' "$1"; }
 

@@ -605,6 +605,9 @@ n2k_cloud_target_source_deploy_params_legacy_json() {
     | (if $root_size_bytes > 0 then ((($root_size_bytes + 1073741823) / 1073741824) | floor) else 0 end) as $root_size_gib
     | ((.target.cloud.cpu_speed // "1000") | tostring) as $cpu_speed
     | ((($offering.cpuspeed // 0) | tonumber?) // 0) as $offering_cpu_speed
+    | ((($offering.cpunumber // 0) | tonumber?) // 0) as $offering_cpu
+    | ((($offering.memory // 0) | tonumber?) // 0) as $offering_memory
+    | ($offering.iscustomized == false or $offering.customized == false) as $static_offering
     | (($vm.firmware // "") | tostring | ascii_downcase) as $firmware
     | (($vm.secure_boot // false) == true) as $secure_boot
     | (.target.cloud.disk_controller_plan // {}) as $controller_plan
@@ -634,11 +637,11 @@ n2k_cloud_target_source_deploy_params_legacy_json() {
       else .
       end
     | {}
-      + (if $cpu > 0 then {"details[0].cpuNumber": ($cpu | floor | tostring)} else {} end)
-      + (if $offering_cpu_speed <= 0 then {"details[0].cpuSpeed": $cpu_speed} else {} end)
+      + (if ($static_offering | not) and $offering_cpu <= 0 and $cpu > 0 then {"details[0].cpuNumber": ($cpu | floor | tostring)} else {} end)
+      + (if ($static_offering | not) and $offering_cpu_speed <= 0 then {"details[0].cpuSpeed": $cpu_speed} else {} end)
       + {"details[0].io.policy": "io_uring"}
       + {"details[0].iothreads": "true"}
-      + (if $memory_mb > 0 then {"details[0].memory": ($memory_mb | floor | tostring)} else {} end)
+      + (if ($static_offering | not) and $offering_memory <= 0 and $memory_mb > 0 then {"details[0].memory": ($memory_mb | floor | tostring)} else {} end)
       + (if $root_size_gib > 0 then {"details[0].rootdisksize": ($root_size_gib | tostring)} else {} end)
       + (if ($root_controller | length) > 0 then {"details[0].rootDiskController": $root_controller} else {} end)
       + (if ($data_controller | length) > 0 then {"details[0].dataDiskController": $data_controller} else {} end)
@@ -715,18 +718,12 @@ n2k_cloud_target_deploy_params_json() {
 
 n2k_cloud_target_validate_import_visible() {
   local endpoint="$1" api_key="$2" secret_key="$3" storage_id="$4" import_path="$5"
-  local response
+  local backend="${6:-}" expected_format="${7:-}" response
   if ! response="$(n2k_cloud_api_get "${endpoint}" "${api_key}" "${secret_key}" "listVolumesForImport" \
     "$(jq -nc --arg storageid "${storage_id}" --arg path "${import_path}" '{storageid:$storageid,path:$path}')")"; then
     return 1
   fi
-  printf '%s' "${response}" | jq -e '
-    to_entries[0].value as $body
-    | (
-        (($body.count // 0 | tonumber) > 0)
-        or (($body.volume // $body.volumes // $body.volumeforimport // []) | length > 0)
-      )
-  ' >/dev/null
+  migration_cloud_import_identity "${response}" "${storage_id}" "${import_path}" "${backend}" "${expected_format}"
 }
 
 n2k_cloud_target_storage_pool_json() {
@@ -1003,16 +1000,18 @@ n2k_cloud_target_resolve_file_storage_for_manifest() {
 n2k_cloud_target_import_volume() {
   local endpoint="$1" api_key="$2" secret_key="$3" storage_id="$4" disk_offering_id="$5"
   local import_path="$6" name="$7" owner_params="$8"
-  local manifest="${9:-}" disk_index="${10:-0}"
+  local manifest="${9:-}" disk_index="${10:-0}" source_identity="${11:-}"
   local params response job_id job volume_id checkpoint_patch checkpoint_stage
   params="$(jq -nc \
     --arg path "${import_path}" \
     --arg storageid "${storage_id}" \
     --arg name "${name}" \
     --arg diskofferingid "${disk_offering_id}" \
+    --arg sourceidentity "${source_identity}" \
     --argjson owner "${owner_params}" \
     '{path:$path,storageid:$storageid,name:$name} + $owner
-     + (if ($diskofferingid | length) > 0 then {diskofferingid:$diskofferingid} else {} end)')"
+     + (if ($diskofferingid | length) > 0 then {diskofferingid:$diskofferingid} else {} end)
+     + (if $sourceidentity != "" then {sourceidentity:$sourceidentity} else {} end)')"
   params="$(migration_cloud_allocation_import_params "${manifest}" "${disk_index}" "${params}")" || return $?
   if ! response="$(n2k_cloud_api_get "${endpoint}" "${api_key}" "${secret_key}" "importVolume" "${params}")"; then
     return 1
@@ -1386,6 +1385,15 @@ n2k_cloud_target_preflight_json() {
   jq -nc --argjson ok "${ok}" --argjson apis "${available_json}" '{available:$ok,apis:$apis}'
 }
 
+n2k_cloud_target_verify_stopped_registration() {
+  local vm
+  vm="$(n2k_cloud_target_vm_json "$@")" || return $?
+  jq -e '.state == "Stopped"' <<<"$vm" >/dev/null || {
+    echo 'Mold registration requires a stopped target VM' >&2
+    return 78
+  }
+}
+
 n2k_cloud_target_cutover_impl() {
   local manifest="$1" define_only="$2" apply_define="$3" start_vm="$4"
   local endpoint_arg="${5:-}" api_key_arg="${6:-}" secret_key_arg="${7:-}" cred_file="${8:-}"
@@ -1393,8 +1401,12 @@ n2k_cloud_target_cutover_impl() {
   local disk_offering_id owner_params root_import root_volume_id deploy vm_id data_volumes_json jobs_json
   local import_result attach_result start_result result_json disk_name source_deploy_params root_volume_result root_volume_json root_volume_update_job root_volume_converted
   local nic_verification checkpoint checkpoint_state
-  local issues_json="[]" inspection_required=false started=false
+  local issues_json="[]" inspection_required=false started=false registration_only=false
   local pool_json pool_path import_volume_id disk_offering_json
+  if n2k_guest_config_registration_only "$manifest"; then
+    registration_only=true
+    [[ "$start_vm" == 0 && "$apply_define" == 1 ]] || return 44
+  fi
 
   runtime="$(n2k_cloud_target_resolve_runtime_json "${manifest}" "${endpoint_arg}" "${api_key_arg}" "${secret_key_arg}" "${cred_file}")"
   endpoint="$(jq -r '.endpoint // ""' <<<"${runtime}")"
@@ -1459,6 +1471,9 @@ n2k_cloud_target_cutover_impl() {
     n2k_cloud_target_validate_file_paths_for_pool "${manifest}" "${pool_path}" || return $?
   fi
 
+  local -a import_identities=()
+  local import_format
+  import_format="$(jq -r '.target.format // "" | ascii_downcase' "${manifest}")"
   for ((idx=0; idx<disk_count; idx++)); do
     target_path="$(jq -r ".disks[${idx}].transfer.target_path // \"\"" "${manifest}")"
     [[ -n "${target_path}" ]] || {
@@ -1475,7 +1490,8 @@ n2k_cloud_target_cutover_impl() {
         | length > 0' "${manifest}" >/dev/null; then
       continue
     fi
-    n2k_cloud_target_validate_import_visible "${endpoint}" "${api_key}" "${secret_key}" "${storage_id}" "${import_path}" || {
+    import_identities[idx]="$(n2k_cloud_target_validate_import_visible "${endpoint}" "${api_key}" "${secret_key}" \
+      "${storage_id}" "${import_path}" "${storage}" "${import_format}")" || {
       echo "Cloud import source is not visible: ${import_path}" >&2
       if [[ "${storage}" == "file" && -n "${pool_path:-}" ]]; then
         echo "Selected Cloud storage path: ${pool_path}" >&2
@@ -1522,7 +1538,9 @@ n2k_cloud_target_cutover_impl() {
       else
         migration_disk_cache_verify_cloud n2k "$manifest" "$endpoint" "$api_key" "$secret_key" || return $?
         migration_cloud_allocation_verify_final n2k "${manifest}" "${endpoint}" "${api_key}" "${secret_key}" || return $?
-        if [[ "$start_vm" == 1 ]]; then
+        if [[ "$registration_only" == true ]]; then
+          n2k_cloud_target_verify_stopped_registration "$endpoint" "$api_key" "$secret_key" "$(jq -r '.vm_id' <<<"$checkpoint")" || return $?
+        elif [[ "$start_vm" == 1 ]]; then
           n2k_controller_cloud_verify "$manifest" "$endpoint" "$api_key" "$secret_key" running || return $?
           n2k_guest_config_reconcile "$manifest" "$endpoint" "$api_key" "$secret_key" verify || return $?
         fi
@@ -1583,7 +1601,7 @@ n2k_cloud_target_cutover_impl() {
       "$(jq -r '.root_import_job_id' <<<"${checkpoint}")")" || return $?
     root_volume_id="$(jq -r '.id' <<<"${root_import}")"
   else
-    root_import="$(n2k_cloud_target_import_volume "${endpoint}" "${api_key}" "${secret_key}" "${storage_id}" "${disk_offering_id}" "${import_path}" "${disk_name}" "${owner_params}" "${manifest}" 0)" || return $?
+    root_import="$(n2k_cloud_target_import_volume "${endpoint}" "${api_key}" "${secret_key}" "${storage_id}" "${disk_offering_id}" "${import_path}" "${disk_name}" "${owner_params}" "${manifest}" 0 "${import_identities[0]:-}")" || return $?
     root_volume_id="$(jq -r '.id' <<<"${root_import}")"
     [[ -n "${root_volume_id}" ]] || {
       echo "Cloud root import did not return a volume id." >&2
@@ -1706,7 +1724,7 @@ n2k_cloud_target_cutover_impl() {
         continue
       }
       import_volume_id="$(jq -r '.id // empty' <<<"${import_result}")"
-    elif import_result="$(n2k_cloud_target_import_volume "${endpoint}" "${api_key}" "${secret_key}" "${storage_id}" "${disk_offering_id}" "${import_path}" "${disk_name}" "${owner_params}" "${manifest}" "${idx}")"; then
+    elif import_result="$(n2k_cloud_target_import_volume "${endpoint}" "${api_key}" "${secret_key}" "${storage_id}" "${disk_offering_id}" "${import_path}" "${disk_name}" "${owner_params}" "${manifest}" "${idx}" "${import_identities[$idx]:-}")"; then
       import_volume_id="$(jq -r '.id // empty' <<<"${import_result}")"
       if [[ -z "${import_volume_id}" ]]; then
         inspection_required=true
@@ -1854,8 +1872,19 @@ n2k_cloud_target_cutover_impl() {
   local guest_state guest_verified target_complete=true
   guest_state="$(jq -r '.runtime.guest_configuration.status // "LEGACY_UNVERIFIED"' "$manifest")"
   guest_verified="$(jq -r '.runtime.guest_configuration.verified // false' "$manifest")"
-  if [[ "$guest_state" == SKIPPED || "$guest_state" == BOUND || "$guest_state" == STAGED ]]; then target_complete=false; fi
-  result_json="$(jq --arg status "$guest_state" --argjson verified "$guest_verified" --argjson complete "$target_complete" '. + {complete:$complete,guest_configuration_status:$status,guest_configuration_verified:$verified} | if $complete then . else .validated=false | .status=(if $status=="SKIPPED" then "guest_config_skipped" else "bound" end) end' <<<"$result_json")"
+  if [[ "$registration_only" == true ]]; then
+    [[ "$inspection_required" == false && "$guest_state" == SKIPPED && "$guest_verified" == false ]] || return 78
+    n2k_cloud_target_verify_stopped_registration "$endpoint" "$api_key" "$secret_key" "$vm_id" || return $?
+  elif [[ "$guest_state" == SKIPPED || "$guest_state" == BOUND || "$guest_state" == STAGED ]]; then
+    target_complete=false
+  fi
+  result_json="$(jq --arg status "$guest_state" --argjson verified "$guest_verified" --argjson complete "$target_complete" \
+    --argjson registration_only "$registration_only" '
+    . + {complete:$complete,guest_configuration_status:$status,guest_configuration_verified:$verified}
+    | if $registration_only then . + {registration_only:true,registered_vm_state:"Stopped"}
+      elif $complete then .
+      else .validated=false | .status=(if $status=="SKIPPED" then "guest_config_skipped" else "bound" end)
+      end' <<<"$result_json")"
   n2k_cloud_target_record_result "${manifest}" "${result_json}" || return 78
   n2k_cloud_target_record_checkpoint "${manifest}" \
     "$(if [[ "$target_complete" == false ]]; then printf guest-config-unverified; elif [[ "${inspection_required}" == "true" ]]; then printf inspection-required; else printf complete; fi)" \

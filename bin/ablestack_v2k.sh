@@ -149,6 +149,8 @@ Destination:
 Pipeline:
   --shutdown manual|guest|poweroff          Source shutdown policy (default: manual)
   --kvm-vm-policy none|define-only|define-and-start
+  --register-only                 Register a stopped Mold VM without guest verification
+  --keep-source-vm-running        Keep VMware power unchanged and copy a disk snapshot (requires --register-only)
                                             Target KVM policy (default: none)
   --incr-interval <sec>                     Incr loop interval (default: 10)
   --max-incr <N>                            Max incr loops (default: 6)
