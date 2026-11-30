@@ -65,6 +65,16 @@ assert disk["sourceType"] == "file"
 assert disk["targetFormat"] == "qcow2"
 PY
 
+# Reverse exports must resolve a legacy original file format on its owning
+# host. Copying the promoted RBD source format would misclassify it as raw.
+legacy_reverse_profile="${TMP}/legacy-reverse.json"
+jq '.mapping.disks[0] |= (.sourcePath="rbd:rbd/replica"
+   | .sourceFormat="raw" | del(.targetFormat))' "${profile}" > "${legacy_reverse_profile}"
+ftctl_dr_ablestack_canonicalize_profile "${legacy_reverse_profile}" "${canonical}" 1
+jq -e '.disks[0].targetType == "file" and .disks[0].targetFormat == ""' "${canonical}" >/dev/null
+ftctl_dr_ablestack_canonicalize_profile "${legacy_reverse_profile}" "${canonical}"
+jq -e '.disks[0].targetFormat == "raw"' "${canonical}" >/dev/null
+
 # Reverse VMware failback must keep a SharedMountPoint file locator as a file
 # URI even when its storage metadata also contains pool and volume names.
 kvm_vmware_profile="${TMP}/profile-kvm-vmware.json"

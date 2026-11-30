@@ -77,12 +77,12 @@ ftctl_dr_ablestack_canonicalize_profile() {
   local profile_file="${1-}" out_path="${2-}"
   [[ -n "${profile_file}" && -f "${profile_file}" && -n "${out_path}" ]] || return 2
   ftctl_ensure_dir "$(dirname "${out_path}")" "0755"
-  python3 - "${profile_file}" "${out_path}" <<'PY'
+  python3 - "${profile_file}" "${out_path}" "${3-0}" <<'PY'
 import json
 import os
 import sys
 
-profile_path, out_path = sys.argv[1], sys.argv[2]
+profile_path, out_path, reverse_export = sys.argv[1:4]
 with open(profile_path, "r", encoding="utf-8") as fh:
     profile = json.load(fh)
 
@@ -296,7 +296,7 @@ def normalize_disk(item, index):
         value_at(target, "format", "targetFormat"),
         "raw" if target_type == "rbd" else "",
         infer_format(target_path, target_type),
-        source_format if target_type == "file" else "",
+        source_format if target_type == "file" and reverse_export != "1" else "",
     )
     target_disk_offering_id = first_str(
         value_at(item, "targetDiskOfferingId", "diskOfferingId"),
@@ -937,6 +937,7 @@ ftctl_dr_ablestack_target_export_start_unlocked() {
   local plan="${1-}" run="${2-}" profile_file="${3-}" json="${4-0}"
   local disk_map manifest host count disk_json device target_path target_type size_bytes target_format spec uri target_backend
   local port name pid_file current_pid unit_name out="" err="" rc=0 records ready reverse_requested reverse_profile
+  local reverse_export=0 observed_format=""
   [[ -n "${plan}" && -n "${run}" ]] || return 2
   ftctl_dr_ablestack_target_export_resolve_profile "${plan}" "${profile_file}" profile_file || return $?
   if ! jq -e '.mapping.disks | length > 0' "${profile_file}" >/dev/null 2>&1; then
@@ -957,9 +958,10 @@ ftctl_dr_ablestack_target_export_start_unlocked() {
     reverse_profile="$(ftctl_dr_ablestack_checkpoint_dir "${plan}")/target-export-reverse-$(ftctl_dr_runtime_key "${run}").json"
     ftctl_dr_runtime_build_reverse_profile "${plan}" "${run}" "${profile_file}" "${reverse_profile}" "failback-target-export" || return $?
     profile_file="${reverse_profile}"
+    reverse_export=1
   fi
   disk_map="$(ftctl_dr_ablestack_disk_map_path "${plan}")"
-  ftctl_dr_ablestack_canonicalize_profile "${profile_file}" "${disk_map}" || return $?
+  ftctl_dr_ablestack_canonicalize_profile "${profile_file}" "${disk_map}" "${reverse_export}" || return $?
   host="$(ftctl_dr_ablestack_json_field "${disk_map}" transport.targetHostAddress 2>/dev/null || true)"
   [[ -n "${host}" ]] || host="0.0.0.0"
   count="$(ftctl_dr_ablestack_disk_count "${disk_map}")" || return $?
@@ -977,6 +979,14 @@ ftctl_dr_ablestack_target_export_start_unlocked() {
     if [[ ! "${size_bytes}" =~ ^[1-9][0-9]*$ ]]; then
       ftctl_dr_ablestack_target_export_abort "${records}" "${manifest}"
       return 32
+    fi
+    # Older forward mappings can omit the original file format. The reverse
+    # destination is an existing original disk. Verify its actual format.
+    if [[ "${reverse_export}" == "1" && "${target_type}" == "file" && -z "${target_format}" && -f "${target_path}" ]]; then
+      observed_format=""
+      if ftctl_dr_ablestack_qemu_info_value "${target_path}" format observed_format; then
+        target_format="${observed_format}"
+      fi
     fi
     case "${target_type}:${target_format}" in
       rbd:raw|rbd:)
