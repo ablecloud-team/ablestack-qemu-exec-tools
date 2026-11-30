@@ -1941,6 +1941,7 @@ ftctl_dr_scheduler_worker() {
   local initial_jitter cycle_jitter bandwidth_limit_mbps resource_retry_sec resource_retry_attempt resource_retry_delay
   local resource_error_code resource_error_message resource_step resource_component
   local source_retry_attempt source_retry_delay source_outage_since cleanup_retry_attempt cleanup_retry_delay
+  local snapshot_status
   local pending_resource_sequence pending_resource_cycle_type pending_resource_run pending_resource_request_bound
   local pending_source_sequence pending_source_cycle_type pending_source_run pending_source_request_bound
   local pending_cleanup_sequence pending_cleanup_cycle_type pending_cleanup_run pending_cleanup_request_bound
@@ -2437,6 +2438,14 @@ ftctl_dr_scheduler_worker() {
         continue
       fi
       if [[ "${rc}" == "99" ]]; then
+        snapshot_status="$(ftctl_dr_vmware_source_snapshot_status_path "${plan}")"
+        error_code="$(jq -r '.cleanupErrorCode // empty' "${snapshot_status}" 2>/dev/null || true)"
+        case "${error_code}" in
+          DR_VMWARE_SNAPSHOT_OWNERSHIP_CONFLICT|DR_VMWARE_SNAPSHOT_ACCESS_DENIED|DR_VMWARE_SNAPSHOT_CLEANUP_FAILED|DR_SOURCE_SITE_UNAVAILABLE)
+            error_message="$(jq -r '.cleanupMessage // empty' "${snapshot_status}")"
+            ;;
+          *) error_code="DR_VMWARE_SNAPSHOT_CLEANUP_PENDING" ; error_message="" ;;
+        esac
         now="$(ftctl_now_iso8601)"
         cleanup_retry_attempt=$((cleanup_retry_attempt + 1))
         cleanup_retry_delay="$(ftctl_dr_scheduler_source_retry_delay "${plan}" "${cleanup_retry_attempt}")"
@@ -2468,11 +2477,11 @@ ftctl_dr_scheduler_worker() {
           "retryable=true" \
           "retry_after_sec=${cleanup_retry_delay}" \
           "next_retry_at=$(ftctl_dr_scheduler_iso_from_epoch $(( $(date +%s) + cleanup_retry_delay )))" \
-          "error_code=DR_VMWARE_SNAPSHOT_CLEANUP_PENDING" \
-          "error_message=The previous durable VMware source snapshot is awaiting cleanup" \
+          "error_code=${error_code}" \
+          "error_message=${error_message:-The previous VMware source snapshot is awaiting cleanup}" \
           "updated_at=${now}" || true
         ftctl_log_event "dr-runtime" "dr.scheduler.snapshot-cleanup" "wait" "" "99" \
-          "plan=${plan} run=${cycle_run} sequence=${sequence} retry_attempt=${cleanup_retry_attempt} retry_after=${cleanup_retry_delay}"
+          "plan=${plan} run=${cycle_run} sequence=${sequence} reason=${error_code} retryable=true retry_attempt=${cleanup_retry_attempt} retry_after=${cleanup_retry_delay}"
         ftctl_dr_scheduler_sleep_or_stop "${plan}" "${cleanup_retry_delay}" "${control_generation}" || true
         continue
       fi
@@ -2563,6 +2572,8 @@ ftctl_dr_scheduler_worker() {
         114) error_code="DR_ABLESTACK_INCREMENTAL_APPLY_FAILED" ;;
         115) error_code="DR_QCOW2_OFFLINE_TRANSFER_FAILED" ;;
         116) error_code="DR_QCOW2_BASELINE_NOT_DURABLE" ;;
+        117) error_code="DR_VMWARE_SNAPSHOT_ACCESS_DENIED" ;;
+        118) error_code="DR_VMWARE_SNAPSHOT_CREATE_FAILED" ;;
         66) error_code="DR_UNSUPPORTED_DIRECTION" ;;
         *) error_code="DR_REPLICATION_CYCLE_FAILED" ;;
       esac
@@ -2573,6 +2584,13 @@ ftctl_dr_scheduler_worker() {
         failed_component="kvm-vddk-writer"
       fi
       case "${error_code}" in
+        DR_VMWARE_SNAPSHOT_ACCESS_DENIED|DR_VMWARE_SNAPSHOT_CREATE_FAILED)
+          snapshot_status="$(ftctl_dr_vmware_source_snapshot_status_path "${plan}")"
+          error_message="$(jq -r '.message // "Could not create VMware source snapshot"' "${snapshot_status}" 2>/dev/null)" \
+            || error_message="Could not create VMware source snapshot"
+          data_commit_state="NOT_STARTED"
+          cycle_retry_mode="FULL_RETRY"
+          ;;
         DR_CBT_METRICS_INVALID)
           error_message="Disk data was copied, but the cycle metrics could not be validated"
           data_commit_state="DATA_COPIED_METADATA_FAILED"
