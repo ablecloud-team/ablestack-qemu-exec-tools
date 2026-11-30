@@ -1181,10 +1181,16 @@ ftctl_dr_scheduler_wait_for_ack() {
   local expected_request_run="${5-}" expected_session="${6-}" expected_epoch="${7-}"
   local expected_pid="${8-}" expected_start_ticks="${9-}"
   local ack_path deadline ack_generation ack_state ack_request_run ack_session ack_epoch ack_pid ack_start_ticks
+  local control_generation
   ack_path="$(ftctl_dr_scheduler_control_ack_path "${plan}")"
   [[ "${timeout_sec}" =~ ^[0-9]+$ ]] || timeout_sec="${FTCTL_DR_CONTROL_ACK_TIMEOUT_SEC}"
   deadline=$(( $(date +%s) + timeout_sec ))
   while (( $(date +%s) <= deadline )); do
+    control_generation="$(ftctl_dr_scheduler_control_generation "${plan}")"
+    # Only the current control generation can receive a new acknowledgement.
+    if [[ "${generation}" =~ ^[0-9]+$ ]] && (( control_generation > generation )); then
+      return 21
+    fi
     ack_generation="$(ftctl_state_read_kv "${ack_path}" "generation" 2>/dev/null || true)"
     ack_state="$(ftctl_state_read_kv "${ack_path}" "state" 2>/dev/null || true)"
     ack_request_run="$(ftctl_state_read_kv "${ack_path}" "request_run_uuid" 2>/dev/null || true)"
@@ -1564,14 +1570,14 @@ ftctl_dr_scheduler_resume_after_transition() {
   if [[ "${wait_rc}" != "0" ]]; then
     control_generation="$(ftctl_dr_scheduler_control_generation "${plan}")"
     control_command="$(ftctl_dr_scheduler_control_command "${plan}")"
-    if [[ "${wait_rc}" != "21" || "${control_generation}" != "${generation}" ||
+    if [[ "${wait_rc}" != "21" || "${control_generation}" -lt "${generation}" ||
           "${control_command}" != "run" ]] ||
         ! ftctl_dr_scheduler_active_worker_valid "${plan}" "${session}"; then
       return "${wait_rc}"
     fi
-    # A running worker can finish an in-flight RPO cycle before acknowledging
-    # the new generation. The live lease and unchanged RUN request prove that
-    # source protection is active while the protocol ACK converges.
+    # A later RUN request may supersede cleanup recovery. The live lease and
+    # current RUN command preserve protection while its acknowledgement settles.
+    generation="${control_generation}"
     control_state="RUNNING_PENDING_ACK"
   fi
   ack_generation="$(ftctl_state_read_kv "$(ftctl_dr_scheduler_control_ack_path "${plan}")" \

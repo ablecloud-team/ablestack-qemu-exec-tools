@@ -49,3 +49,14 @@ exec 203>&-
 flock -n "$TMP/transition.lock" true
 kill -0 "$worker"
 echo 'ftctl DR scheduler transition lock isolation smoke: PASS'
+
+# A cleanup that lost its acknowledgement to a newer command must finish
+# waiting promptly so it can close the transition lock.
+ftctl_dr_scheduler_control_ack_path() { printf '%s/ack\n' "$TMP"; }
+ftctl_dr_scheduler_control_generation() { printf '8\n'; }
+ftctl_state_read_kv() { return 1; }
+started="$SECONDS"
+rc=0
+ftctl_dr_scheduler_wait_for_ack 'test-plan' '7' 'RUNNING' '5' || rc=$?
+[[ "$rc" == 21 && $((SECONDS - started)) -lt 3 ]]
+echo 'ftctl DR scheduler superseded acknowledgement smoke: PASS'
