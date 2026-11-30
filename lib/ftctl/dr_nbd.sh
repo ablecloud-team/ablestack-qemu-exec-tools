@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared NBD capacity contract for VMware-to-KVM DR data paths.
+# Shared reserved NBD capacity for DR data paths.
 
 ftctl_dr_nbd_device_is_quarantined() {
   local device="${1-}" root="${FTCTL_DR_NBD_QUARANTINE_ROOT:-/run/ablestack-vm-ftctl/dr-runtime/nbd-quarantine}"
@@ -12,11 +12,16 @@ ftctl_dr_nbd_device_is_quarantined() {
   return 1
 }
 
+ftctl_dr_nbd_device_is_present() {
+  local device="${1-}" sysfs_root="${FTCTL_DR_NBD_SYSFS_ROOT:-/sys/class/block}"
+  [[ -b "${device}" && -d "${sysfs_root}/${device#/dev/}" ]]
+}
+
 ftctl_dr_nbd_device_is_free() {
   local device="${1-}" sysfs_root="${FTCTL_DR_NBD_SYSFS_ROOT:-/sys/class/block}"
   local name pid="" sectors=0 holders=0 partitions=0 mounted=0
   name="${device#/dev/}"
-  [[ -b "${device}" && -d "${sysfs_root}/${name}" ]] || return 1
+  ftctl_dr_nbd_device_is_present "${device}" || return 1
   pid="$(cat "${sysfs_root}/${name}/pid" 2>/dev/null || true)"
   sectors="$(cat "${sysfs_root}/${name}/size" 2>/dev/null || printf '0')"
   holders="$(find "${sysfs_root}/${name}/holders" -mindepth 1 -maxdepth 1 -print 2>/dev/null | wc -l | tr -d ' ')"
@@ -41,7 +46,7 @@ ftctl_dr_nbd_capacity_json() {
   [[ "${module_max}" =~ ^[0-9]+$ ]] || module_max=0
   for ((idx = start; idx <= end; idx++)); do
     dev="/dev/nbd${idx}"
-    [[ -b "${dev}" ]] || continue
+    ftctl_dr_nbd_device_is_present "${dev}" || continue
     present=$((present + 1))
     if ftctl_dr_nbd_device_is_quarantined "${dev}"; then
       quarantined=$((quarantined + 1))
@@ -49,7 +54,8 @@ ftctl_dr_nbd_capacity_json() {
       free=$((free + 1))
     fi
   done
-  if (( module_max >= end + 1 && present == expected )); then
+  # Netlink can provision more devices after the module's initial allocation.
+  if (( present == expected )); then
     configured=true
     if (( free > 0 )); then
       ready=true

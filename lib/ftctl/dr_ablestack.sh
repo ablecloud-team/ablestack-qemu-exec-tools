@@ -2279,6 +2279,7 @@ ftctl_dr_ablestack_error_code_for_rc() {
     114) printf 'DR_ABLESTACK_INCREMENTAL_APPLY_FAILED\n' ;;
     115) printf 'DR_QCOW2_OFFLINE_TRANSFER_FAILED\n' ;;
     116) printf 'DR_QCOW2_BASELINE_NOT_DURABLE\n' ;;
+    97) printf 'DR_RESOURCE_BUSY\n' ;;
     100) printf 'DR_TARGET_EXPORT_UNAVAILABLE\n' ;;
     *) printf 'DR_ABLESTACK_DRIVER_FAILED\n' ;;
   esac
@@ -2745,33 +2746,28 @@ ftctl_dr_ablestack_acquire_nbd_device() {
   local out_var="${1}" idx dev
   for ((idx=${FTCTL_DR_NBD_DEVICE_START:-16}; idx<=${FTCTL_DR_NBD_DEVICE_END:-31}; idx++)); do
     dev="/dev/nbd${idx}"
-    if ftctl_dr_nbd_device_is_free "${dev}"; then
+    if ! ftctl_dr_nbd_device_is_quarantined "${dev}" && ftctl_dr_nbd_device_is_free "${dev}"; then
       printf -v "${out_var}" '%s' "${dev}"
       return 0
     fi
   done
-  return 95
+  return 97
 }
 
-ftctl_dr_ablestack_apply_incremental_nbd() {
+ftctl_dr_ablestack_apply_incremental_nbd() (
   local source_spec="${1-}" previous="${2-}" current="${3-}" host="${4-}" port="${5-}" name="${6-}" diff_json="${7-}"
   local source_dev="" target_dev="" lock_file="${FTCTL_DR_NBD_LOCK:-/run/ablestack-vm-ftctl/dr-runtime/nbd.lock}" rc=0
   ftctl_dr_ablestack_target_export_reachable "${host}" "${port}" || return 100
-  exec 9>"${lock_file}"
-  flock -x 9
-  ftctl_dr_ablestack_acquire_nbd_device source_dev || { flock -u 9; return $?; }
-  qemu-nbd --read-only --cache=none --aio=io_uring --connect="${source_dev}" --format=raw "rbd:${source_spec}@${current}" >/dev/null || {
-    flock -u 9
-    return $?
-  }
-  ftctl_dr_ablestack_acquire_nbd_device target_dev || {
+  exec 9>"${lock_file}" || return 114
+  flock -x 9 || return 114
+  ftctl_dr_ablestack_acquire_nbd_device source_dev || return $?
+  qemu-nbd --read-only --cache=none --aio=io_uring --connect="${source_dev}" --format=raw "rbd:${source_spec}@${current}" >/dev/null || return 114
+  if ! ftctl_dr_ablestack_acquire_nbd_device target_dev; then
     qemu-nbd --disconnect "${source_dev}" >/dev/null 2>&1 || true
-    flock -u 9
-    return $?
-  }
+    return 97
+  fi
   if ! nbd-client "${host}" "${port}" "${target_dev}" -N "${name}" >/dev/null; then
     qemu-nbd --disconnect "${source_dev}" >/dev/null 2>&1 || true
-    flock -u 9
     ftctl_dr_ablestack_target_export_reachable "${host}" "${port}" || return 100
     return 96
   fi
@@ -2781,7 +2777,7 @@ ftctl_dr_ablestack_apply_incremental_nbd() {
   nbd-client -d "${target_dev}" >/dev/null 2>&1 || true
   qemu-nbd --disconnect "${source_dev}" >/dev/null 2>&1 || true
   return "${rc}"
-}
+)
 
 ftctl_dr_ablestack_incremental_once() {
   local plan="${1-}" run="${2-}" profile_file="${3-}" disk_map="${4-}" manifest_path="${5-}" checkpoint_path="${6-}" sequence="${7-}"
@@ -2930,8 +2926,10 @@ ftctl_dr_ablestack_site_agent_incremental_once() {
     if [[ "${apply_rc}" != "0" ]]; then
       rbd snap rm "${source_spec}@${current}" >/dev/null 2>&1 || true
       rm -f "${diff_json}"
-      [[ "${apply_rc}" == "100" ]] && return 100
-      return 114
+      case "${apply_rc}" in
+        97|100) return "${apply_rc}" ;;
+        *) return 114 ;;
+      esac
     fi
     rm -f "${diff_json}"
     rbd snap rm "${source_spec}@${previous}" >/dev/null 2>&1 || true

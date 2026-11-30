@@ -624,4 +624,37 @@ awk '/^ftctl_dr_ablestack_site_agent_incremental_once\(\)/ { inside=1 }
      inside { print }
      inside && /^}/ { exit }' "${ROOT}/lib/ftctl/dr_ablestack.sh" | grep 'return 100' >/dev/null
 
+
+# A failed reservation or source connect must never let a caller advance the
+# RBD baseline or report an incremental checkpoint as applied.
+(
+  export FTCTL_DR_NBD_LOCK="${TMP}/incremental-nbd.lock"
+  ftctl_dr_ablestack_target_export_reachable() { return 0; }
+  ftctl_dr_ablestack_acquire_nbd_device() { return 97; }
+  qemu-nbd() { touch "${TMP}/unexpected-connect"; }
+  rc=0
+  ftctl_dr_ablestack_apply_incremental_nbd rbd/source previous current localhost 10809 disk /dev/null || rc=$?
+  [[ "${rc}" == "97" && ! -e "${TMP}/unexpected-connect" ]]
+
+  ftctl_dr_ablestack_acquire_nbd_device() { printf -v "$1" '%s' /dev/nbd16; }
+  qemu-nbd() { return 1; }
+  rc=0
+  ftctl_dr_ablestack_apply_incremental_nbd rbd/source previous current localhost 10809 disk /dev/null || rc=$?
+  [[ "${rc}" == "114" ]]
+
+  ftctl_dr_ablestack_acquire_nbd_device() {
+    [[ "$1" == "source_dev" ]] || return 97
+    printf -v "$1" '%s' /dev/nbd16
+  }
+  qemu-nbd() {
+    if [[ "$1" == "--disconnect" && "$2" == "/dev/nbd16" ]]; then
+      touch "${TMP}/source-disconnect"
+    fi
+    return 0
+  }
+  rc=0
+  ftctl_dr_ablestack_apply_incremental_nbd rbd/source previous current localhost 10809 disk /dev/null || rc=$?
+  [[ "${rc}" == "97" && -e "${TMP}/source-disconnect" ]]
+)
+
 echo "ftctl DR ABLESTACK remote RBD smoke: PASS"
