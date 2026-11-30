@@ -2188,20 +2188,10 @@ ftctl_dr_scheduler_worker() {
     local checkpoint_pending_path
     checkpoint_pending_path="$(ftctl_dr_checkpoint_pending_path "${plan}")"
     if ftctl_dr_checkpoint_enabled "${profile_file}" && [[ -s "${checkpoint_pending_path}" ]]; then
-      local pending_export_generation current_export_generation pending_checkpoint_sequence resume_checkpoint_floor
+      local pending_export_generation current_export_generation
       pending_export_generation="$(jq -r '.exportGeneration // 0' "${checkpoint_pending_path}")"
       current_export_generation="$(jq -r '.transport.exports[0].exportGeneration // 0' "${profile_file}")"
-      pending_checkpoint_sequence="$(jq -r '.request.checkpointSequence' "${checkpoint_pending_path}")"
-      resume_checkpoint_floor="$(ftctl_state_read_kv "${sequence_path}" minimum_completed_checkpoint_sequence 2>/dev/null || true)"
-      if [[ "$(ftctl_state_read_kv "${sequence_path}" immediate_cycle_pending 2>/dev/null || true)" == "true" \
-          && "${pending_checkpoint_sequence}" =~ ^[1-9][0-9]*$ && "${resume_checkpoint_floor}" =~ ^[1-9][0-9]*$ ]] \
-          && (( pending_checkpoint_sequence < resume_checkpoint_floor )); then
-        ftctl_dr_checkpoint_supersede_for_resume "${checkpoint_pending_path}" "${plan}" "${resume_checkpoint_floor}" || return 108
-        (( next_sequence >= resume_checkpoint_floor )) || next_sequence="${resume_checkpoint_floor}"
-        cycle_type="full-reseed"
-        pending_reseed_sequence="${next_sequence}"
-        pending_reseed_reason="RESUME_CHECKPOINT_FLOOR_ADVANCED"
-      elif [[ "${pending_export_generation}" != "${current_export_generation}" ]]; then
+      if [[ "${pending_export_generation}" != "${current_export_generation}" ]]; then
         # Authority changed while ACK was missing. Never relabel current backing
         # as that old candidate; preserve evidence and restart from a full seed.
         local abandoned_checkpoint_sequence
