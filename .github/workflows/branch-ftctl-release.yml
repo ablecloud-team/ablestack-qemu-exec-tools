@@ -138,6 +138,7 @@ jobs:
           bash tests/ftctl_dr_rpo_deadline_smoke.sh
           bash tests/ftctl_dr_source_outage_recovery_smoke.sh
           bash tests/ftctl_dr_vmware_snapshot_cleanup_smoke.sh
+          bash tests/ftctl_dr_vmware_controller_cbt_smoke.sh
           bash tests/ftctl_dr_vmware_thumbprint_refresh_smoke.sh
           python3 tests/ftctl_dr_bandwidth_limit_smoke.py
           python3 tests/ftctl_dr_rbd_extent_copy_smoke.py
