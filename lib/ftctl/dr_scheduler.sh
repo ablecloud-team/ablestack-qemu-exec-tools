@@ -3035,8 +3035,10 @@ ftctl_dr_scheduler_start() {
   (
     trap - EXIT
     unset FTCTL_HELD_LOCK_FILE
+    # The caller may own the transition lock while launching this worker.
+    FTCTL_DR_TRANSITION_LOCK_HELD=0
     ftctl_dr_scheduler_worker "${plan}" "${run}" "${profile_file}" "${state_path}" "${status_path}"
-  ) >> "${log_path}" 2>&1 &
+  ) 203>&- >> "${log_path}" 2>&1 &
   pid="$!"
   printf '%s\n' "${pid}" > "${pid_path}"
   now="$(ftctl_now_iso8601)"
