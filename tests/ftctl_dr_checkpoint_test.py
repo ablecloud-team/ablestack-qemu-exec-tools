@@ -148,6 +148,31 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual(proof, json.loads((self.directory / "plan/checkpoint-committed.json").read_text()))
 
+    def test_resumed_authority_preserves_an_old_candidate_and_rejects_its_late_ack(self):
+        pending_path = self.directory / "plan/checkpoint-publication.json"
+        pending_path.parent.mkdir()
+        candidate = {"request": self.request(9), "ack": None}
+        pending_path.write_text(json.dumps(candidate))
+        command = 'ftctl_dr_checkpoint_supersede_for_resume "$test_root/plan/checkpoint-publication.json"'
+        self.assertNotEqual(0, self.shell(command + " other 11").returncode)
+        self.assertNotEqual(0, self.shell(command + " plan 9").returncode)
+        result = self.shell(command + " plan 11")
+        self.assertEqual(0, result.returncode, result.stderr)
+        archived, = pending_path.parent.glob("checkpoint-publication.json.superseded-by-resume-*")
+        self.assertEqual(candidate, json.loads(archived.read_text()))
+        self.assertFalse(pending_path.exists())
+
+        proof = checkpoint.publish(candidate["request"], self.directory / "target", self.backend)
+        (self.directory / "ack.json").write_text(json.dumps(proof))
+        result = self.shell('ftctl_dr_checkpoint_ack plan "$test_root/ack.json"')
+        self.assertNotEqual(0, result.returncode)
+        self.assertFalse(pending_path.exists())
+        new_candidate = {"request": self.request(11), "ack": None}
+        pending_path.write_text(json.dumps(new_candidate))
+        result = self.shell('ftctl_dr_checkpoint_ack plan "$test_root/ack.json"')
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual(new_candidate, json.loads(pending_path.read_text()))
+
     def test_delayed_ack_restores_full_reseed_request_identity(self):
         checkpoint_path = self.directory / "completed.json"
         checkpoint_path.write_text(json.dumps({"planUuid": "plan", "runUuid": "request-run",

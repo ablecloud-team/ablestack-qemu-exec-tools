@@ -105,23 +105,46 @@ print(kind + "\t" + str(bound).lower())
 PY
 }
 
+
+# A returned source begins a new replication baseline. Keep older candidates
+# for diagnosis without allowing their delayed acknowledgement to resume them.
+ftctl_dr_checkpoint_supersede_for_resume() {
+  python3 - "$@" <<'PYTHON'
+import fcntl, json, os, sys, time
+from pathlib import Path
+path, plan, floor = sys.argv[1:]
+path = Path(path)
+with path.with_suffix(".lock").open("a+") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    request = json.loads(path.read_text())["request"]
+    if request["planUuid"] != plan or not 0 < int(request["checkpointSequence"]) < int(floor):
+        raise SystemExit("DR_CHECKPOINT_RESUME_FLOOR_MISMATCH")
+    os.replace(path, path.with_name(path.name + ".superseded-by-resume-" + str(time.time_ns())))
+PYTHON
+}
+
 ftctl_dr_checkpoint_ack() {
   local plan="${1-}" artifact="${2-}" path
   path="$(ftctl_dr_checkpoint_pending_path "${plan}")"
   python3 - "${BASH_SOURCE[0]%/*}" "${path}" "${artifact}" "${plan}" <<'PY'
-import json, sys
+import fcntl, json, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from dr_checkpoint import atomic_json, digest
 path, artifact, plan = sys.argv[2:]
-pending = json.loads(Path(path).read_text())
+path = Path(path)
 ack = json.loads(Path(artifact).read_text())
 proof = dict(ack)
 supplied = proof.pop("manifestSha256", None)
-if ack.get("state") != "COMMITTED" or ack.get("contract") != pending["request"] or pending["request"]["planUuid"] != plan or supplied != digest(proof):
-    raise SystemExit("DR_CHECKPOINT_ACK_IDENTITY_MISMATCH")
-pending["ack"] = ack
-atomic_json(path, pending)
+with path.with_suffix(".lock").open("a+") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if not path.is_file():
+        raise SystemExit("DR_CHECKPOINT_ACK_IDENTITY_MISMATCH")
+    pending = json.loads(path.read_text())
+    if ack.get("state") != "COMMITTED" or ack.get("contract") != pending["request"] or pending["request"]["planUuid"] != plan or supplied != digest(proof):
+        raise SystemExit("DR_CHECKPOINT_ACK_IDENTITY_MISMATCH")
+    pending["ack"] = ack
+    atomic_json(path, pending)
 print(json.dumps({"result": "ok", "accepted": True, "state": "COMMITTED"}))
 PY
 }
