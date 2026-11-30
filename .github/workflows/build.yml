@@ -503,7 +503,8 @@ jobs:
 
           dnf -y --disablerepo="*" --enablerepo="${REPO_PREFIX}-*" install \
             make rpm-build tar git jq dnf-plugins-core createrepo_c python3 gnupg2 binutils xz \
-            gcc make autoconf automake libtool bison flex gperf gettext-devel ocaml ocaml-findlib \
+            gcc autoconf automake libtool bison flex gperf gettext-devel ocaml ocaml-findlib \
+            cpio genisoimage zstd qemu-kvm-core perl-podlators perl-Pod-Simple \
             libxml2-devel libconfig-devel file-devel libselinux-devel libtirpc-devel \
             pcre2-devel libzstd-devel augeas-devel json-c-devel ncurses-devel readline-devel
 
