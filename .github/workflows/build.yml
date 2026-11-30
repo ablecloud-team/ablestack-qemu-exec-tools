@@ -114,6 +114,7 @@ jobs:
     needs: [build-process-tools, build-process-launchers]
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         host_os_minor: ["9.6", "9.7", "9.8", "9.9"]
     container:
@@ -244,6 +245,7 @@ jobs:
   build-hangctl-rpm:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         host_os_minor: ["9.6", "9.7", "9.8", "9.9"]
     container:
@@ -362,6 +364,7 @@ jobs:
   build-ftctl-rpm:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         host_os_minor: ["9.6", "9.7", "9.8", "9.9"]
     container:
@@ -443,6 +446,7 @@ jobs:
     if: ${{ always() && (inputs.use_prebuilt_winpe || needs.build-winpe.result == 'success') }}
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         host_os_minor: ["9.6", "9.7", "9.8", "9.9"]
     container:
@@ -765,6 +769,7 @@ jobs:
   build-n2k-rpm:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         host_os_minor: ["9.6", "9.7", "9.8", "9.9"]
     container:
@@ -854,6 +859,7 @@ jobs:
   build-deb:
     needs: [build-process-tools, build-process-launchers]
     strategy:
+      fail-fast: false
       matrix:
         os_version: [22.04, 24.04, 26.04]
     runs-on: ubuntu-${{ matrix.os_version }}
@@ -2255,35 +2261,29 @@ jobs:
             --root build/iso --source-commit "$(git rev-parse HEAD)" \
             --workflow-run-id "$GITHUB_RUN_ID" --version "$RELEASE_TAG" --packages-root release
           (cd build/iso && sha256sum -c SHA256SUMS)
+          listing="$(mktemp)"
+          trap 'rm -f "$listing"' EXIT
           for iso in build/iso/rocky/*.iso build/iso/ubuntu/*.iso build/iso/windows/*.iso; do
-            isoinfo -i "$iso" -R -f | grep -q '/process-management/install-linux.sh\|/process-management/install.ps1'
+            isoinfo -i "$iso" -R -f > "$listing"
+            grep -Eq '^/process-management/install(-linux\.sh|\.ps1)$' "$listing"
+            case "$iso" in
+              */ABLESTACK-Tools-rocky9.*)
+                ver="${iso#*ABLESTACK-Tools-rocky}"
+                ver="${ver%%-*}"
+                for repo in "rpm/rpm-rocky${ver}" "rpm/hangctl-rpm-rocky${ver}" "rpm/ftctl-rpm-rocky${ver}" \
+                            "v2k/v2k-rpm-rocky${ver}" "n2k/n2k-rpm-rocky${ver}"; do
+                  grep -Fx "/${repo}/repodata/repomd.xml" "$listing"
+                done
+                ;;
+              */ABLESTACK-Tools-ubuntu-*)
+                for ver in 22.04 24.04 26.04; do
+                  grep -Fx "/deb/deb-ubuntu${ver}/dists/stable/main/binary-amd64/Packages.gz" "$listing"
+                done
+                ;;
+            esac
           done
 
-      - name: Upload release build validation artifacts
-        if: ${{ env.RELEASE_PUBLISH != 'true' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-validation-${{ github.run_number }}
-          path: |
-            build/iso/**
-            release/rpm/rpm-rocky9.*/ablestack-qemu-exec-tools-*.rpm
-            release/rpm/hangctl-rpm-rocky9.*/ablestack_vm_hangctl-*.rpm
-            release/rpm/ftctl-rpm-rocky9.*/ablestack_vm_ftctl-*.rpm
-            release/v2k/v2k-rpm-rocky9.6/ablestack_v2k-*.x86_64.rpm
-            release/v2k/v2k-rpm-rocky9.7/ablestack_v2k-*.x86_64.rpm
-            release/v2k/v2k-rpm-rocky9.8/ablestack_v2k-*.x86_64.rpm
-            release/v2k/v2k-rpm-rocky9.9/ablestack_v2k-*.x86_64.rpm
-            release/n2k/n2k-rpm-rocky9.6/ablestack_n2k-*.noarch.rpm
-            release/n2k/n2k-rpm-rocky9.7/ablestack_n2k-*.noarch.rpm
-            release/n2k/n2k-rpm-rocky9.8/ablestack_n2k-*.noarch.rpm
-            release/n2k/n2k-rpm-rocky9.9/ablestack_n2k-*.noarch.rpm
-            release/winpe/*.iso
-            release/winpe/SHA256SUMS
-            release_notes.md
-          retention-days: 14
-
-      - name: Stage uniquely named GitHub Release assets
-        if: ${{ env.RELEASE_PUBLISH == 'true' }}
+      - name: Stage and verify uniquely named GitHub Release assets
         shell: bash
         run: |
           set -euo pipefail
@@ -2293,13 +2293,14 @@ jobs:
           rm -rf "${OUT_DIR}"
           mkdir -p "${OUT_DIR}"
 
-          copy_plain() {
+          # The build and staging paths share a filesystem. Avoid duplicating large ISOs.
+          link_plain() {
             local src="$1"
             local dst="${OUT_DIR}/$(basename "${src}")"
-            cp -f "${src}" "${dst}"
+            ln -- "${src}" "${dst}"
           }
 
-          copy_rpm_with_suffix() {
+          link_rpm_with_suffix() {
             local src="$1"
             local suffix="$2"
             local base name arch
@@ -2307,38 +2308,38 @@ jobs:
             name="${base%.rpm}"
             arch="${name##*.}"
             if [[ "${arch}" == "${name}" ]]; then
-              cp -f "${src}" "${OUT_DIR}/${name}-${suffix}.rpm"
+              ln -- "${src}" "${OUT_DIR}/${name}-${suffix}.rpm"
             else
-              cp -f "${src}" "${OUT_DIR}/${name%.*}-${suffix}.${arch}.rpm"
+              ln -- "${src}" "${OUT_DIR}/${name%.*}-${suffix}.${arch}.rpm"
             fi
           }
 
           for iso in build/iso/rocky/*.iso build/iso/ubuntu/*.iso build/iso/windows/*.iso; do
-            copy_plain "${iso}"
+            link_plain "${iso}"
           done
           for winpe_asset in release/winpe/*.iso release/winpe/SHA256SUMS; do
             if [[ ! -f "${winpe_asset}" ]]; then
               echo "[ERR] Required WinPE release asset is missing: ${winpe_asset}" >&2
               exit 2
             fi
-            copy_plain "${winpe_asset}"
+            link_plain "${winpe_asset}"
           done
 
           for ver in 9.6 9.7 9.8 9.9; do
             for rpm in "release/rpm/rpm-rocky${ver}"/ablestack-qemu-exec-tools-*.rpm; do
-              copy_rpm_with_suffix "${rpm}" "rocky${ver}"
+              link_rpm_with_suffix "${rpm}" "rocky${ver}"
             done
             for rpm in "release/rpm/hangctl-rpm-rocky${ver}"/ablestack_vm_hangctl-*.rpm; do
-              copy_rpm_with_suffix "${rpm}" "rocky${ver}"
+              link_rpm_with_suffix "${rpm}" "rocky${ver}"
             done
             for rpm in "release/rpm/ftctl-rpm-rocky${ver}"/ablestack_vm_ftctl-*.rpm; do
-              copy_rpm_with_suffix "${rpm}" "rocky${ver}"
+              link_rpm_with_suffix "${rpm}" "rocky${ver}"
             done
             for rpm in "release/v2k/v2k-rpm-rocky${ver}"/ablestack_v2k-*.x86_64.rpm; do
-              copy_rpm_with_suffix "${rpm}" "rocky${ver}"
+              link_rpm_with_suffix "${rpm}" "rocky${ver}"
             done
             for rpm in "release/n2k/n2k-rpm-rocky${ver}"/ablestack_n2k-*.noarch.rpm; do
-              copy_rpm_with_suffix "${rpm}" "rocky${ver}"
+              link_rpm_with_suffix "${rpm}" "rocky${ver}"
             done
           done
 
@@ -2370,6 +2371,29 @@ jobs:
 
           echo "[INFO] GitHub Release assets to upload:"
           find "${OUT_DIR}" -maxdepth 1 -type f -printf '%f\n' | sort
+
+      - name: Upload release build validation artifacts
+        if: ${{ env.RELEASE_PUBLISH != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-validation-${{ github.run_number }}
+          path: |
+            build/iso/**
+            release/rpm/rpm-rocky9.*/ablestack-qemu-exec-tools-*.rpm
+            release/rpm/hangctl-rpm-rocky9.*/ablestack_vm_hangctl-*.rpm
+            release/rpm/ftctl-rpm-rocky9.*/ablestack_vm_ftctl-*.rpm
+            release/v2k/v2k-rpm-rocky9.6/ablestack_v2k-*.x86_64.rpm
+            release/v2k/v2k-rpm-rocky9.7/ablestack_v2k-*.x86_64.rpm
+            release/v2k/v2k-rpm-rocky9.8/ablestack_v2k-*.x86_64.rpm
+            release/v2k/v2k-rpm-rocky9.9/ablestack_v2k-*.x86_64.rpm
+            release/n2k/n2k-rpm-rocky9.6/ablestack_n2k-*.noarch.rpm
+            release/n2k/n2k-rpm-rocky9.7/ablestack_n2k-*.noarch.rpm
+            release/n2k/n2k-rpm-rocky9.8/ablestack_n2k-*.noarch.rpm
+            release/n2k/n2k-rpm-rocky9.9/ablestack_n2k-*.noarch.rpm
+            release/winpe/*.iso
+            release/winpe/SHA256SUMS
+            release_notes.md
+          retention-days: 14
 
       - name: Create GitHub Release
         if: ${{ env.RELEASE_PUBLISH == 'true' }}
