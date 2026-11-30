@@ -398,9 +398,16 @@ def seal(args, *, probe=True):
 
 def create_overlay(qemu_img, backing, output):
     # GC and overlay creation share the target storage lock across workers.
+    from dr_checkpoint import CheckpointError as SharedCheckpointError
     from dr_checkpoint_store import overlay_guard
-    with overlay_guard(backing, output):
-        return _create_overlay(qemu_img, backing, output)
+    try:
+        with overlay_guard(backing, output):
+            return _create_overlay(qemu_img, backing, output)
+    except SharedCheckpointError as exc:
+        code, separator, description = str(exc).partition(":")
+        if code != "DR_CHECKPOINT_BUSY" or not separator:
+            raise
+        raise CheckpointError(code, description.strip()) from exc
 
 
 def _create_overlay(qemu_img, backing, output):

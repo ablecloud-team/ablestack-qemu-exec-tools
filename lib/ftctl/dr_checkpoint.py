@@ -68,8 +68,8 @@ def identity(request):
 
 class Backend:
     def storage_lock(self, contract):
-        from dr_checkpoint_store import storage_lock
-        return storage_lock(contract, wait_seconds=15)
+        from dr_checkpoint_store import FILE_CHECKPOINT_LOCK_WAIT_SECONDS, storage_lock
+        return storage_lock(contract, wait_seconds=FILE_CHECKPOINT_LOCK_WAIT_SECONDS)
 
     def shared_manifest(self, contract, value=None):
         first = contract["disks"][0]

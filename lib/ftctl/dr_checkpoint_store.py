@@ -13,6 +13,9 @@ import time
 import uuid
 
 
+FILE_CHECKPOINT_LOCK_WAIT_SECONDS = 60
+
+
 @contextlib.contextmanager
 def storage_lock(contract, *, wait_seconds=0):
     """One plan lock on the target storage, including across worker hosts."""
@@ -83,7 +86,7 @@ def overlay_guard(backing, output):
     root = Path(*parts[:index])
     plan = parts[index + 1]
     contract = {"planUuid": plan, "disks": [{"provider": "FILE", "storageRoot": str(root)}]}
-    with storage_lock(contract, wait_seconds=15):
+    with storage_lock(contract, wait_seconds=FILE_CHECKPOINT_LOCK_WAIT_SECONDS):
         if not backing.is_file():
             raise RuntimeError("DR_CHECKPOINT_ARTIFACT_MISSING")
         atomic_json(root / ".ftctl-dr-checkpoints" / plan / "pins" / (digest(str(output)) + ".json"),
