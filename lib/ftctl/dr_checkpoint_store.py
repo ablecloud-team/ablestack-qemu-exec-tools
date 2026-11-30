@@ -14,7 +14,7 @@ import uuid
 
 
 @contextlib.contextmanager
-def storage_lock(contract):
+def storage_lock(contract, *, wait_seconds=0):
     """One plan lock on the target storage, including across worker hosts."""
     from dr_checkpoint import digest, CheckpointError
     first = contract["disks"][0]
@@ -22,10 +22,16 @@ def storage_lock(contract):
         root = Path(first["storageRoot"]).resolve() / ".ftctl-dr-checkpoints" / contract["planUuid"]
         root.mkdir(parents=True, exist_ok=True)
         with (root / "retention.lock").open("a+") as handle:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise CheckpointError("DR_CHECKPOINT_BUSY: shared storage operation in progress") from exc
+            deadline = time.monotonic() + wait_seconds
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as exc:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise CheckpointError("DR_CHECKPOINT_BUSY: shared storage operation in progress") from exc
+                    time.sleep(min(0.2, remaining))
             yield lambda: None
         return
     import rados
@@ -77,7 +83,7 @@ def overlay_guard(backing, output):
     root = Path(*parts[:index])
     plan = parts[index + 1]
     contract = {"planUuid": plan, "disks": [{"provider": "FILE", "storageRoot": str(root)}]}
-    with storage_lock(contract):
+    with storage_lock(contract, wait_seconds=15):
         if not backing.is_file():
             raise RuntimeError("DR_CHECKPOINT_ARTIFACT_MISSING")
         atomic_json(root / ".ftctl-dr-checkpoints" / plan / "pins" / (digest(str(output)) + ".json"),
