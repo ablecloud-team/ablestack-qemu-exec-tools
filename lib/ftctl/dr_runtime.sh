@@ -2293,7 +2293,7 @@ ftctl_dr_runtime_cleanup_test_session() {
   selection_path="$(mktemp -t ftctl.dr.test.cleanup.XXXXXX)"
   now="$(ftctl_now_iso8601)"
   profile_path="$(ftctl_dr_runtime_profile_path "${plan}")"
-  python3 - "${plan}" "${run}" "${active_path}" "${session_path}" "${selection_path}" "${now}" "${profile_path}" "${FTCTL_LIB_BASE}/ftctl" <<'PY' || rc=$?
+  python3 - "${plan}" "${run}" "${active_path}" "${session_path}" "${selection_path}" "${now}" "${profile_path}" "${BASH_SOURCE[0]%/*}" <<'PY' || rc=$?
 import json
 import os
 import shutil
@@ -6763,7 +6763,7 @@ ftctl_dr_runtime_write_release_tombstone() {
   tombstone_path="$(ftctl_dr_runtime_persistent_release_path "${plan}")"
   now="$(ftctl_now_iso8601)"
   python3 - "${tombstone_path}" "${plan}" "${run}" "${authority_side^^}" \
-    "${authority_generation}" "${now}" "${resource_disposition}" "${FTCTL_LIB_BASE}/ftctl" <<'PY' || return 2
+    "${authority_generation}" "${now}" "${resource_disposition}" "${BASH_SOURCE[0]%/*}" <<'PY' || return 2
 import sys
 
 from pathlib import Path
