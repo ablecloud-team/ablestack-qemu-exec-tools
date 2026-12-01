@@ -33,6 +33,9 @@ class Qcow2CheckpointTest(unittest.TestCase):
         self.args.source = str(self.source)
         self.args.storage_root = str(self.root)
         self.args.output = str(self.output)
+        self.reflink = mock.patch.object(MODULE, "reflink_file", return_value=False)
+        self.clone = self.reflink.start()
+        self.addCleanup(self.reflink.stop)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -64,6 +67,70 @@ class Qcow2CheckpointTest(unittest.TestCase):
         if executable == "virt-ls":
             return mock.Mock(returncode=0, stdout="vmlinuz\n", stderr="")
         raise AssertionError(command)
+
+    @mock.patch.object(MODULE.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}")
+    @mock.patch.object(MODULE.subprocess, "run")
+    def test_reflink_checks_identity_and_integrity_without_full_compare(self, run_mock, _which):
+        run_mock.side_effect = self.fake_run
+
+        def clone(source, temporary):
+            temporary.write_bytes(source.read_bytes())
+            return True
+
+        self.clone.side_effect = clone
+        _, _, metadata, reused = MODULE.seal(self.args, probe=False)
+        self.assertFalse(reused)
+        self.assertEqual("REFLINK", metadata["copyStats"]["method"])
+        calls = [call.args[0] for call in run_mock.call_args_list]
+        self.assertTrue(any(cmd[1] == "check" for cmd in calls))
+        self.assertFalse(any(cmd[1] == "compare" or Path(cmd[0]).name == "cp" for cmd in calls))
+        self.assertEqual(metadata, MODULE.load_sealed(self.args, probe=False)[2])
+
+    @mock.patch.object(MODULE.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}")
+    @mock.patch.object(MODULE.subprocess, "run")
+    def test_reflink_rejects_a_changed_source_before_publication(self, run_mock, _which):
+        run_mock.side_effect = self.fake_run
+
+        def clone(source, temporary):
+            temporary.write_bytes(source.read_bytes())
+            source.write_bytes(b"new writes")
+            return True
+
+        self.clone.side_effect = clone
+        with self.assertRaises(MODULE.CheckpointError) as failure:
+            MODULE.seal(self.args, probe=False)
+        self.assertEqual("DR_TEST_CHECKPOINT_CONTENT_MISMATCH", failure.exception.code)
+        self.assertFalse(any(self.root.glob("**/vda.qcow2")))
+
+    @mock.patch.object(MODULE.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}")
+    @mock.patch.object(MODULE.subprocess, "run")
+    def test_external_data_is_flattened_even_when_reflink_is_available(self, run_mock, _which):
+        def external(command, **kwargs):
+            if command[1] == "info":
+                data = {"format": "qcow2", "virtual-size": 4096,
+                        "format-specific": {"data": {"data-file": "other.raw"}}}
+                return mock.Mock(returncode=0, stdout=json.dumps(data), stderr="")
+            if command[1] == "convert":
+                Path(command[-1]).write_bytes(b"independent qcow2")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            return self.fake_run(command, **kwargs)
+
+        run_mock.side_effect = external
+        _, _, metadata, _ = MODULE.seal(self.args, probe=False)
+        self.assertEqual("FLATTEN", metadata["copyStats"]["method"])
+        self.clone.assert_not_called()
+
+    @mock.patch.object(MODULE.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}")
+    @mock.patch.object(MODULE.subprocess, "run")
+    def test_checkpoint_without_copy_metrics_remains_readable(self, run_mock, _which):
+        run_mock.side_effect = self.fake_run
+        _, metadata_path, metadata, _ = MODULE.seal(self.args, probe=False)
+        metadata.pop("copyStats")
+        metadata.pop("contractSha256")
+        metadata["contractSha256"] = MODULE.contract_digest(metadata)
+        metadata_path.write_text(json.dumps(metadata))
+        self.assertEqual(metadata, MODULE.load_sealed(self.args, probe=False)[2])
+        self.assertEqual(metadata, MODULE.seal(self.args, probe=False)[2])
 
     @mock.patch.object(MODULE.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}")
     @mock.patch.object(MODULE.subprocess, "run")

@@ -2,6 +2,7 @@
 """Seal and validate immutable SharedMountPoint qcow2 DR checkpoints."""
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from argparse import Namespace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -300,6 +302,47 @@ def load_sealed(args, *, probe=True):
     return checkpoint, metadata_path, metadata, True
 
 
+def reflink_file(source, temporary):
+    if not sys.platform.startswith("linux"):
+        return False
+    import fcntl
+
+    # FICLONE from linux/fs.h. An unsupported clone keeps the verified copy path.
+    ficlone = 0x40049409
+    unsupported = {errno.EXDEV, errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL, errno.ENOSYS}
+    try:
+        with source.open("rb") as opened_source, temporary.open("xb") as target:
+            fcntl.ioctl(target.fileno(), ficlone, opened_source.fileno())
+    except OSError as exc:
+        if exc.errno not in unsupported:
+            raise CheckpointError("DR_TEST_CHECKPOINT_SEAL_FAILED", str(exc)) from exc
+        temporary.unlink(missing_ok=True)
+        return False
+    return True
+
+
+def source_identity(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def copy_checkpoint(qemu_img, copy_tool, source, temporary, source_info):
+    format_details = source_info.get("format-specific", {}).get("data", {})
+    # A standalone checkpoint must never retain external data or a backing chain.
+    if source_info.get("backing-filename") or format_details.get("data-file"):
+        method = "FLATTEN"
+        command = [qemu_img, "convert", "-f", "qcow2", "-O", "qcow2", str(source), str(temporary)]
+    elif reflink_file(source, temporary):
+        return "REFLINK"
+    else:
+        method = "SPARSE_COPY"
+        command = [copy_tool, "--reflink=never", "--sparse=always", "--", str(source), str(temporary)]
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    if result.returncode != 0:
+        raise CheckpointError("DR_TEST_CHECKPOINT_SEAL_FAILED",
+                              (result.stderr or result.stdout or "qcow2 container copy failed").strip())
+    return method
+
+
 def seal(args, *, probe=True):
     qemu_img = require_tool("qemu-img")
     copy_tool = require_tool("cp")
@@ -339,20 +382,22 @@ def seal(args, *, probe=True):
         "sourceFileSize": source_stat.st_size,
         "sourceMtimeNs": source_stat.st_mtime_ns,
     }
-    expected["contractSha256"] = contract_digest(expected)
-
     if checkpoint.exists() or metadata_path.exists():
         if not checkpoint.is_file() or not metadata_path.is_file():
             raise CheckpointError("DR_TEST_CHECKPOINT_CONTRACT_INVALID", "partial immutable checkpoint exists")
         with metadata_path.open("r", encoding="utf-8") as handle:
             actual = json.load(handle)
-        if actual != expected:
+        signed = dict(actual)
+        supplied = signed.pop("contractSha256", None)
+        valid_digest = supplied == contract_digest(signed)
+        signed.pop("copyStats", None)
+        if not valid_digest or signed != expected:
             raise CheckpointError("DR_TEST_CHECKPOINT_SEQUENCE_MISMATCH", "immutable checkpoint metadata does not match request")
         check_image(qemu_img, checkpoint)
         compare_images(qemu_img, source, source_info.get("format"), checkpoint)
         if probe:
             probe_checkpoint(qemu_img, checkpoint, checkpoint_dir)
-        return checkpoint, metadata_path, expected, True
+        return checkpoint, metadata_path, actual, True
 
     fd, temp_name = tempfile.mkstemp(prefix=f".{device}.", suffix=".tmp", dir=checkpoint_dir)
     os.close(fd)
@@ -360,23 +405,24 @@ def seal(args, *, probe=True):
     temp_path = Path(temp_name)
     metadata_temp = metadata_path.with_name(f".{metadata_path.name}.{os.getpid()}.tmp")
     try:
-        copy_command = ([qemu_img, "convert", "-f", "qcow2", "-O", "qcow2", str(source), str(temp_path)]
-                        if source_info.get("backing-filename") else
-                        [copy_tool, "--reflink=auto", "--sparse=always", "--", str(source), str(temp_path)])
-        result = subprocess.run(
-            copy_command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
-        if result.returncode != 0:
-            raise CheckpointError(
-                "DR_TEST_CHECKPOINT_SEAL_FAILED",
-                (result.stderr or result.stdout or "qcow2 container copy failed").strip(),
-            )
+        started = time.monotonic_ns()
+        method = copy_checkpoint(qemu_img, copy_tool, source, temp_path, source_info)
         check_image(qemu_img, temp_path)
-        compare_images(qemu_img, source, source_info.get("format"), temp_path)
+        if method == "REFLINK":
+            # The filesystem atomically cloned all data. Keep the image integrity
+            # check and check that the drained source remained the same object.
+            if (temp_path.stat().st_size != source_stat.st_size
+                    or source_identity(source.stat()) != source_identity(source_stat)):
+                raise CheckpointError("DR_TEST_CHECKPOINT_CONTENT_MISMATCH", "drained target changed during reflink")
+        else:
+            compare_images(qemu_img, source, source_info.get("format"), temp_path)
+        allocated_blocks = getattr(temp_path.stat(), "st_blocks", None)
+        expected["copyStats"] = {
+            "method": method,
+            "copyAndVerifyMillis": (time.monotonic_ns() - started) // 1_000_000,
+            "allocatedBytes": None if allocated_blocks is None else allocated_blocks * 512,
+        }
+        expected["contractSha256"] = contract_digest(expected)
         if probe:
             probe_checkpoint(qemu_img, temp_path, checkpoint_dir)
         fsync_path(temp_path)

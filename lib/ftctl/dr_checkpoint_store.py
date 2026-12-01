@@ -184,7 +184,10 @@ class Store:
                  "protectedReasons": [], "disks": [], "completedDevices": journal.get("completed", [])}
         for record in proof["records"]:
             locator = record.get("checkpointPath") or record.get("snapshot")
-            entry["disks"].append({"device": record["device"], "locator": locator})
+            disk = {"device": record["device"], "locator": locator}
+            if self.file and record["metadata"].get("copyStats"):
+                disk["copyStats"] = record["metadata"]["copyStats"]
+            entry["disks"].append(disk)
             if entry["state"] == "DELETED" or record["device"] in entry["completedDevices"]:
                 continue
             try:
