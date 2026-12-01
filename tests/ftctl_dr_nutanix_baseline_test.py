@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib/ftctl"))
 
-from dr_checkpoint import CheckpointError, digest, publish, request_from_map
+from dr_checkpoint import CheckpointError, digest, publish, request_from_map, restore
 from dr_checkpoint_store import Store
 from dr_nutanix_baseline import STATE_KEY, apply, validate_extents
 
@@ -96,6 +96,40 @@ class NutanixBaselineTest(unittest.TestCase):
             with self.assertRaisesRegex(CheckpointError, "TRANSFER_EVIDENCE_INCOMPLETE"):
                 publish(failed, root / "proofs", nutanix_baseline=partial)
             self.assertEqual(new_proof["manifestSha256"], Store(failed).record(STATE_KEY)["baseline"]["proofSha256"])
+
+
+    @unittest.skipUnless(shutil.which("qemu-img") and shutil.which("qemu-io"), "QEMU image tools required")
+    def test_target_only_restore_fences_existing_and_future_writers(self):
+        with tempfile.TemporaryDirectory() as location:
+            root = Path(location)
+            source, target = root / "source.raw", root / "target.qcow2"
+            source.write_bytes(bytes([17]) * (1024**2))
+            subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", str(target), "1M"], check=True)
+            mapping = {"disks": [{"targetPath": str(target), "targetType": "file", "device": "disk0"}]}
+            first = request_from_map("target-cutover-test", "source-sync-1", 1, mapping)
+            second = request_from_map("target-cutover-test", "source-sync-2", 2, mapping)
+            rows = [{"source": str(source), "target": str(target), "format": "qcow2",
+                     "device": "disk0", "size": source.stat().st_size, "extents": []}]
+
+            def transfer(contract):
+                return {"checkpointRef": contract["checkpointRef"], "sequence": contract["checkpointSequence"],
+                        "run": contract["producerRunUuid"], "targetIdentity": digest(contract["disks"]),
+                        "snapshot": {"uuid": "fixture-" + contract["producerRunUuid"],
+                                     "name": "unittest", "vm": "owned-test-vm"}}
+
+            apply(first, transfer(first), "", rows, "full", root, 30)
+            publish(first, root / "proofs", nutanix_baseline=transfer(first))
+            source.write_bytes(bytes([34]) * (1024**2))
+            apply(second, transfer(second), "", rows, "full", root, 30)
+            receipt = restore(dict(first, nutanixCutover=True), root / "recovery")
+            self.assertEqual("RESTORED", receipt["restoreState"])
+            self.assertEqual(first["checkpointRef"], Store(second).record(STATE_KEY)["cutoverRef"])
+            with self.assertRaisesRegex(CheckpointError, "CUTOVER_WRITER_FENCED"):
+                publish(second, root / "proofs", nutanix_baseline=transfer(second))
+            with self.assertRaisesRegex(CheckpointError, "CUTOVER_WRITER_FENCED"):
+                apply(second, transfer(second), "", rows, "full", root, 30)
+            source.write_bytes(bytes([17]) * (1024**2))
+            subprocess.run(["qemu-img", "compare", "-q", "-f", "raw", "-F", "qcow2", str(source), str(target)], check=True)
 
 
 if __name__ == "__main__":

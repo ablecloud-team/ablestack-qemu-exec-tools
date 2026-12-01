@@ -1983,7 +1983,8 @@ ftctl_dr_runtime_reverse_checkpoint() {
 
 ftctl_dr_runtime_failover_final_checkpoint() {
   local plan="${1-}" run="${2-}" profile_file="${3-}" run_path="${4-}" status_path="${5-}"
-  local restore_points_path sequence cycle_type output rc=0 manifest_path checkpoint_path
+  local restore_points_path sequence cycle_type output rc=0 manifest_path checkpoint_path producer_run="${2-}-final"
+  local nutanix=false floor pending proof
   local source_at target_at rpo source_provider target_provider driver now final_restore_point_ref
 
   command -v ftctl_dr_scheduler_run_cycle >/dev/null 2>&1 || return 0
@@ -1991,6 +1992,14 @@ ftctl_dr_runtime_failover_final_checkpoint() {
   [[ -n "${restore_points_path}" ]] || return 0
   sequence="$(ftctl_dr_runtime_failover_next_sequence "${status_path}" "${restore_points_path}")"
   cycle_type="failover-final"
+  if ftctl_dr_nutanix_profile_matches "${profile_file}"; then
+    nutanix=true
+    producer_run="${run}"
+    floor="$(ftctl_dr_runtime_profile_value "${profile_file}" request.checkpointSequenceFloor || true)"
+    if [[ "${floor}" =~ ^[0-9]+$ && "${floor}" -ge "${sequence}" ]]; then
+      sequence=$((floor + 1))
+    fi
+  fi
   now="$(ftctl_now_iso8601)"
   ftctl_dr_runtime_path_set "${run_path}" \
     "state=RUNNING" \
@@ -2000,7 +2009,7 @@ ftctl_dr_runtime_failover_final_checkpoint() {
     "updated_at=${now}" || true
   cp -f "${run_path}" "${status_path}" 2>/dev/null || true
 
-  output="$(ftctl_dr_scheduler_run_cycle "${plan}" "${run}-final" "${profile_file}" "${sequence}" "${cycle_type}")" || rc=$?
+  output="$(ftctl_dr_scheduler_run_cycle "${plan}" "${producer_run}" "${profile_file}" "${sequence}" "${cycle_type}")" || rc=$?
   if [[ "${rc}" != "0" ]]; then
     case "${rc}" in
       65) return 65 ;;
@@ -2018,6 +2027,26 @@ ftctl_dr_runtime_failover_final_checkpoint() {
   source_provider="$(ftctl_dr_scheduler_profile_provider "${profile_file}" source)"
   target_provider="$(ftctl_dr_scheduler_profile_provider "${profile_file}" target)"
   driver="$(ftctl_dr_scheduler_driver_name "${source_provider}" "${target_provider}")"
+  if [[ "${nutanix}" == true ]]; then
+    ftctl_dr_nutanix_poweroff_for_cutover "${plan}" "${profile_file}" || return $?
+    pending="$(ftctl_dr_checkpoint_pending_path "${plan}")"
+    [[ ! -e "${pending}" ]] || return 108
+    ftctl_dr_checkpoint_barrier "${plan}" "${run}" "${sequence}" "${output}" "${profile_file}" "${cycle_type}" || {
+      [[ "$?" == 107 ]] || return 108
+    }
+    proof="$(ftctl_dr_checkpoint_publish_worker "${plan}" "${pending}")" || return 108
+    local ack
+    ack="$(mktemp)" || return 108
+    printf '%s\n' "${proof}" > "${ack}"
+    ftctl_dr_checkpoint_ack "${plan}" "${ack}" >/dev/null || rc=$?
+    rm -f -- "${ack}"
+    [[ "${rc}" == 0 ]] || return 108
+    ftctl_dr_checkpoint_barrier "${plan}" "${run}" "${sequence}" "${output}" "${profile_file}" "${cycle_type}" || return 108
+    IFS=$'\t' read -r manifest_path checkpoint_path < <(jq -er '.output' "${pending}")
+    ftctl_dr_nutanix_cleanup_previous_baseline "${plan}" "${run}" "${profile_file}" "${checkpoint_path}" ||
+      ftctl_log_event dr-runtime dr.nutanix.cleanup warn "" "" "plan=${plan} run=${run} reason=previous_baseline_cleanup_pending"
+    rm -f -- "${pending}"
+  fi
   ftctl_dr_scheduler_append_restore_point "${restore_points_path}" "${plan}" "${run}" "${sequence}" "${cycle_type}" "${driver}" "${manifest_path}" "${checkpoint_path}" || return $?
   final_restore_point_ref="ftctl:${plan}:${run}:${sequence}"
   now="$(ftctl_now_iso8601)"
@@ -3254,7 +3283,7 @@ target_disaster_transition = (
     and str(request.get("mode") or "").lower() == "disaster"
     and request.get("finalSync") is False
 )
-cutover_ready = direction == "VMWARE_TO_KVM" or remote_source_transition or target_disaster_transition
+cutover_ready = direction in ("VMWARE_TO_KVM", "NUTANIX_TO_KVM") or remote_source_transition or target_disaster_transition
 runtime_state = "CUTOVER_READY" if cutover_ready else "FAILED_OVER"
 active_side = "SOURCE" if cutover_ready else "TARGET"
 target_power_state = "POWERED_OFF" if cutover_ready else "POWER_ON_DELEGATED"
@@ -3410,10 +3439,57 @@ PY
   ftctl_dr_runtime_publish_status "${run_path}" "${status_path}" || return 2
 }
 
+ftctl_dr_runtime_prepare_nutanix_cutover() (
+  local plan="$1" run="$2" profile="$3" mode="$4" restore_ref="$5" run_path="$6" status_path="$7"
+  local workdir disk_map request proof sequence journal source_at target_at boot_device locator family guest_profile
+  umask 077
+  workdir="$(ftctl_dr_runtime_failover_dir "$plan")/$(ftctl_dr_runtime_key "$run")-guestprep"
+  mkdir -p "$workdir"
+  disk_map="$(ftctl_dr_ablestack_disk_map_path "$plan")"
+  ftctl_dr_ablestack_canonicalize_profile "$profile" "$disk_map" || return 63
+  request="$workdir/restore-request.json"
+  proof="$workdir/restore-proof.json"
+  if [[ "$mode" == planned ]]; then
+    sequence="$(ftctl_dr_runtime_state_get_from_path "$run_path" failover_final_checkpoint_sequence)"
+    jq -e --arg ref "$restore_ref" '.contract | select(.checkpointRef == $ref) | . + {nutanixCutover:true}' \
+      "$(ftctl_dr_checkpoint_committed_path "$plan")" > "$request" || return 45
+    source_at="$(ftctl_dr_runtime_state_get_from_path "$run_path" last_source_checkpoint_at)"
+    target_at="$(ftctl_dr_runtime_state_get_from_path "$run_path" last_target_durable_at)"
+  else
+    jq -e --arg ref "$restore_ref" '.request.nutanixRestore | select(.checkpointRef == $ref) | . + {nutanixCutover:true}' \
+      "$profile" > "$request" || return 45
+    sequence="$(jq -er '.checkpointSequence' "$request")" || return 45
+    source_at="$(ftctl_dr_runtime_profile_value "$profile" request.checkpointSourceCreatedAt)"
+    target_at="$(ftctl_dr_runtime_profile_value "$profile" request.checkpointTargetReadyAt)"
+  fi
+  if ! ftctl_dr_checkpoint_restore "$plan" "$request" > "$proof"; then
+    ftctl_dr_runtime_path_set "$run_path" "error_message=$(jq -r '.errorMessage // empty' "$proof")" || true
+    return 64
+  fi
+  jq -e --arg plan "$plan" --arg ref "$restore_ref" --argjson seq "$sequence" \
+    '.restoreState == "RESTORED" and .contract.planUuid == $plan
+     and .contract.checkpointRef == $ref and .contract.checkpointSequence == $seq' "$proof" >/dev/null || return 45
+
+  journal="$workdir/restore-points.jsonl"
+  jq -c --arg source "$source_at" --arg target "$target_at" \
+    '.contract | del(.disks) | .runUuid = .producerRunUuid
+      | . + {sourceCheckpointAt:$source,targetDurableAt:$target,state:"READY"}' "$proof" > "$journal" || return 45
+  ftctl_dr_runtime_path_set "$run_path" "restore_points_path=$journal" "step=guest-preparation" "progress=80" || return 65
+  cp -f "$run_path" "$status_path" || return 65
+  boot_device="$(jq -er '[.mapping.disks[] | select(.source.boot == true) | .device]
+    | if length == 1 then .[0] else error("expected exactly one boot disk") end' "$profile")" || return 48
+  locator="$(jq -er --arg dev "$boot_device" '.contract.disks[] | select(.device == $dev) | .canonicalLocator' "$proof")" || return 48
+  family="$(ftctl_guestprep_inspect_nutanix_disk "${locator#file:}" qcow2)" || return $?
+  guest_profile="$workdir/guest-preparation-profile.json"
+  jq --argjson guest "$family" '.mapping.source.hardware += $guest' "$profile" > "$guest_profile" || return 48
+  ftctl_guestprep_prepare_cutover_target "$guest_profile" "$run_path" "$workdir" "$status_path" "$restore_ref"
+)
+
 ftctl_dr_runtime_failover_worker() {
   local plan="${1-}" run="${2-}" profile_file="${3-}" restore_point="${4-}" mode="${5-}" run_path="${6-}" status_path="${7-}"
   local final_sync final_restore_point_ref rc=0 error_code now source_isolation_ack source_isolation_reason source_fence_state
-  local source_runtime_quiesce_required=false source_runtime_quiesce_held=false
+  local source_runtime_quiesce_required=false source_runtime_quiesce_held=false nutanix=false
+  if ftctl_dr_nutanix_profile_matches "${profile_file}"; then nutanix=true; fi
 
   now="$(ftctl_now_iso8601)"
   source_isolation_ack="$(jq -r '.request.sourceIsolationAcknowledged // false' "${profile_file}" 2>/dev/null || echo false)"
@@ -3451,12 +3527,24 @@ ftctl_dr_runtime_failover_worker() {
     "updated_at=${now}" || true
   cp -f "${run_path}" "${status_path}" 2>/dev/null || true
 
-  if command -v ftctl_dr_scheduler_control_set >/dev/null 2>&1; then
+  if [[ "${nutanix}" == true && "${mode}" == planned ]]; then
+    ftctl_dr_scheduler_transition_begin "${plan}" "${run}" dr-failover "${run_path}" "${status_path}" || rc=$?
+    if [[ "${rc}" == 0 ]]; then
+      ftctl_dr_nutanix_poweroff_for_cutover "${plan}" "${profile_file}" true || rc=$?
+    fi
+    if [[ "${rc}" != 0 ]]; then
+      ftctl_dr_runtime_path_set "${run_path}" "state=ERROR" "accepted=false" "step=source-isolation-failed" \
+        "source_fence_state=UNCONFIRMED" "error_code=DR_NUTANIX_SOURCE_ISOLATION_FAILED" || true
+      ftctl_dr_runtime_publish_status "${run_path}" "${status_path}" || true
+      return "${rc}"
+    fi
+    ftctl_dr_runtime_path_set "${run_path}" "source_fence_state=VERIFIED" "source_power_state=POWERED_OFF" || return 2
+  elif command -v ftctl_dr_scheduler_control_set >/dev/null 2>&1; then
     ftctl_dr_scheduler_control_set "${plan}" "stop" || true
   fi
 
   final_sync="false"
-  if [[ "${mode}" == "planned" ]] && ftctl_dr_runtime_profile_bool_default "${profile_file}" "request.finalSync" "true"; then
+  if [[ "${mode}" == "planned" ]] && { [[ "${nutanix}" == true ]] || ftctl_dr_runtime_profile_bool_default "${profile_file}" "request.finalSync" "true"; }; then
     final_sync="true"
   fi
   if [[ "${final_sync}" == "true" ]]; then
@@ -3538,7 +3626,13 @@ ftctl_dr_runtime_failover_worker() {
 
   local cutover_workdir direction cutover_checkpoint_sequence=""
   direction="$(jq -r '.direction // ""' "${profile_file}" 2>/dev/null || true)"
-  if [[ "${direction}" == "VMWARE_TO_KVM" ]]; then
+  if [[ "${nutanix}" == true ]]; then
+    ftctl_dr_runtime_prepare_nutanix_cutover "${plan}" "${run}" "${profile_file}" "${mode}" \
+      "${restore_point}" "${run_path}" "${status_path}" || rc=$?
+    if [[ "${rc}" == 0 ]]; then
+      ftctl_dr_scheduler_control_set "${plan}" stop >/dev/null || rc=$?
+    fi
+  elif [[ "${direction}" == "VMWARE_TO_KVM" ]]; then
     local cutover_selection cutover_provenance
     cutover_provenance="$(ftctl_dr_runtime_plan_dir "${plan}")/cutover-provenance-$(ftctl_dr_runtime_key "${run}").json"
     cutover_selection="$(ftctl_dr_runtime_select_cutover_checkpoint "${plan}" "${run}" "${profile_file}" \
@@ -6251,9 +6345,9 @@ ftctl_dr_runtime_action() {
       ;;
   esac
   case "${action}" in
-    dr-test-failover|dr-test-prepare|dr-test-cleanup|dr-test-artifact-cleanup)
+    dr-test-failover|dr-test-prepare|dr-test-cleanup|dr-test-artifact-cleanup|dr-failover)
       if [[ -s "${profile_file}" ]] && jq -e '.direction == "NUTANIX_TO_KVM"
-          and .request.schedulerTransitionScope == "TARGET_CHECKPOINT"' "${profile_file}" >/dev/null; then
+          and (.request.schedulerTransitionScope == "TARGET_CHECKPOINT" or .request.nutanixOperationalCutover == true)' "${profile_file}" >/dev/null; then
         operation_only=1
         operation_run="${run}"
         operation_profile="$(ftctl_dr_runtime_run_path "${plan}" "${run}").profile.json"
@@ -6532,14 +6626,23 @@ ftctl_dr_runtime_action() {
           "test_checkpoint_sequence=${test_sequence}" \
           "updated_at=$(ftctl_now_iso8601)" || true
       fi
-      if [[ "${rc}" == "0" ]]; then
-        ftctl_guestprep_preflight_test_session "$(ftctl_dr_runtime_test_session_path "${plan}" "${run}")" "${run_path}" || rc=$?
+      local test_session_path nutanix_test=false
+      test_session_path="$(ftctl_dr_runtime_test_session_path "${plan}" "${run}")"
+      if ftctl_dr_nutanix_profile_matches "${profile_file}"; then nutanix_test=true; fi
+      if [[ "${rc}" == 0 && "${nutanix_test}" != true ]]; then
+        ftctl_guestprep_preflight_test_session "${test_session_path}" "${run_path}" || rc=$?
       fi
-      if [[ "${rc}" == "0" ]]; then
+      if [[ "${rc}" == 0 ]]; then
         ftctl_dr_runtime_materialize_test_artifacts "${plan}" "${run}" "$(ftctl_dr_runtime_test_session_path "${plan}" "${run}")" "${run_path}" \
           "$(ftctl_dr_runtime_artifact_spec_path "${plan}" "${run}")" || rc=$?
       fi
-      if [[ "${rc}" == "0" ]]; then
+      if [[ "${rc}" == 0 && "${nutanix_test}" == true ]]; then
+        ftctl_guestprep_inspect_nutanix_test "${test_session_path}" "${run_path}" || rc=$?
+        if [[ "${rc}" == 0 ]]; then
+          ftctl_guestprep_preflight_test_session "${test_session_path}" "${run_path}" || rc=$?
+        fi
+      fi
+      if [[ "${rc}" == 0 ]]; then
         if [[ "${action}" == "dr-test-prepare" ]]; then
           ftctl_guestprep_prepare_artifacts "$(ftctl_dr_runtime_test_session_path "${plan}" "${run}")" "${run_path}" || rc=$?
         else
@@ -8688,7 +8791,7 @@ ftctl_dr_runtime_capabilities() {
   )
   local first="1" command nutanix_feature=""
   if declare -F ftctl_dr_nutanix_data_plane_available >/dev/null && ftctl_dr_nutanix_data_plane_available; then
-    nutanix_feature=',"dr-nutanix-snapshot-nfs-full-seed-v1","dr-nutanix-checkpoint-floor-v1","dr-nutanix-changed-regions-v1","dr-nutanix-target-test-v1"'
+    nutanix_feature=',"dr-nutanix-snapshot-nfs-full-seed-v1","dr-nutanix-checkpoint-floor-v1","dr-nutanix-changed-regions-v1","dr-nutanix-target-test-v1","dr-nutanix-operational-cutover-v1"'
   fi
 
   authority_contracts_json="$(python3 - "${FTCTL_DR_REPROTECT_AUTHORITY_CONTRACT_VERSIONS}" <<'PY'

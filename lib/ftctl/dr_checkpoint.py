@@ -268,6 +268,8 @@ def restore(request, directory, backend=None):
         supplied = proof.pop("manifestSha256", None)
         if supplied != digest(proof):
             raise CheckpointError("DR_CHECKPOINT_MANIFEST_INVALID")
+        if result.get("state") != "COMMITTED" or len(result.get("records", [])) != len(contract["disks"]):
+            raise CheckpointError("DR_CHECKPOINT_COMMITTED_SET_MISSING")
         # Validate the complete set before touching the first mutable target disk.
         for record in result["records"]:
             backend.verify(contract, record)
@@ -277,6 +279,11 @@ def restore(request, directory, backend=None):
                 status = json.loads(command("rbd", "status", record["canonicalLocator"][4:], "--format", "json"))
                 if status.get("watchers"):
                     raise CheckpointError("DR_CHECKPOINT_WRITER_NOT_DRAINED")
+        if request.get("nutanixCutover") is True:
+            if not isinstance(backend, Backend) or not result.get("nutanixBaseline"):
+                raise CheckpointError("DR_NUTANIX_CUTOVER_EVIDENCE_MISSING")
+            from dr_nutanix_baseline import fence_cutover
+            fence_cutover(store, contract)
         journal = directory / "restore-in-progress.json"
         atomic_json(journal, {"checkpointRef": contract["checkpointRef"], "completed": []})
         completed = []

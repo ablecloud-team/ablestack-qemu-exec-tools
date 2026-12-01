@@ -98,12 +98,30 @@ def pending_matches(state, candidate):
     return bool(state and state.get("pending") == candidate)
 
 
+def fence_cutover(store, contract):
+    """Block later writers using the same shared lock as Nutanix apply and publication."""
+    state = store.record(STATE_KEY) or {}
+    ref = contract["checkpointRef"]
+    cutover = state.get("cutoverRef")
+    if cutover is not None and cutover != ref:
+        raise CheckpointError("DR_NUTANIX_CUTOVER_CHECKPOINT_CONFLICT")
+    if cutover is None:
+        state["cutoverRef"] = ref
+        store.record(STATE_KEY, state)
+
+
+def check_source_writer(state):
+    if state.get("cutoverRef"):
+        raise CheckpointError("DR_NUTANIX_CUTOVER_WRITER_FENCED")
+
+
 def apply(contract, candidate, expected, rows, mode, work, timeout):
     validate_candidate(contract, candidate)
     store = Store(contract)
     changed_bytes = 0
     with storage_lock(contract, wait_seconds=FILE_CHECKPOINT_LOCK_WAIT_SECONDS) as check:
         state = store.record(STATE_KEY) or {}
+        check_source_writer(state)
         last = state.get("baseline")
         pending = state.get("pending")
         if ((last and last["sequence"] >= candidate["sequence"])
@@ -134,7 +152,8 @@ def apply(contract, candidate, expected, rows, mode, work, timeout):
 def confirm_for_publication(store, contract, candidate, committed=None):
     """Called with the target storage lock held by the checkpoint publisher."""
     validate_candidate(contract, candidate)
-    state = store.record(STATE_KEY)
+    state = store.record(STATE_KEY) or {}
+    check_source_writer(state)
     if pending_matches(state, candidate):
         if state.get("transferCompleted") is not True:
             raise CheckpointError("DR_NUTANIX_TRANSFER_EVIDENCE_INCOMPLETE")

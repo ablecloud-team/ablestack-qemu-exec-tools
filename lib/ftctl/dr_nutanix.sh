@@ -302,7 +302,7 @@ ftctl_dr_nutanix_replication_cycle() (
   local started source_at target_at rpo virtual_bytes=0 requested_mode=FULL_SEED effective_mode=FULL_SEED manifest checkpoint
   local state baseline baseline_identity target_identity current_id previous_id rc=0 extents rows changed_bytes="" extent_count=0
   local reason="" verified=false retain_snapshot=false mode=full
-  [[ "${cycle_type}" == full-seed || "${cycle_type}" == full-reseed || "${cycle_type}" == incremental ]] || return 135
+  [[ "${cycle_type}" == full-seed || "${cycle_type}" == full-reseed || "${cycle_type}" == incremental || "${cycle_type}" == failover-final ]] || return 135
   [[ "${sequence}" =~ ^[1-9][0-9]*$ ]] || return 132
   ftctl_dr_nutanix_preflight_code "${profile}" >/dev/null || return 130
   ftctl_dr_nutanix_load_library || return $?
@@ -354,7 +354,7 @@ ftctl_dr_nutanix_replication_cycle() (
 
   case "${cycle_type}" in
     full-reseed) requested_mode=FULL_RESEED; effective_mode=FULL_RESEED ;;
-    incremental)
+    incremental|failover-final)
       requested_mode=CBT_INCREMENTAL
       effective_mode=FULL_RESEED
       if jq -e '.pending != null' <<< "$state" >/dev/null; then
@@ -438,6 +438,34 @@ ftctl_dr_nutanix_replication_cycle() (
   ftctl_log_event dr-runtime dr.nutanix.cycle ok "" "" \
     "plan=${plan} run=${run} sequence=${sequence} mode=${effective_mode} bytes=${changed_bytes} extents=${extent_count} reason=${reason}"
   printf '%s\t%s\n' "${manifest}" "${checkpoint}"
+)
+
+# The worker verifies identity and power via the exact registered Prism Element VM UUID.
+ftctl_dr_nutanix_poweroff_for_cutover() (
+  local plan="$1" profile="$2" send_shutdown="${3-false}" inventory="" status="" transition=""
+  local prism_element prism_nfs_host prism_vm prism_user prism_password prism_insecure
+  local N2K_NUTANIX_CONNECT_TIMEOUT=5 N2K_NUTANIX_MAX_TIME=8
+  ftctl_dr_nutanix_load_library && ftctl_dr_nutanix_load_context "$plan" "$profile" || return 131
+  local inventory_path="/PrismGateway/services/rest/v2.0/vms/${prism_vm}"
+  ftctl_dr_nutanix_request GET "$inventory_path" inventory status
+  [[ "$status" == 200 && "$(jq -r '.uuid' <<< "$inventory")" == "$prism_vm" ]] || return 131
+  case "$(jq -r '.power_state | ascii_downcase' <<< "$inventory")" in
+    off) return 0 ;;
+    on) [[ "$send_shutdown" == true ]] || return 137 ;;
+    *) return 137 ;;
+  esac
+  transition=ACPI_SHUTDOWN
+  if ftctl_dr_runtime_profile_bool_default "$profile" request.force false; then
+    transition=OFF
+  fi
+  n2k_source_vm_set_power_state_v2 "$prism_element" "$prism_user" "$prism_password" \
+    "$prism_insecure" "$prism_vm" "$transition" >/dev/null || return 137
+  n2k_source_vm_wait_power_off "$prism_element" "$prism_vm" "$prism_user" "$prism_password" \
+    "$prism_insecure" 75 3 >/dev/null || return 137
+  ftctl_dr_nutanix_request GET "$inventory_path" inventory status
+  [[ "$status" == 200 ]] &&
+    jq -e --arg vm "$prism_vm" '.uuid == $vm and (.power_state | ascii_downcase) == "off"' \
+      <<< "$inventory" >/dev/null || return 137
 )
 
 ftctl_dr_nutanix_cleanup_previous_baseline() (

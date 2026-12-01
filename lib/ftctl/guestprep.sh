@@ -132,6 +132,45 @@ PY
   rm -f "${state_file}"
 }
 
+ftctl_guestprep_inspect_nutanix_disk() (
+  local disk="$1" format="$2" mapped="" inspection
+  command -v virt-inspector >/dev/null || return 47
+  if [[ "$disk" == rbd:* ]]; then
+    mapped="$(rbd map --read-only "${disk#rbd:}")" || return 47
+    trap 'rbd unmap "$mapped" >/dev/null 2>&1 || true' EXIT
+    disk="$mapped"
+    format=raw
+  fi
+  [[ -b "$disk" || -f "$disk" ]] || return 48
+  inspection="$(LIBGUESTFS_BACKEND=direct timeout 180 virt-inspector --format="$format" -a "$disk")" || return 48
+  python3 -c '
+import json, sys
+from xml.etree import ElementTree
+systems = ElementTree.parse(sys.stdin).getroot().findall(".//operatingsystem")
+if len(systems) != 1:
+    sys.exit(48)
+family = (systems[0].findtext("type") or "").lower()
+if family not in {"windows", "linux"}:
+    sys.exit(48)
+print(json.dumps({"guestFamily": family, "guestId": systems[0].findtext("product_name") or family}))
+' <<< "$inspection"
+)
+
+ftctl_guestprep_inspect_nutanix_test() {
+  local session="$1" run_path="$2" boot_device locator family rc=0
+  boot_device="$(jq -er '[.profile.mapping.disks[] | select(.source.boot == true) | .device]
+    | if length == 1 then .[0] else error("expected exactly one boot disk") end' "$session")" || return 48
+  locator="$(jq -er --arg dev "$boot_device" '.testArtifacts.records[] | select(.device == $dev) | .path' "$session")" || return 48
+  family="$(ftctl_guestprep_inspect_nutanix_disk "$locator" qcow2)" || rc=$?
+  if [[ "$rc" != 0 ]]; then
+    ftctl_guestprep_preflight_fail "$run_path" "DR_GUEST_OS_UNRESOLVED" \
+      "The Nutanix checkpoint boot disk did not yield a supported guest operating system" "$rc"
+    return $?
+  fi
+  jq --argjson guest "$family" '.profile.mapping.source.hardware += $guest' "$session" > "$session.inspect" &&
+    mv -- "$session.inspect" "$session" || return 48
+}
+
 ftctl_guestprep_preflight_test_session() {
   local session_path="${1-}" run_path="${2-}"
   local tool profile_path inspection family guest_id firmware secure_boot v2k_dir
