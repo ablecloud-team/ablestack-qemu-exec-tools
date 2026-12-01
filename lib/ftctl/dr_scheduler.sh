@@ -2002,7 +2002,7 @@ ftctl_dr_scheduler_worker() {
   local pending_reseed_sequence pending_reseed_cycle_type pending_reseed_run pending_reseed_request_bound
   local pending_reseed_reason pending_reseed_attempt automatic_reseed_guard_generation current_baseline_generation
   local scheduler_code_path scheduler_code_sha256 scheduler_started_at worker_process_pid
-  local dr_write_lease checkpoint_floor=0
+  local dr_write_lease checkpoint_floor=0 checkpoint_pending_path pause_checkpoint=false
 
   [[ -n "${plan}" && -n "${run}" && -f "${profile_file}" && -f "${state_path}" ]] || return 2
   if [[ "$(ftctl_dr_runtime_state_get_from_path "${state_path}" step)" == "full-resync-completed" ]]; then
@@ -2057,14 +2057,25 @@ ftctl_dr_scheduler_worker() {
 
   printf '%s\n' "${worker_process_pid}" > "${pid_path}"
   control_generation="$(ftctl_dr_scheduler_initialize_control "${plan}" "${run}")" || return $?
-  local startup_state=RUNNING startup_activity=IDLE
+  local startup_state=RUNNING startup_activity=IDLE startup_ack="${control_generation}"
+  checkpoint_pending_path="$(ftctl_dr_checkpoint_pending_path "${plan}")"
   command="$(ftctl_dr_scheduler_control_command "${plan}")"
   case "${command}" in
-    pause) startup_state=PAUSED; startup_activity=PAUSED ;;
+    pause)
+      if [[ "${driver}" == NUTANIX_SNAPSHOT_NFS && -s "${checkpoint_pending_path}" ]]; then
+        startup_activity=WAITING_CHECKPOINT
+        startup_ack=""
+      else
+        startup_state=PAUSED
+        startup_activity=PAUSED
+      fi
+      ;;
     stop) startup_state=STOPPED; startup_activity=STOPPED ;;
   esac
-  ftctl_dr_scheduler_control_ack "${plan}" "${control_generation}" "${startup_state}" "IDLE" "${run}" \
-    "${session}" "${lease_epoch}" "${worker_process_pid}" "${start_ticks}"
+  if [[ -n "${startup_ack}" ]]; then
+    ftctl_dr_scheduler_control_ack "${plan}" "${control_generation}" "${startup_state}" "IDLE" "${run}" \
+      "${session}" "${lease_epoch}" "${worker_process_pid}" "${start_ticks}"
+  fi
   authority_sequence="$(ftctl_dr_scheduler_next_authority_sequence "${plan}")"
   now="$(ftctl_now_iso8601)"
   ftctl_dr_scheduler_update_state "${state_path}" "${status_path}" \
@@ -2074,7 +2085,7 @@ ftctl_dr_scheduler_worker() {
     "protection_state=$([[ "${sequence}" -gt 0 ]] && printf READY || printf SYNCING)" \
     "control_protocol_version=${FTCTL_DR_CONTROL_PROTOCOL_VERSION}" \
     "control_generation=${control_generation}" \
-    "control_ack_generation=${control_generation}" \
+    "control_ack_generation=${startup_ack}" \
     "control_state=${startup_state}" \
     "cycle_state=IDLE" \
     "worker_pid=${worker_process_pid}" \
@@ -2151,7 +2162,11 @@ ftctl_dr_scheduler_worker() {
       break
     fi
 
-    if [[ "${command}" == "pause" ]]; then
+    pause_checkpoint=false
+    if [[ "${command}" == pause && "${driver}" == NUTANIX_SNAPSHOT_NFS && -s "${checkpoint_pending_path}" ]]; then
+      # Finish the in-flight durable checkpoint before acknowledging pause.
+      pause_checkpoint=true
+    elif [[ "${command}" == pause ]]; then
       now="$(ftctl_now_iso8601)"
       ftctl_dr_scheduler_control_ack "${plan}" "${control_generation}" "PAUSED" "IDLE" "${run}" \
         "${session}" "${lease_epoch}" "${worker_process_pid}" "${start_ticks}"
@@ -2172,23 +2187,25 @@ ftctl_dr_scheduler_worker() {
       continue
     fi
 
-    ftctl_dr_scheduler_control_ack "${plan}" "${control_generation}" "RUNNING" "IDLE" "${run}" \
-      "${session}" "${lease_epoch}" "${worker_process_pid}" "${start_ticks}"
-    ftctl_dr_scheduler_update_state "${state_path}" "${status_path}" \
-      "scheduler_state=RUNNING" \
-      "scheduler_desired_state=RUNNING" \
-      "scheduler_health=HEALTHY" \
-      "replication_activity=IDLE" \
-      "protection_state=$([[ "${sequence}" -gt 0 ]] && printf READY || printf SYNCING)" \
-      "control_generation=${control_generation}" \
-      "control_ack_generation=${control_generation}" \
-      "control_state=RUNNING" \
-      "cycle_state=IDLE" \
-      "retryable=false" \
-      "retry_after_sec=" \
-      "error_code=" \
-      "error_message=" \
-      "updated_at=$(ftctl_now_iso8601)" || true
+    if [[ "${pause_checkpoint}" != true ]]; then
+      ftctl_dr_scheduler_control_ack "${plan}" "${control_generation}" "RUNNING" "IDLE" "${run}" \
+        "${session}" "${lease_epoch}" "${worker_process_pid}" "${start_ticks}"
+      ftctl_dr_scheduler_update_state "${state_path}" "${status_path}" \
+        "scheduler_state=RUNNING" \
+        "scheduler_desired_state=RUNNING" \
+        "scheduler_health=HEALTHY" \
+        "replication_activity=IDLE" \
+        "protection_state=$([[ "${sequence}" -gt 0 ]] && printf READY || printf SYNCING)" \
+        "control_generation=${control_generation}" \
+        "control_ack_generation=${control_generation}" \
+        "control_state=RUNNING" \
+        "cycle_state=IDLE" \
+        "retryable=false" \
+        "retry_after_sec=" \
+        "error_code=" \
+        "error_message=" \
+        "updated_at=$(ftctl_now_iso8601)" || true
+    fi
 
     persisted_sequence="$(ftctl_dr_scheduler_current_plan_sequence "${plan}")"
     (( sequence >= persisted_sequence )) || sequence="${persisted_sequence}"
@@ -2261,8 +2278,6 @@ ftctl_dr_scheduler_worker() {
     else
       cycle_type="$(ftctl_dr_scheduler_cycle_type "${next_sequence}" "${source_provider}" "${state_path}" "${target_provider}" "${plan}")"
     fi
-    local checkpoint_pending_path
-    checkpoint_pending_path="$(ftctl_dr_checkpoint_pending_path "${plan}")"
     if ftctl_dr_checkpoint_enabled "${profile_file}" && [[ -s "${checkpoint_pending_path}" ]]; then
       local pending_export_generation current_export_generation abandoned_checkpoint_sequence
       pending_export_generation="$(jq -r '.exportGeneration // 0' "${checkpoint_pending_path}")"
@@ -2313,6 +2328,9 @@ ftctl_dr_scheduler_worker() {
         continue
       fi
       IFS=$'\t' read -r cycle_type cycle_request_bound <<< "${pending_cycle_context}"
+    fi
+    if [[ "${pause_checkpoint}" == true && ! -s "${checkpoint_pending_path}" ]]; then
+      continue
     fi
     checkpoint_ref="ftctl:${plan}:${cycle_run}:${next_sequence}"
     transfer_progress_path="$(ftctl_dr_runtime_run_journal_path "${plan}" "${cycle_run}" progress)"
@@ -3065,6 +3083,7 @@ ftctl_dr_scheduler_worker() {
       break
     fi
 
+    [[ "${pause_checkpoint}" != true ]] || continue
     cycle_jitter="$(ftctl_dr_scheduler_initial_jitter "${plan}" "${profile_file}" "${interval}" "${sequence}")"
     [[ "${cycle_jitter}" =~ ^[0-9]+$ ]] || cycle_jitter=0
     execution_budget_seconds="$(ftctl_dr_scheduler_execution_budget_seconds "${restore_points_path}" "${interval}")"
