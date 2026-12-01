@@ -3901,6 +3901,12 @@ ftctl_dr_runtime_failback_worker() {
     wait "${heartbeat_pid}" 2>/dev/null || true
     heartbeat_pid=""
   fi
+  # Reverse transport can report lease loss after the operator already drained
+  # and canceled this Run. Leave cancellation for the authority rollback.
+  if [[ "$(ftctl_dr_runtime_state_get_from_path "${run_path}" action)" == "dr-cancel" &&
+        "$(ftctl_dr_runtime_state_get_from_path "${run_path}" control_request_run_uuid)" == "${run}" ]]; then
+    return 0
+  fi
   if [[ "${rc}" != "0" ]]; then
     case "${rc}" in
       65) error_code="DR_VMWARE_MOVER_UNAVAILABLE" ;;
@@ -8279,6 +8285,21 @@ ftctl_dr_runtime_failback_abort() {
   run_path="$(ftctl_dr_runtime_run_path "${plan}" "${run}")"
   status_path="$(ftctl_dr_runtime_status_path "${plan}")"
   current_session="$(ftctl_dr_runtime_state_get_from_path "${run_path}" "failback_session_id")"
+  if [[ -z "${current_session}" &&
+        "$(ftctl_dr_runtime_state_get_from_path "${run_path}" action)" == "dr-cancel" &&
+        "$(ftctl_dr_runtime_state_get_from_path "${run_path}" control_request_run_uuid)" == "${run}" &&
+        "$(ftctl_dr_runtime_state_get_from_path "${run_path}" terminal_authoritative)" == "true" &&
+        "$(ftctl_dr_runtime_state_get_from_path "${run_path}" runtime_endpoints_drained)" == "true" &&
+        "$(ftctl_dr_runtime_state_get_from_path "${run_path}" transfer_activity_state)" == "CANCELED" ]]; then
+    # A cancel before the reverse checkpoint can finish before the runtime
+    # state gains a session ID. Use this Run's durable operation session.
+    current_session="$(jq -er --arg plan "${plan}" --arg run "${run}" '
+      select(.planUuid == $plan and .runUuid == $run) | .sessionId
+      | select(type == "string" and length > 0)
+    ' "$(ftctl_dr_runtime_failback_session_path "${plan}" "${run}")")" || return 79
+    [[ -n "${session_id}" && "${current_session}" == "${session_id}" ]] || return 79
+    ftctl_dr_runtime_path_set "${run_path}" "failback_session_id=${current_session}" || return 2
+  fi
   [[ -n "${session_id}" && "${current_session}" == "${session_id}" ]] || return 79
   current_rollback_state="$(ftctl_dr_runtime_state_get_from_path "${run_path}" "rollback_state")"
   current_failback_phase="$(ftctl_dr_runtime_state_get_from_path "${run_path}" "failback_phase")"

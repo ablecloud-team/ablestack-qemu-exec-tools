@@ -73,4 +73,25 @@ grep -qx 'step=incremental-transfer' "${run_path}"
 ftctl_dr_runtime_restore_completed_cycle_projection "${plan}" "${run}" "${run_path}"
 grep -qx 'step=full-resync-completed' "${run_path}"
 grep -qx 'checkpoint_sequence=75' "${run_path}"
+# The failback worker may still be unwinding when an early cancel drains its
+# endpoints, before it has populated failback_session_id in the run state.
+run="run-failback-canceled"
+run_path="$(ftctl_dr_runtime_run_path "${plan}" "${run}")"
+session_path="$(ftctl_dr_runtime_failback_session_path "${plan}" "${run}")"
+mkdir -p "$(dirname "${session_path}")"
+: > "${run_path}"
+ftctl_dr_runtime_path_set "${run_path}" "plan=${plan}" "run=${run}" "action=dr-cancel" "state=CANCELED" \
+  "control_request_run_uuid=${run}" "terminal_authoritative=true" "runtime_endpoints_drained=true" "transfer_activity_state=CANCELED"
+jq -nc --arg plan "${plan}" --arg run "${run}" '{planUuid:$plan,runUuid:$run,sessionId:($plan + ":" + $run)}' > "${session_path}"
+ftctl_dr_scheduler_request_and_wait() { printf '5\n'; }
+ftctl_dr_runtime_emit_state_json() { printf '{}\n'; }
+ftctl_log_event() { :; }
+if ftctl_dr_runtime_failback_abort "${plan}" "${run}" wrong-session prepare POWERED_ON POWERED_OFF 1; then
+  echo 'Mismatch must not recover the canceled failback session' >&2
+  exit 1
+fi
+ftctl_dr_runtime_failback_abort "${plan}" "${run}" "${plan}:${run}" prepare POWERED_ON POWERED_OFF 1
+grep -Fx "failback_session_id=${plan}:${run}" "${run_path}"
+grep -Fx 'rollback_state=FENCED' "${run_path}"
+
 echo 'ftctl DR cancel terminal immutability smoke: PASS'
