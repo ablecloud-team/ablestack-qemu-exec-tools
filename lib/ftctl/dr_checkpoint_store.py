@@ -2,7 +2,7 @@
 # Licensed to the Apache Software Foundation (ASF) under one
 # or more contributor license agreements. See the NOTICE file
 # distributed with this work for additional information.
-"""Shared checkpoint leases, retention preview and explicit set cleanup."""
+"""Shared checkpoint leases, retention preview and checkpoint set cleanup."""
 import contextlib
 import concurrent.futures
 import fcntl
@@ -321,13 +321,67 @@ class Store:
             raise
 
 
+def automatic_cleanup(store, pairs, attempt, check):
+    from dr_checkpoint import CheckpointError
+    key = "ftctl-dr-gc-automatic"
+    sequence, budget = attempt["sequence"], attempt["budget"]
+    receipt = store.record(key)
+    if receipt and sequence < receipt["sequence"]:
+        raise CheckpointError("DR_CHECKPOINT_AUTO_ATTEMPT_STALE")
+    if receipt and sequence == receipt["sequence"]:
+        if receipt["state"] == "COMPLETED":
+            return receipt
+    else:
+        if receipt and receipt["state"] != "COMPLETED":
+            raise CheckpointError("DR_CHECKPOINT_AUTO_ATTEMPT_PENDING")
+        candidates = sorted(
+            (entry for _, entry in pairs if entry["state"] != "DELETED" and entry["eligible"]),
+            key=lambda entry: (entry["state"] != "DELETING", entry["createdEpoch"], entry["sequence"]))
+        selected = [{field: entry[field] for field in ("checkpointRef", "manifestSha256")}
+                    for entry in candidates[:budget]]
+        retained = {}
+        for _, entry in pairs:
+            for reason in entry["protectedReasons"]:
+                retained[reason] = retained.get(reason, 0) + 1
+        receipt = {"sequence": sequence, "budget": budget, "state": "RUNNING",
+                   "selected": selected, "retainedByReason": retained}
+        check()
+        store.record(key, receipt)
+
+    by_ref = {entry["checkpointRef"]: (proof, entry) for proof, entry in pairs}
+    results = []
+    for item in receipt["selected"]:
+        ref = item["checkpointRef"]
+        if ref not in by_ref or by_ref[ref][0]["manifestSha256"] != item["manifestSha256"]:
+            raise CheckpointError("DR_CHECKPOINT_AUTO_SELECTION_STALE")
+        proof, entry = by_ref[ref]
+        if entry["protectedReasons"]:
+            results.append(dict(item, state="BLOCKED", reasons=entry["protectedReasons"]))
+            continue
+        entry.update(store.delete(proof, entry, check))
+        entry["eligible"] = False
+        results.append(dict(item, state=entry["state"]))
+    receipt.update(state="COMPLETED", results=results)
+    check()
+    store.record(key, receipt)
+    return receipt
+
+
 def execute(request, *, detached=False):
     from dr_checkpoint import CheckpointError
-    store = Store(request)
     selected = request.get("selected", [])
-    guard = storage_lock(store.contract) if selected else contextlib.nullcontext(lambda: None)
+    attempt = request.get("automatic")
+    if attempt is not None:
+        if (detached or selected or not isinstance(attempt, dict)
+                or type(attempt.get("sequence")) is not int or attempt["sequence"] <= 0
+                or type(attempt.get("budget")) is not int or not 1 <= attempt["budget"] <= 10):
+            raise CheckpointError("DR_CHECKPOINT_AUTO_REQUEST_INVALID")
+        request = dict(request, reason="Automatic checkpoint cleanup " + str(attempt["sequence"]))
+    store = Store(request)
+    guard = storage_lock(store.contract) if selected or attempt is not None else contextlib.nullcontext(lambda: None)
     with guard as check:
         pairs = store.preview(detached=detached)
+        receipt = automatic_cleanup(store, pairs, attempt, check) if attempt is not None else None
         if selected:
             if not str(request.get("reason", "")).strip():
                 raise CheckpointError("DR_CHECKPOINT_REASON_REQUIRED")
@@ -343,6 +397,9 @@ def execute(request, *, detached=False):
             for proof,entry in chosen:
                 entry.update(store.delete(proof, entry, check))
                 entry["eligible"] = False
-        return {"state": "READY", "planUuid": request["planUuid"], "sets": [e for p,e in pairs],
-                "physicalBytesMeaning": "ALLOCATED_NOT_EXCLUSIVE" if store.file else "UNAVAILABLE",
-                "automaticCleanup": False}
+        result = {"state": "READY", "planUuid": request["planUuid"], "sets": [entry for _, entry in pairs],
+                  "physicalBytesMeaning": "ALLOCATED_NOT_EXCLUSIVE" if store.file else "UNAVAILABLE",
+                  "automaticCleanup": receipt is not None}
+        if receipt is not None:
+            result["automaticReceipt"] = receipt
+        return result

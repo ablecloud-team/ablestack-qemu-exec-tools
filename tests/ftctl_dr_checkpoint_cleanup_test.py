@@ -130,6 +130,72 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(200, len(response["items"]))
         self.assertTrue(response["accepted"])
 
+    def test_preview_and_stored_manual_policy_never_start_automatic_cleanup(self):
+        self.request["automaticCleanup"] = True
+        self.assertFalse(execute(self.request)["automaticCleanup"])
+        self.assertFalse(any(entry["state"] == "DELETED" for entry in execute(self.request)["sets"]))
+
+    def test_automatic_cleanup_keeps_latest_pins_and_current_cloud_reference(self):
+        self.request["automatic"] = {"sequence": 7, "budget": 2}
+        self.request["protectedRefs"] = ["ref-2"]
+        backing = self.root / ".ftctl-dr-checkpoints/plan-a/1/sda.qcow2"
+        output = self.root / "test-overlay"
+        with overlay_guard(backing, output):
+            output.write_text("active test")
+        receipt = execute(self.request)["automaticReceipt"]
+        self.assertEqual([], receipt["selected"])
+        self.assertTrue(backing.exists())
+        self.assertTrue((self.root / ".ftctl-dr-checkpoints/plan-a/2/sda.qcow2").exists())
+        self.assertTrue((self.root / ".ftctl-dr-checkpoints/plan-a/3/sda.qcow2").exists())
+
+    def test_automatic_replay_cannot_spend_the_same_budget_twice(self):
+        self.request["automatic"] = {"sequence": 7, "budget": 1}
+        first = execute(self.request)["automaticReceipt"]
+        self.assertEqual(["ref-1"], [item["checkpointRef"] for item in first["selected"]])
+        self.assertEqual(first, execute(self.request)["automaticReceipt"])
+        self.assertTrue((self.root / ".ftctl-dr-checkpoints/plan-a/2/sda.qcow2").exists())
+        self.request["automatic"]["sequence"] = 8
+        second = execute(self.request)["automaticReceipt"]
+        self.assertEqual(["ref-2"], [item["checkpointRef"] for item in second["selected"]])
+        self.request["automatic"]["sequence"] = 7
+        with self.assertRaisesRegex(CheckpointError, "ATTEMPT_STALE"):
+            execute(self.request)
+
+    def test_automatic_uses_shared_lock_and_resumes_partial_attempt_after_restart(self):
+        self.request["automatic"] = {"sequence": 7, "budget": 1}
+        with storage_lock(self.request):
+            with self.assertRaisesRegex(CheckpointError, "BUSY"):
+                execute(self.request)
+        real = Store.record
+        failed = []
+        def inject(store, key, value=None):
+            if value and value.get("completed") == ["sda"] and not failed:
+                failed.append(True)
+                raise OSError("interrupted after artifact deletion")
+            return real(store, key, value)
+        with patch.object(Store, "record", inject):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                execute(self.request)
+        self.request["automatic"]["sequence"] = 8
+        with self.assertRaisesRegex(CheckpointError, "ATTEMPT_PENDING"):
+            execute(self.request)
+        self.request["automatic"]["sequence"] = 7
+        result = execute(self.request)["automaticReceipt"]
+        self.assertEqual("COMPLETED", result["state"])
+        self.assertEqual([("ref-1", "DELETED")], [(item["checkpointRef"], item["state"])
+                                                  for item in result["results"]])
+        self.assertTrue((self.root / ".ftctl-dr-checkpoints/plan-a/2/sda.qcow2").exists())
+
+    def test_automatic_budget_and_manual_mode_cannot_overlap(self):
+        self.request["automatic"] = {"sequence": 7, "budget": 11}
+        with self.assertRaisesRegex(CheckpointError, "AUTO_REQUEST_INVALID"):
+            execute(self.request)
+        self.request["automatic"]["budget"] = 1
+        with self.assertRaisesRegex(CheckpointError, "AUTO_REQUEST_INVALID"):
+            execute(self.select())
+        with self.assertRaisesRegex(CheckpointError, "AUTO_REQUEST_INVALID"):
+            execute(self.request, detached=True)
+
     def test_invalid_policy_rejected(self):
         self.request["keepCount"] = 0
         with self.assertRaisesRegex(CheckpointError, "POLICY"):
