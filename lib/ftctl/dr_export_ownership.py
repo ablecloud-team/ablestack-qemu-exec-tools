@@ -32,7 +32,16 @@ def gate(root, operation, profile):
         # worker. Keep any existing reverse scope in the stopped receipt.
         scope = current.get("scope")
         direction = current.get("direction")
-    if current.get("scope") and scope != current["scope"] and generation is not None:
+    forward_scope = request.get("forwardExportAuthorityScope")
+    if forward_scope is not None:
+        if (operation != "STOP" or scope is not None or release_scope is not None
+                or forward_scope != Path(root).name or generation is None):
+            raise ValueError("DR_EXPORT_SCOPE_MISMATCH")
+        if current.get("scope") and (current["scope"] != forward_scope
+                or current.get("direction") != "REVERSE" or current.get("operation") != "STOP"
+                or generation == previous):
+            raise ValueError("DR_EXPORT_SCOPE_MISMATCH")
+    elif current.get("scope") and scope != current["scope"] and generation is not None:
         raise ValueError("DR_EXPORT_SCOPE_MISMATCH")
     if generation == previous and scope and (scope != current.get("scope") or direction != current.get("direction")):
         raise ValueError("DR_EXPORT_SCOPE_MISMATCH")
