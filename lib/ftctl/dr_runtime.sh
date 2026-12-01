@@ -6833,6 +6833,77 @@ PY
     "plan=${plan} run=${run} active_side=${authority_side^^} generation=${authority_generation:-} resource_disposition=${resource_disposition}"
 }
 
+ftctl_dr_runtime_retire_detached_plan() (
+  local plan="${1-}" run="${2-}" role="${3-}" json="${4-0}" inspect="${5-0}"
+  local receipt root owner lock_path temp generation active_run reply
+  local uuid='^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'
+  if [[ ! "${plan}" =~ ${uuid} || ! "${run}" =~ ${uuid} || ! "${role}" =~ ^(source|target)$ ]]; then
+    ftctl_dr_runtime_emit_error_json dr-retire-detached-plan "${plan}" "${run}" DR_DETACHED_SCOPE_INVALID "Invalid Plan, Run or host role" 2
+    return 2
+  fi
+  receipt="$(ftctl_dr_runtime_release_tombstone_path "${plan}")"
+  root="$(ftctl_dr_ablestack_export_persist_dir "${plan}")"
+  owner="${root}/ownership.json"
+  if [[ "${inspect}" == 1 ]] && {
+      ! jq -e --arg plan "${plan}" '.plan_uuid == $plan and .state == "RELEASED"
+          and .scheduler_state == "STOPPED" and .profile_removed == true' "${receipt}" >/dev/null 2>&1 ||
+      ! jq -e --arg plan "${plan}" '.operation == "STOP" and (.scope == null or .scope == $plan)' "${owner}" >/dev/null 2>&1 ||
+      ! jq -e --arg plan "${plan}" '.planUuid == $plan and .desiredState == "STOPPED"
+          and .actualState == "STOPPED"' "${root}/intent.json" >/dev/null 2>&1; }; then
+    jq -nc --arg plan "${plan}" --arg run "${run}" '
+      {command:"dr-retire-detached-plan",result:"ok",accepted:true,plan_uuid:$plan,run_uuid:$run,
+       state:"PENDING",step:"detached-plan-retirement-pending",progress:100}'
+    return 0
+  fi
+  if [[ ! -f "${receipt}" ]]; then
+    ftctl_dr_runtime_action dr-release "${plan}" "${run}" "" "${role}" "" "" 1 0 true 0 >/dev/null || {
+      ftctl_dr_runtime_emit_error_json dr-retire-detached-plan "${plan}" "${run}" DR_DETACHED_DRAIN_PENDING "Plan scheduler drain did not complete" 120
+      return 120
+    }
+    receipt="$(ftctl_dr_runtime_release_tombstone_path "${plan}")"
+  fi
+  if ! jq -e --arg plan "${plan}" '.plan_uuid == $plan and .state == "RELEASED"
+      and .scheduler_state == "STOPPED" and .profile_removed == true' "${receipt}" >/dev/null; then
+    ftctl_dr_runtime_emit_error_json dr-retire-detached-plan "${plan}" "${run}" DR_DETACHED_RECEIPT_MISMATCH "Plan retirement receipt is unverified" 120
+    return 120
+  fi
+  if [[ "${inspect}" == 1 ]]; then
+    jq -nc --arg plan "${plan}" --arg run "${run}" '
+      {command:"dr-retire-detached-plan",result:"ok",accepted:true,plan_uuid:$plan,run_uuid:$run,
+       state:"RELEASED",step:"detached-plan-retired",progress:100,
+       scheduler_state:"STOPPED",export_state:"STOPPED",profile_removed:true}'
+    return 0
+  fi
+  lock_path="$(ftctl_dr_ablestack_target_export_lock_path "${plan}")"
+  ftctl_ensure_dir "$(dirname "${lock_path}")" "0750"
+  exec 203>"${lock_path}"
+  flock -w "${FTCTL_DR_TARGET_EXPORT_LOCK_TIMEOUT_SEC:-30}" 203 || return 93
+  generation=1
+  if [[ -f "${owner}" ]]; then
+    generation="$(jq -er --arg plan "${plan}" '
+      select(.scope == null or .scope == $plan)
+      | select(.generation | type == "number")
+      | .generation + (if .operation == "STOP" then 0 else 1 end)' "${owner}")" || return 93
+  fi
+  [[ "${generation}" =~ ^[1-9][0-9]*$ ]] || return 93
+  temp="$(mktemp)" || return 93
+  trap 'rm -f -- "${temp}"' EXIT
+  jq -n --arg plan "${plan}" --argjson generation "${generation}" '
+    {request:{actionIntent:"RELEASE",releaseExportAuthorityScope:$plan,exportGeneration:$generation}}' > "${temp}"
+  reply="$(ftctl_dr_ablestack_target_export_stop_unlocked "${plan}" 1 "${run}" "" "${temp}")" || {
+    ftctl_dr_runtime_emit_error_json dr-retire-detached-plan "${plan}" "${run}" DR_DETACHED_EXPORT_DRAIN_PENDING "Plan export drain did not complete" 93
+    return 93
+  }
+  jq -e --argjson generation "${generation}" '.state == "STOPPED" and .exportGeneration == $generation' <<< "${reply}" >/dev/null || return 93
+  active_run="$(jq -er '.run_uuid' "${receipt}")" || return 93
+  if [[ "${json}" == 1 ]]; then
+    jq -nc --arg plan "${plan}" --arg run "${run}" --arg releasedRun "${active_run}" --argjson gen "${generation}" '
+      {command:"dr-retire-detached-plan",result:"ok",accepted:true,plan_uuid:$plan,run_uuid:$run,
+       release_run_uuid:$releasedRun,state:"RELEASED",step:"detached-plan-retired",progress:100,
+       scheduler_state:"STOPPED",export_state:"STOPPED",exportGeneration:$gen,profile_removed:true}'
+  fi
+)
+
 ftctl_dr_runtime_restore_release_status() {
   local plan="${1-}" tombstone_path status_path contract plan_uuid run state step protection_state
   local active_side authority_generation scheduler_state released_at resource_disposition
@@ -8477,6 +8548,8 @@ ftctl_dr_runtime_capabilities() {
     "dr-failback-commit-status"
     "dr-failback-abort"
     "dr-release"
+    "dr-retire-detached-plan"
+    "dr-checkpoint-manage"
     "dr-status"
     "dr-transition-preflight"
     "dr-reconcile"

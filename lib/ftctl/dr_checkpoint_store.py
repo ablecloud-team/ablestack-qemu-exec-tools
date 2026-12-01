@@ -244,11 +244,12 @@ class Store:
                 entry["error"] = str(exc)[:500]
         return entry
 
-    def preview(self):
+    def preview(self, detached=False):
         from dr_checkpoint import CheckpointError
         count = self.request.get("keepCount", 5)
         days = self.request.get("keepDays", 0)
-        if type(count) is not int or count < 2 or count > 10000 or type(days) is not int or days < 0 or days > 36500:
+        minimum_count = 0 if detached else 2
+        if type(count) is not int or count < minimum_count or count > 10000 or type(days) is not int or days < 0 or days > 36500:
             raise CheckpointError("DR_CHECKPOINT_POLICY_INVALID")
         proofs = self.proofs()
         if not self.file:
@@ -329,13 +330,13 @@ class Store:
             raise
 
 
-def execute(request):
+def execute(request, *, detached=False):
     from dr_checkpoint import CheckpointError
     store = Store(request)
     selected = request.get("selected", [])
     guard = storage_lock(store.contract) if selected else contextlib.nullcontext(lambda: None)
     with guard as check:
-        pairs = store.preview()
+        pairs = store.preview(detached=detached)
         if selected:
             if not str(request.get("reason", "")).strip():
                 raise CheckpointError("DR_CHECKPOINT_REASON_REQUIRED")

@@ -136,7 +136,7 @@ ftctl_dr_checkpoint_publish_worker() (
   manifest="$(ftctl_dr_ablestack_export_manifest_path "${plan}")"
   profile="$(ftctl_dr_ablestack_export_persist_profile_path "${plan}")"
   run="$(jq -r '.request.producerRunUuid' "${artifact}")"
-  local owner="$(ftctl_dr_ablestack_export_persist_dir "${plan}")/ownership.json"
+  local owner="$(ftctl_dr_ablestack_export_persist_dir "${plan}")"
   local generation="$(jq -r '.exportGeneration // 0' "${artifact}")"
   if [[ "${generation}" != "0" ]] && [[ ! -f "${owner}" || "$(jq -r '.generation' "${owner}")" != "${generation}" ]]; then
     printf '%s\n' '{"result":"error","error_code":"DR_CHECKPOINT_STALE_EXPORT_GENERATION"}'
@@ -272,7 +272,12 @@ PY
 }
 
 ftctl_dr_checkpoint_manage() {
-  python3 - "${BASH_SOURCE[0]%/*}" "${1-}" "${2-}" <<'PYTHON'
+  local plan="${1-}" request="${2-}" receipt="" export_root=""
+  if [[ -f "${request}" ]] && jq -e '.detached == true' "${request}" >/dev/null 2>&1; then
+    receipt="$(ftctl_dr_runtime_release_tombstone_path "${plan}")"
+    export_root="$(ftctl_dr_ablestack_export_persist_dir "${plan}")"
+  fi
+  python3 - "${BASH_SOURCE[0]%/*}" "${plan}" "${request}" "${receipt}" "${export_root}" <<'PYTHON'
 import json, os, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -287,7 +292,18 @@ try:
     request = json.loads(Path(sys.argv[3]).read_text())
     if request.get("planUuid") != sys.argv[2]:
         raise ValueError("DR_CHECKPOINT_PLAN_MISMATCH")
-    result = execute(request)
+    detached = request.get("detached") is True
+    if detached:
+        receipt = json.loads(Path(sys.argv[4]).read_text())
+        root = Path(sys.argv[5])
+        exported = json.loads((root / "ownership.json").read_text())
+        intent = json.loads((root / "intent.json").read_text())
+        if (receipt.get("plan_uuid") != sys.argv[2] or receipt.get("state") != "RELEASED"
+                or receipt.get("scheduler_state") != "STOPPED" or receipt.get("profile_removed") is not True
+                or exported.get("operation") != "STOP" or exported.get("scope") not in (None, sys.argv[2])
+                or intent.get("planUuid") != sys.argv[2] or intent.get("actualState") != "STOPPED"):
+            raise ValueError("DR_DETACHED_DRAIN_NOT_PROVEN")
+    result = execute(request, detached=True) if detached else execute(request)
     result.update(result="ok", accepted=True)
     emit(result)
 except Exception as exc:
