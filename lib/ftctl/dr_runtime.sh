@@ -753,7 +753,7 @@ PY
 }
 
 ftctl_dr_runtime_save_profile() {
-  local plan="${1-}" profile_file="${2-}" operation_run="${3-}"
+  local plan="${1-}" profile_file="${2-}" operation_run="${3-}" operation_only="${4-0}"
   local redacted operation_profile manifest_tool
 
   [[ -n "${profile_file}" ]] || return 0
@@ -773,6 +773,11 @@ ftctl_dr_runtime_save_profile() {
       ftctl_state_write_json_file "${operation_profile}" "${redacted}" || return $?
     fi
     redacted="$(jq -c 'del(.request.targetCompute)' <<< "${redacted}")" || return $?
+  fi
+  if [[ "${operation_only}" == 1 && -n "${operation_run}" ]]; then
+    operation_profile="$(ftctl_dr_runtime_run_path "${plan}" "${operation_run}").profile.json"
+    [[ -f "${operation_profile}" ]] || ftctl_state_write_json_file "${operation_profile}" "${redacted}"
+    return $?
   fi
   ftctl_dr_runtime_save_credentials "${plan}" "${profile_file}" || return $?
   ftctl_state_write_json_file "$(ftctl_dr_runtime_profile_path "${plan}")" "${redacted}"
@@ -2131,7 +2136,10 @@ def matches(record, selector):
     return str(selector) in candidates
 
 def controller_checkpoint(profile, request, selector, artifact_spec):
-    if str(profile.get("direction") or "").upper() != "KVM_TO_KVM":
+    direction = str(profile.get("direction") or "").upper()
+    if direction != "KVM_TO_KVM" and not (direction == "NUTANIX_TO_KVM"
+            and request.get("schedulerTransitionScope") == "TARGET_CHECKPOINT"
+            and request.get("checkpointExistingSealRequired") is True):
         return None
     try:
         contract_version = int(request.get("checkpointContractVersion"))
@@ -2304,7 +2312,7 @@ PY
 }
 
 ftctl_dr_runtime_cleanup_test_session() {
-  local plan="${1-}" run="${2-}" run_path="${3-}" status_path="${4-}"
+  local plan="${1-}" run="${2-}" run_path="${3-}" status_path="${4-}" operation_profile="${5-}"
   local active_path session_path selection_path now rc=0 profile_path
   local test_session_id test_lease_owner_run test_restore_point_ref test_restore_point_sequence test_manifest_path test_checkpoint_path
   local last_source last_target target_rpo restore_points_path test_artifacts_state test_artifacts_path test_artifact_count
@@ -2314,7 +2322,8 @@ ftctl_dr_runtime_cleanup_test_session() {
   session_path="$(ftctl_dr_runtime_test_session_path "${plan}" "${run}")"
   selection_path="$(mktemp -t ftctl.dr.test.cleanup.XXXXXX)"
   now="$(ftctl_now_iso8601)"
-  profile_path="$(ftctl_dr_runtime_profile_path "${plan}")"
+  profile_path="${operation_profile}"
+  [[ -s "${profile_path}" ]] || profile_path="$(ftctl_dr_runtime_profile_path "${plan}")"
   python3 - "${plan}" "${run}" "${active_path}" "${session_path}" "${selection_path}" "${now}" "${profile_path}" "${BASH_SOURCE[0]%/*}" <<'PY' || rc=$?
 import json
 import os
@@ -6119,11 +6128,12 @@ ftctl_dr_runtime_should_delegate_action() {
 
 ftctl_dr_runtime_start_background_worker() {
   local action="${1-}" plan="${2-}" run="${3-}" role="${4-}" mode="${5-}" restore_point="${6-}" force="${7-0}" dry_run="${8-0}" artifact_spec_path="${9-}" authority_spec_path="${10-}" log_path ftctl_bin profile_path
-  local run_path status_path now worker_pid run_projection_only="${11-0}"
+  local run_path status_path now worker_pid run_projection_only="${11-0}" operation_profile="${12-}"
   local -a worker_cmd
 
   log_path="$(ftctl_dr_runtime_run_log_path "${plan}" "${run}")"
-  profile_path="$(ftctl_dr_runtime_profile_path "${plan}")"
+  profile_path="${operation_profile}"
+  [[ -s "${profile_path}" ]] || profile_path="$(ftctl_dr_runtime_profile_path "${plan}")"
   run_path="$(ftctl_dr_runtime_run_path "${plan}" "${run}")"
   status_path="$(ftctl_dr_runtime_status_path "${plan}")"
   now="$(ftctl_now_iso8601)"
@@ -6199,7 +6209,7 @@ ftctl_dr_runtime_action() {
   local target_vm_id target_external_ref checkpoint_lease_path test_sequence persisted_artifact_spec="" persisted_authority_spec=""
   local release_authority_side="" release_authority_generation="" release_resource_disposition="RETAIN_OPERATIONAL_VM"
   local remote_source_transition=0 operation_run="" operation_profile=""
-  local nutanix_control=0 canonical_profile worker_projection_path
+  local nutanix_control=0 operation_only=0 canonical_profile worker_projection_path
 
   ftctl_dr_runtime_require_plan "${plan}" || return 2
   ftctl_dr_runtime_require_run "${run}" || return 2
@@ -6240,8 +6250,18 @@ ftctl_dr_runtime_action() {
       operation_profile="$(ftctl_dr_runtime_run_path "${plan}" "${run}").profile.json"
       ;;
   esac
+  case "${action}" in
+    dr-test-failover|dr-test-prepare|dr-test-cleanup|dr-test-artifact-cleanup)
+      if [[ -s "${profile_file}" ]] && jq -e '.direction == "NUTANIX_TO_KVM"
+          and .request.schedulerTransitionScope == "TARGET_CHECKPOINT"' "${profile_file}" >/dev/null; then
+        operation_only=1
+        operation_run="${run}"
+        operation_profile="$(ftctl_dr_runtime_run_path "${plan}" "${run}").profile.json"
+      fi
+      ;;
+  esac
   if [[ -n "${profile_file}" && "${nutanix_control}" != 1 ]]; then
-    ftctl_dr_runtime_save_profile "${plan}" "${profile_file}" "${operation_run}" || {
+    ftctl_dr_runtime_save_profile "${plan}" "${profile_file}" "${operation_run}" "${operation_only}" || {
       [[ "${json}" == "1" ]] && ftctl_dr_runtime_emit_error_json "${action}" "${plan}" "${run}" "profile_invalid" "profile JSON is missing or invalid" 2
       return 2
     }
@@ -6277,7 +6297,7 @@ ftctl_dr_runtime_action() {
   status_path="$(ftctl_dr_runtime_status_path "${plan}")"
   worker_projection_path="${status_path}"
   [[ "${nutanix_control}" != 1 ]] || worker_projection_path=""
-  if ftctl_dr_runtime_remote_source_transition "$(ftctl_dr_runtime_profile_path "${plan}")"; then
+  if [[ "${operation_only}" == 1 ]] || ftctl_dr_runtime_remote_source_transition "${canonical_profile}"; then
     remote_source_transition=1
   fi
   if [[ "${action}" == "dr-release" ]]; then
@@ -6395,7 +6415,7 @@ ftctl_dr_runtime_action() {
       chmod 0644 "${worker_projection_path}" 2>/dev/null || true
     fi
     command -v ftctl_lock_release >/dev/null 2>&1 && ftctl_lock_release || true
-    ftctl_dr_runtime_start_background_worker "${action}" "${plan}" "${run}" "${role}" "${mode}" "${restore_point}" "${force}" "${dry_run}" "${persisted_artifact_spec}" "${persisted_authority_spec}" "${nutanix_control}"
+    ftctl_dr_runtime_start_background_worker "${action}" "${plan}" "${run}" "${role}" "${mode}" "${restore_point}" "${force}" "${dry_run}" "${persisted_artifact_spec}" "${persisted_authority_spec}" "${nutanix_control}" "$([[ "${operation_only}" != 1 ]] || printf %s "${operation_profile}")"
     ftctl_log_event "dr-runtime" "dr.action.accepted" "ok" "" "" \
       "plan=${plan} run=${run} action=${action} role=${role:-} mode=${mode:-} restore_point=${restore_point:-} force=${force} dry_run=${dry_run} wait=${wait_value:-} delegated=1"
     if [[ "${json}" == "1" ]]; then
@@ -6618,7 +6638,7 @@ ftctl_dr_runtime_action() {
         [[ "${json}" == "1" ]] && ftctl_dr_runtime_emit_state_json "${action}" "error" "${plan}" "${run}" "${run_path}" "0"
         return "${rc}"
       fi
-      ftctl_dr_runtime_cleanup_test_session "${plan}" "${run}" "${run_path}" "${status_path}" || rc=$?
+      ftctl_dr_runtime_cleanup_test_session "${plan}" "${run}" "${run_path}" "${status_path}" "${operation_profile}" || rc=$?
       if [[ "${rc}" != "0" ]]; then
         error_code="$(ftctl_dr_runtime_state_get_from_path "${run_path}" "error_code")"
         [[ -n "${error_code}" ]] || error_code="DR_TEST_CLEANUP_FAILED"
@@ -8668,7 +8688,7 @@ ftctl_dr_runtime_capabilities() {
   )
   local first="1" command nutanix_feature=""
   if declare -F ftctl_dr_nutanix_data_plane_available >/dev/null && ftctl_dr_nutanix_data_plane_available; then
-    nutanix_feature=',"dr-nutanix-snapshot-nfs-full-seed-v1","dr-nutanix-checkpoint-floor-v1","dr-nutanix-changed-regions-v1"'
+    nutanix_feature=',"dr-nutanix-snapshot-nfs-full-seed-v1","dr-nutanix-checkpoint-floor-v1","dr-nutanix-changed-regions-v1","dr-nutanix-target-test-v1"'
   fi
 
   authority_contracts_json="$(python3 - "${FTCTL_DR_REPROTECT_AUTHORITY_CONTRACT_VERSIONS}" <<'PY'
