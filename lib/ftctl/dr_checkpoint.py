@@ -168,7 +168,7 @@ class Backend:
         atomic_json(paths[0].parent / "checkpoint-set.json", manifest)
 
 
-def publish(request, directory, backend=None):
+def publish(request, directory, backend=None, *, nutanix_baseline=None):
     contract = identity(request)
     backend = backend or Backend()
     directory = Path(directory)
@@ -183,6 +183,10 @@ def publish(request, directory, backend=None):
             if store.record(store.gc_key(contract["checkpointRef"])):
                 raise CheckpointError("DR_CHECKPOINT_EXPIRED")
         result = backend.shared_manifest(contract)
+        promote_baseline = False
+        if nutanix_baseline is not None:
+            from dr_nutanix_baseline import confirm_for_publication
+            promote_baseline = confirm_for_publication(store, contract, nutanix_baseline, result)
         if result is not None:
             proof = dict(result)
             supplied = proof.pop("manifestSha256", None)
@@ -194,6 +198,11 @@ def publish(request, directory, backend=None):
                 raise CheckpointError("DR_CHECKPOINT_ARTIFACT_MISSING: incomplete committed set")
             for record in result["records"]:
                 backend.verify(contract, record)
+            if nutanix_baseline is not None and result.get("nutanixBaseline") != nutanix_baseline:
+                raise CheckpointError("DR_NUTANIX_BASELINE_IDENTITY_MISMATCH")
+            if promote_baseline:
+                from dr_nutanix_baseline import commit_baseline
+                commit_baseline(store, nutanix_baseline, result)
             return result
         records = []
         for disk in contract["disks"]:
@@ -202,8 +211,13 @@ def publish(request, directory, backend=None):
             backend.verify(contract, record)
         backend.publish_file_set(contract, records)
         result = {"state": "COMMITTED", "createdEpoch": time.time(), "contract": contract, "contractSha256": digest(contract), "records": records}
+        if nutanix_baseline is not None:
+            result["nutanixBaseline"] = nutanix_baseline
         result["manifestSha256"] = digest(result)
         backend.shared_manifest(contract, result)
+        if promote_baseline:
+            from dr_nutanix_baseline import commit_baseline
+            commit_baseline(store, nutanix_baseline, result)
         atomic_json(manifest, result)
         # ACK loss after either rename is harmless: lookup uses immutable identity,
         # not this convenience pointer. Never use latest alone to authorize boot.
@@ -310,9 +324,12 @@ def main():
     args = parser.parse_args()
     try:
         request = json.loads(Path(args.request).read_text())
-        if not args.restore:
-            request = request.get("request", request)
-        print(json.dumps((restore if args.restore else publish)(request, args.directory), separators=(",", ":")))
+        if args.restore:
+            result = restore(request, args.directory)
+        else:
+            result = publish(request.get("request", request), args.directory,
+                             nutanix_baseline=request.get("nutanixBaseline"))
+        print(json.dumps(result, separators=(",", ":")))
     except (CheckpointError, qcow.CheckpointError, OSError, ValueError, KeyError) as exc:
         print(json.dumps({"errorCode": "DR_CHECKPOINT_PUBLICATION_FAILED", "errorMessage": str(exc)}))
         raise SystemExit(1)

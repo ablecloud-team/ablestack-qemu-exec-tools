@@ -1802,10 +1802,10 @@ ftctl_dr_scheduler_cycle_type() {
     fi
   elif [[ "${source_provider}" == "NUTANIX" && "${target_provider}" == "ABLESTACK" ]]; then
     latest_completed_sequence="$(ftctl_dr_runtime_state_get_from_path "${state_path}" "latest_completed_checkpoint_sequence" 2>/dev/null || true)"
-    if [[ ! "${latest_completed_sequence}" =~ ^[1-9][0-9]*$ ]]; then
+    if [[ ! "${latest_completed_sequence}" =~ ^[1-9][0-9]*$ && "${sequence}" == 1 ]]; then
       printf 'full-seed\n'
     else
-      printf 'full-reseed\n'
+      printf 'incremental\n'
     fi
   elif [[ "${source_provider}" == "ABLESTACK" && "${target_provider}" == "ABLESTACK" ]]; then
     latest_completed_sequence="$(ftctl_dr_runtime_state_get_from_path "${state_path}" "latest_completed_checkpoint_sequence" 2>/dev/null || true)"
@@ -2620,6 +2620,7 @@ ftctl_dr_scheduler_worker() {
         133) error_code="DR_NUTANIX_SOURCE_NFS_UNAVAILABLE" ;;
         134) error_code="DR_NUTANIX_TARGET_TRANSFER_FAILED" ;;
         135) error_code="DR_NUTANIX_SYNC_MODE_UNAVAILABLE" ;;
+        136) error_code="DR_NUTANIX_CHANGED_REGIONS_UNVERIFIED" ;;
         65) error_code="DR_VMWARE_MOVER_UNAVAILABLE" ;;
         68) error_code="DR_VMWARE_MOVER_FAILED" ;;
         69) error_code="DR_VMWARE_NBDKIT_FAILED" ;;
@@ -2861,6 +2862,15 @@ ftctl_dr_scheduler_worker() {
     cycle_completed_epoch="$(date +%s)"
     cycle_wall_duration_seconds=$((cycle_completed_epoch - cycle_started_epoch))
     (( cycle_wall_duration_seconds < 0 )) && cycle_wall_duration_seconds=0
+    if [[ "${driver}" == NUTANIX_SNAPSHOT_NFS ]]; then
+      if [[ "${effective_mode}" == FULL_RESEED ]]; then
+        cycle_type=full-reseed
+      fi
+      if ! ftctl_dr_nutanix_cleanup_previous_baseline "${plan}" "${cycle_run}" "${profile_file}" "${checkpoint_path}"; then
+        ftctl_log_event dr-runtime dr.nutanix.cleanup warn "" "" \
+          "plan=${plan} run=${cycle_run} sequence=${sequence} reason=previous_baseline_cleanup_pending"
+      fi
+    fi
     ftctl_dr_scheduler_append_restore_point "${restore_points_path}" "${plan}" "${cycle_run}" "${sequence}" "${cycle_type}" "${driver}" "${manifest_path}" "${checkpoint_path}" "${cycle_wall_duration_seconds}" || return $?
     if ftctl_dr_checkpoint_enabled "${profile_file}"; then
       rm -f "${checkpoint_pending_path}"
