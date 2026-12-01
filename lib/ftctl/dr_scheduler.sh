@@ -2041,6 +2041,12 @@ ftctl_dr_scheduler_worker() {
   max_cycles="$(ftctl_dr_scheduler_max_cycles "${profile_file}")"
   source_provider="$(ftctl_dr_scheduler_profile_provider "${profile_file}" source)"
   target_provider="$(ftctl_dr_scheduler_profile_provider "${profile_file}" target)"
+  if [[ "${source_provider}" == "NUTANIX" && "${target_provider}" == "ABLESTACK" ]]; then
+    # Local scheduler and restore-point files do not follow the Plan to a new host.
+    local checkpoint_floor
+    checkpoint_floor="$(ftctl_dr_scheduler_profile_int "${profile_file}" request.checkpointSequenceFloor 0)"
+    (( sequence >= checkpoint_floor )) || sequence="${checkpoint_floor}"
+  fi
   driver="$(ftctl_dr_scheduler_driver_name "${source_provider}" "${target_provider}")"
   bandwidth_limit_mbps="$(ftctl_dr_scheduler_profile_int "${profile_file}" "policy.bandwidthLimitMbps" "0")"
   [[ "${bandwidth_limit_mbps}" =~ ^[0-9]+$ ]] || bandwidth_limit_mbps=0

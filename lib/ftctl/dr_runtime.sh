@@ -8620,7 +8620,7 @@ ftctl_dr_runtime_capabilities() {
   )
   local first="1" command nutanix_feature=""
   if declare -F ftctl_dr_nutanix_data_plane_available >/dev/null && ftctl_dr_nutanix_data_plane_available; then
-    nutanix_feature=',"dr-nutanix-snapshot-nfs-full-seed-v1"'
+    nutanix_feature=',"dr-nutanix-snapshot-nfs-full-seed-v1","dr-nutanix-checkpoint-floor-v1"'
   fi
 
   authority_contracts_json="$(python3 - "${FTCTL_DR_REPROTECT_AUTHORITY_CONTRACT_VERSIONS}" <<'PY'
