@@ -88,6 +88,7 @@ source "${LIB_BASE}/ftctl/failover.sh"
 source "${LIB_BASE}/ftctl/events.sh"
 # shellcheck source=/dev/null
 source "${LIB_BASE}/ftctl/dr_ablestack.sh"
+source "${LIB_BASE}/ftctl/dr_nutanix.sh"
 # shellcheck source=/dev/null
 source "${LIB_BASE}/ftctl/dr_vmware.sh"
 # shellcheck source=/dev/null
@@ -334,6 +335,7 @@ selftest_run_lint() {
     "lib/ftctl/failover.sh"
     "lib/ftctl/events.sh"
     "lib/ftctl/dr_ablestack.sh"
+    "lib/ftctl/dr_nutanix.sh"
     "lib/ftctl/dr_kvm_vmware.sh"
     "lib/ftctl/dr_kvm_vmware_mover.sh"
     "lib/ftctl/dr_vmware.sh"

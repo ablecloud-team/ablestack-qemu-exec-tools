@@ -1779,6 +1779,8 @@ ftctl_dr_scheduler_driver_name() {
     printf 'ABLESTACK\n'
   elif [[ "${source_provider}" == "ABLESTACK" && "${target_provider}" == "VMWARE" ]]; then
     printf 'KVM_VDDK_WRITER\n'
+  elif [[ "${source_provider}" == "NUTANIX" && "${target_provider}" == "ABLESTACK" ]]; then
+    printf 'NUTANIX_SNAPSHOT_NFS\n'
   elif [[ "${source_provider}" == "VMWARE" && "${target_provider}" == "ABLESTACK" ]]; then
     printf 'VMWARE_CBT_READER\n'
   elif [[ "${source_provider}" == "VMWARE" && "${target_provider}" == "VMWARE" ]]; then
@@ -1872,6 +1874,8 @@ ftctl_dr_scheduler_run_cycle() {
     output="$(ftctl_dr_ablestack_replication_cycle "${plan}" "${run}" "${profile_file}" "${sequence}" "${cycle_type}")" || rc=$?
   elif [[ "${source_provider}" == "ABLESTACK" && "${target_provider}" == "VMWARE" ]]; then
     output="$(ftctl_dr_kvm_vmware_replication_cycle "${plan}" "${run}" "${profile_file}" "${sequence}" "${cycle_type}")" || rc=$?
+  elif [[ "${source_provider}" == "NUTANIX" && "${target_provider}" == "ABLESTACK" ]]; then
+    output="$(ftctl_dr_nutanix_replication_cycle "${plan}" "${run}" "${profile_file}" "${sequence}" "${cycle_type}")" || rc=$?
   elif [[ "${source_provider}" == "VMWARE" ]]; then
     output="$(ftctl_dr_vmware_replication_cycle "${plan}" "${run}" "${profile_file}" "${sequence}" "${cycle_type}")" || rc=$?
   else
@@ -2591,6 +2595,12 @@ ftctl_dr_scheduler_worker() {
         rc=90
       fi
       case "${rc}" in
+        130) error_code="DR_NUTANIX_DATA_PLANE_UNAVAILABLE" ;;
+        131) error_code="DR_NUTANIX_PRISM_SOURCE_UNAVAILABLE" ;;
+        132) error_code="DR_NUTANIX_DISK_MAPPING_INVALID" ;;
+        133) error_code="DR_NUTANIX_SOURCE_NFS_UNAVAILABLE" ;;
+        134) error_code="DR_NUTANIX_TARGET_TRANSFER_FAILED" ;;
+        135) error_code="DR_NUTANIX_SYNC_MODE_UNAVAILABLE" ;;
         65) error_code="DR_VMWARE_MOVER_UNAVAILABLE" ;;
         68) error_code="DR_VMWARE_MOVER_FAILED" ;;
         69) error_code="DR_VMWARE_NBDKIT_FAILED" ;;
