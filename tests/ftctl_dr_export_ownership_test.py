@@ -125,6 +125,20 @@ class OwnershipTest(unittest.TestCase):
                 module.serve(root, "FORWARD", "vda", str(disk), "3", "qemu-nbd", "argument")
             launch.assert_called_once()
 
+    def test_whole_plan_release_drains_reverse_scope_without_allowing_starts(self):
+        self.scoped(3, "START", scope="scoped")
+        root = self.root / "scoped"
+        request = {"exportGeneration": 4, "actionIntent": "RELEASE", "releaseExportAuthorityScope": "scoped"}
+        self.profile.write_text(json.dumps({"request": request}))
+        with self.assertRaises(ValueError):
+            module.gate(root, "START", self.profile)
+        self.assertEqual(4, module.gate(root, "STOP", self.profile))
+        self.assertEqual("REVERSE", module.acknowledgment(root)["exportDirection"])
+        request["releaseExportAuthorityScope"] = "another-plan"
+        self.profile.write_text(json.dumps({"request": request}))
+        with self.assertRaises(ValueError):
+            module.gate(root, "STOP", self.profile)
+
     def test_corrupt_tombstone_fails_closed(self):
         self.gate("old", 2, "STOP")
         (self.root / "old/ownership.json").write_text("broken")

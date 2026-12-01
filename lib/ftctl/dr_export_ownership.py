@@ -23,6 +23,15 @@ def gate(root, operation, profile):
     direction = request.get("exportDirection")
     if scope is not None and (not isinstance(scope, str) or not scope or direction not in ("FORWARD", "REVERSE")):
         raise ValueError("DR_EXPORT_INVALID_SCOPE")
+    release_scope = request.get("releaseExportAuthorityScope")
+    if release_scope is not None:
+        if (operation != "STOP" or request.get("actionIntent") != "RELEASE" or scope is not None
+                or release_scope != Path(root).name or current.get("scope") not in (None, release_scope)):
+            raise ValueError("DR_EXPORT_SCOPE_MISMATCH")
+        # A Plan release drains both directions even when both sites use this
+        # worker. Keep any existing reverse scope in the stopped receipt.
+        scope = current.get("scope")
+        direction = current.get("direction")
     if current.get("scope") and scope != current["scope"] and generation is not None:
         raise ValueError("DR_EXPORT_SCOPE_MISMATCH")
     if generation == previous and scope and (scope != current.get("scope") or direction != current.get("direction")):
