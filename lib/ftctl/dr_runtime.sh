@@ -6217,16 +6217,27 @@ ftctl_dr_runtime_action() {
   if ftctl_dr_runtime_remote_source_transition "$(ftctl_dr_runtime_profile_path "${plan}")"; then
     remote_source_transition=1
   fi
-  if [[ "${action}" == "dr-release" && -f "${status_path}" ]]; then
+  if [[ "${action}" == "dr-release" ]]; then
+    local release_profile request_side
+    release_profile="$(ftctl_dr_runtime_profile_path "${plan}")"
     release_authority_side="$(ftctl_dr_runtime_state_get_from_path "${status_path}" "active_side")"
     release_authority_generation="$(ftctl_dr_runtime_state_get_from_path "${status_path}" "cloud_authority_generation")"
-    if [[ -n "${profile_file}" && -f "${profile_file}" ]]; then
-      release_resource_disposition="$(jq -r '.request.resourceDisposition // "RETAIN_OPERATIONAL_VM"' "${profile_file}" 2>/dev/null || printf 'RETAIN_OPERATIONAL_VM')"
-    elif [[ -f "$(ftctl_dr_runtime_profile_path "${plan}")" ]]; then
-      release_resource_disposition="$(jq -r '.request.resourceDisposition // "RETAIN_OPERATIONAL_VM"' "$(ftctl_dr_runtime_profile_path "${plan}")" 2>/dev/null || printf 'RETAIN_OPERATIONAL_VM')"
+    if [[ -f "${release_profile}" ]]; then
+      release_resource_disposition="$(jq -r '.request.resourceDisposition // "RETAIN_OPERATIONAL_VM"' "${release_profile}")" || return 2
+      request_side="$(jq -r '.request.releaseAuthoritySide // empty' "${release_profile}")" || return 2
+      case "${request_side}" in
+        SOURCE|TARGET) release_authority_side="${request_side}" ;;
+        "") ;;
+        *) return 2 ;;
+      esac
     fi
   fi
   ftctl_dr_runtime_write_state "${run_path}" "${plan}" "${run}" "${action}" "${state}" "${step}" "${progress}" "${external_ref}" ""
+  if [[ "${action}" == "dr-release" ]]; then
+    # The delegated worker reads the same authority from the pending status.
+    ftctl_dr_runtime_path_set "${run_path}" \
+      "active_side=${release_authority_side}" "cloud_authority_generation=${release_authority_generation}" || return $?
+  fi
   case "${action}" in
     dr-sync-pause|dr-sync-resume)
       ftctl_dr_runtime_inherit_resume_checkpoint "${plan}" "${run_path}" "${status_path}" || return $? ;;
