@@ -2140,6 +2140,7 @@ ftctl_dr_scheduler_worker() {
         "step=scheduler-stopped" \
         "progress=100" \
         "scheduler_state=STOPPED" \
+        "scheduler_desired_state=STOPPED" \
         "scheduler_health=STOPPED" \
         "replication_activity=STOPPED" \
         "control_generation=${control_generation}" \
@@ -2158,6 +2159,7 @@ ftctl_dr_scheduler_worker() {
         "state=PAUSED" \
         "step=sync-paused" \
         "scheduler_state=PAUSED" \
+        "scheduler_desired_state=PAUSED" \
         "scheduler_health=HEALTHY" \
         "replication_activity=PAUSED" \
         "protection_state=PAUSED" \
@@ -2174,6 +2176,7 @@ ftctl_dr_scheduler_worker() {
       "${session}" "${lease_epoch}" "${worker_process_pid}" "${start_ticks}"
     ftctl_dr_scheduler_update_state "${state_path}" "${status_path}" \
       "scheduler_state=RUNNING" \
+      "scheduler_desired_state=RUNNING" \
       "scheduler_health=HEALTHY" \
       "replication_activity=IDLE" \
       "protection_state=$([[ "${sequence}" -gt 0 ]] && printf READY || printf SYNCING)" \
