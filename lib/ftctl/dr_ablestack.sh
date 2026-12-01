@@ -924,19 +924,44 @@ ftctl_dr_ablestack_target_export_lock_path() {
   printf '%s/.transition.lock\n' "$(ftctl_dr_ablestack_export_persist_dir "${plan}")"
 }
 
+ftctl_dr_ablestack_check_cycle_write() {
+  [[ -n "${dr_write_plan:-}" ]] || return 0
+  ftctl_dr_scheduler_write_fence "$1"
+}
+
+ftctl_dr_ablestack_backing_receipt() {
+  python3 "${BASH_SOURCE[0]%/*}/dr_export_ownership.py" backing "$@"
+}
+
 ftctl_dr_ablestack_target_export_start() (
-  local plan="${1-}" lock_path
+  local plan="${1-}" run="${2-}" lock_path rc=0 error_code
   lock_path="$(ftctl_dr_ablestack_target_export_lock_path "${plan}")"
   ftctl_ensure_dir "$(dirname "${lock_path}")" "0750"
-  exec 203>"${lock_path}"
-  flock -w "${FTCTL_DR_TARGET_EXPORT_LOCK_TIMEOUT_SEC:-30}" 203 || return 93
-  ftctl_dr_ablestack_target_export_start_unlocked "$@"
+  exec 204>"${lock_path}"
+  flock -x 204 || return 93
+  ftctl_dr_ablestack_target_export_start_unlocked "$@" || rc=$?
+  if [[ "${rc}" == "119" || "${rc}" == "120" ]]; then
+    if [[ "${rc}" == "119" ]]; then
+      ftctl_dr_ablestack_export_persist_intent "${plan}" "${run}" "RUNNING" "" "" "BLOCKED" || true
+    fi
+    error_code="$(ftctl_dr_ablestack_error_code_for_rc "${rc}")"
+    ftctl_log_event "dr-runtime" "dr.ablestack.target_export" "fail" "" "${error_code}" \
+      "plan=${plan} run=${run}"
+    if [[ "${4-0}" == "1" ]]; then
+      jq -nc --arg plan "${plan}" --arg run "${run}" --arg code "${error_code}" \
+        '{command:"dr-target-export-start",planUuid:$plan,runUuid:$run,result:"error",accepted:false,
+          state:"ERROR",step:"target-export-fenced",error_code:$code,storage_mutated:false,retryable:false}'
+    fi
+  fi
+  return "${rc}"
 )
 
 ftctl_dr_ablestack_target_export_start_unlocked() {
   local plan="${1-}" run="${2-}" profile_file="${3-}" json="${4-0}"
   local disk_map manifest host count disk_json device target_path target_type size_bytes target_format spec uri target_backend
   local port name pid_file current_pid unit_name out="" err="" rc=0 records ready reverse_requested reverse_profile
+  local lane="FORWARD" expected fingerprint persisted_manifest
+  local ownership_helper="${BASH_SOURCE[0]%/*}/dr_export_ownership.py" persist_dir backend_rc
   [[ -n "${plan}" && -n "${run}" ]] || return 2
   ftctl_dr_ablestack_target_export_resolve_profile "${plan}" "${profile_file}" profile_file || return $?
   if ! jq -e '.mapping.disks | length > 0' "${profile_file}" >/dev/null 2>&1; then
@@ -949,6 +974,11 @@ ftctl_dr_ablestack_target_export_start_unlocked() {
     fi
   fi
   local export_generation ownership_profile_file="${profile_file}"
+  persist_dir="$(ftctl_dr_ablestack_export_persist_dir "${plan}")"
+  persisted_manifest="$(ftctl_dr_ablestack_export_persist_manifest_path "${plan}")"
+  if [[ -f "$(ftctl_dr_runtime_release_tombstone_path "${plan}")" ]]; then
+    return 120
+  fi
   export_generation="$(python3 "${BASH_SOURCE[0]%/*}/dr_export_ownership.py" \
     "$(ftctl_dr_ablestack_export_persist_dir "${plan}")" START "${profile_file}")" || return $?
   ftctl_dr_ablestack_export_persist_intent "${plan}" "${run}" "RUNNING" "${profile_file}" "" "STARTING" || return $?
@@ -957,6 +987,7 @@ ftctl_dr_ablestack_target_export_start_unlocked() {
     reverse_profile="$(ftctl_dr_ablestack_checkpoint_dir "${plan}")/target-export-reverse-$(ftctl_dr_runtime_key "${run}").json"
     ftctl_dr_runtime_build_reverse_profile "${plan}" "${run}" "${profile_file}" "${reverse_profile}" "failback-target-export" || return $?
     profile_file="${reverse_profile}"
+    lane="REVERSE"
   fi
   disk_map="$(ftctl_dr_ablestack_disk_map_path "${plan}")"
   ftctl_dr_ablestack_canonicalize_profile "${profile_file}" "${disk_map}" || return $?
@@ -980,10 +1011,6 @@ ftctl_dr_ablestack_target_export_start_unlocked() {
     fi
     case "${target_type}:${target_format}" in
       rbd:raw|rbd:)
-        if ! ftctl_dr_ablestack_prepare_rbd_target "${target_path}" "${size_bytes}"; then
-          ftctl_dr_ablestack_target_export_abort "${records}" "${manifest}"
-          return 34
-        fi
         if ! ftctl_dr_ablestack_rbd_spec_from_path "${target_path}" spec; then
           ftctl_dr_ablestack_target_export_abort "${records}" "${manifest}"
           return 35
@@ -991,23 +1018,49 @@ ftctl_dr_ablestack_target_export_start_unlocked() {
         target_format="raw"
         target_backend="rbd:${spec}"
         ;;
-      file:qcow2)
-        if ! ftctl_dr_ablestack_prepare_file_target "${target_path}" "${target_format}" "${size_bytes}"; then
-          ftctl_dr_ablestack_target_export_abort "${records}" "${manifest}"
-          return 34
-        fi
-        target_backend="${target_path}"
-        ;;
+      file:qcow2) target_backend="${target_path}" ;;
       *)
         ftctl_dr_ablestack_target_export_abort "${records}" "${manifest}"
         return 32
         ;;
     esac
-    name="dr-${plan//[^A-Za-z0-9]/}-${device//[^A-Za-z0-9]/}"
     pid_file="/run/ablestack-vm-ftctl/nbd-${plan//[^A-Za-z0-9]/}-${device//[^A-Za-z0-9]/}.pid"
     unit_name="$(ftctl_dr_ablestack_target_export_unit_name "${plan}" "${device}")"
+    expected="$(jq -r --arg device "${device}" '.request.exportBackingReceipts[$device] // empty' "${ownership_profile_file}")" || return 93
+    backend_rc=0
+    ftctl_dr_ablestack_backing_receipt "${persist_dir}" "${lane}" "${device}" "${target_backend}" check "${expected}" >/dev/null || backend_rc=$?
+    if [[ "${backend_rc}" != "0" ]]; then
+      ftctl_dr_ablestack_target_export_stop_item "$(jq -nc --arg p "${pid_file}" --arg u "${unit_name}" '{pidFile:$p,unitName:$u}')" || true
+      ftctl_dr_ablestack_target_export_abort "${records}" "${manifest}"
+      return "${backend_rc}"
+    fi
+    if ! ftctl_dr_ablestack_prepare_target "${target_path}" "${target_format}" "${size_bytes}" "${target_type}"; then
+      ftctl_dr_ablestack_target_export_abort "${records}" "${manifest}"
+      return 34
+    fi
+    backend_rc=0
+    fingerprint="$(ftctl_dr_ablestack_backing_receipt "${persist_dir}" "${lane}" "${device}" "${target_backend}" claim "${expected}")" || backend_rc=$?
+    if [[ "${backend_rc}" != "0" ]]; then
+      ftctl_dr_ablestack_target_export_abort "${records}" "${manifest}"
+      return "${backend_rc}"
+    fi
+    name="dr-${plan//[^A-Za-z0-9]/}-${device//[^A-Za-z0-9]/}"
     current_pid="$(cat "${pid_file}" 2>/dev/null || true)"
+    if [[ "${export_generation}" -gt 0 ]]; then
+      # Preserve the old endpoint until Cloud performs the next fenced STOP/START.
+      if [[ ! -s "${persisted_manifest}" ]] || \
+         ! jq -e --arg device "${device}" --arg name "${name}" --arg run "${run}" --argjson generation "${export_generation}" \
+           '((.exportGeneration == null and .runUuid == $run) or .exportGeneration == $generation)
+            and any(.exports[]; .device == $device and .name == $name)' \
+           "${persisted_manifest}" >/dev/null; then
+        name+="-g${export_generation}"
+      fi
+    fi
     if [[ "${current_pid}" =~ ^[0-9]+$ ]] && kill -0 "${current_pid}" 2>/dev/null; then
+      python3 "${ownership_helper}" listener "${current_pid}" "${pid_file}" "${name}" "${target_backend}" || {
+        ftctl_dr_ablestack_target_export_abort "${records}" "${manifest}"
+        return 119
+      }
       port="$(ss -lntp 2>/dev/null | awk -v pid="${current_pid}" '$0 ~ ("pid=" pid ",") {split($4,a,":"); print a[length(a)]; exit}')"
       if [[ ! "${port}" =~ ^[0-9]+$ ]]; then
         ftctl_dr_ablestack_target_export_abort "${records}" "${manifest}"
@@ -1026,14 +1079,17 @@ ftctl_dr_ablestack_target_export_start_unlocked() {
         ftctl_cmd_run "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC:-30}" out err rc -- \
           systemd-run --quiet --collect --unit "${unit_name}" \
           --property=Restart=on-failure --property=RestartSec=2s --property=TimeoutStopSec=15s \
+          --property=RestartPreventExitStatus=119 \
+          python3 "${ownership_helper}" serve "${persist_dir}" "${lane}" "${device}" "${target_backend}" "${export_generation}" \
           qemu-nbd --persistent --shared=8 --cache=none --aio=io_uring \
           --bind "${host}" --port "${port}" --export-name "${name}" --format "${target_format:-raw}" \
-          --pid-file "${pid_file}" "${target_backend}" || true
+          --pid-file "${pid_file}" "${target_backend}" 204>&- || true
       else
         ftctl_cmd_run "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC:-30}" out err rc -- \
+          python3 "${ownership_helper}" serve "${persist_dir}" "${lane}" "${device}" "${target_backend}" "${export_generation}" \
           qemu-nbd --fork --persistent --shared=8 --cache=none --aio=io_uring \
           --bind "${host}" --port "${port}" --export-name "${name}" --format "${target_format:-raw}" \
-          --pid-file "${pid_file}" "${target_backend}" || true
+          --pid-file "${pid_file}" "${target_backend}" 204>&- || true
       fi
       if [[ "${rc}" != "0" ]]; then
         printf '%s\n' "${err}" >&2
@@ -1044,7 +1100,8 @@ ftctl_dr_ablestack_target_export_start_unlocked() {
       for _ in $(seq 1 50); do
         current_pid="$(cat "${pid_file}" 2>/dev/null || true)"
         if [[ "${current_pid}" =~ ^[0-9]+$ ]] && kill -0 "${current_pid}" 2>/dev/null \
-          && ftctl_dr_ablestack_target_export_reachable "${host}" "${port}" 1; then
+          && ftctl_dr_ablestack_target_export_reachable "${host}" "${port}" 1 \
+          && python3 "${ownership_helper}" listener "${current_pid}" "${pid_file}" "${name}" "${target_backend}"; then
           ready=1
           break
         fi
@@ -1057,21 +1114,21 @@ ftctl_dr_ablestack_target_export_start_unlocked() {
       fi
     fi
     uri="nbd://${host}:${port}/${name}"
-    python3 - "${records}" "${device}" "${host}" "${port}" "${name}" "${uri}" "${target_path}" "${pid_file}" "${unit_name}" "${target_type}" "${target_format}" <<'PY'
+    python3 - "${records}" "${device}" "${host}" "${port}" "${name}" "${uri}" "${target_path}" "${pid_file}" "${unit_name}" "${target_type}" "${target_format}" "${target_backend}" "${fingerprint}" <<'PY'
 import json,sys
-record = dict(zip(("device","host","port","name","uri","targetPath","pidFile","unitName","targetType","targetFormat"), sys.argv[2:]))
+record = dict(zip(("device","host","port","name","uri","targetPath","pidFile","unitName","targetType","targetFormat","backend","backingFingerprint"), sys.argv[2:]))
 record["port"] = int(record["port"])
 with open(sys.argv[1], "a", encoding="utf-8") as fh:
     fh.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
 PY
   done < <(ftctl_dr_ablestack_disk_rows "${disk_map}")
-  python3 - "${records}" "${manifest}" "${plan}" "${run}" <<'PY'
+  python3 - "${records}" "${manifest}" "${plan}" "${run}" "${export_generation}" <<'PY'
 import json,os,sys
 rows=[]
 with open(sys.argv[1], encoding="utf-8") as fh:
     for line in fh:
         if line.strip(): rows.append(json.loads(line))
-data={"schemaVersion":1,"controlMode":"site-agent","planUuid":sys.argv[3],"runUuid":sys.argv[4],"exports":rows}
+data={"schemaVersion":1,"controlMode":"site-agent","planUuid":sys.argv[3],"runUuid":sys.argv[4],"exportGeneration":int(sys.argv[5]),"exports":rows}
 tmp=sys.argv[2]+".tmp"
 with open(tmp,"w",encoding="utf-8") as fh: json.dump(data,fh,sort_keys=True,separators=(",",":")); fh.write("\n")
 os.replace(tmp,sys.argv[2])
@@ -1530,6 +1587,7 @@ ftctl_dr_ablestack_target_export_reconcile_all() {
   while IFS= read -r intent; do
     desired="$(jq -r '.desiredState // "STOPPED"' "${intent}" 2>/dev/null || printf STOPPED)"
     [[ "${desired}" == "RUNNING" ]] || continue
+    [[ "$(jq -r '.actualState // empty' "${intent}")" != "BLOCKED" ]] || continue
     plan="$(jq -r '.planUuid // empty' "${intent}" 2>/dev/null || true)"
     run="$(jq -r '.runUuid // "target-reconcile"' "${intent}" 2>/dev/null || true)"
     [[ -n "${plan}" ]] || continue
@@ -1539,25 +1597,8 @@ ftctl_dr_ablestack_target_export_reconcile_all() {
       && [[ "$(jq -r '.operation' "$(ftctl_dr_ablestack_export_persist_dir "${plan}")/ownership.json")" == "STOP" ]]; then
       continue
     fi
-    if [[ -f "${manifest}" ]] && python3 - "${manifest}" <<'PY'
-import json, os, signal, socket, sys
-with open(sys.argv[1], encoding="utf-8") as fh:
-    data=json.load(fh)
-items=data.get("exports") or []
-if not items:
-    raise SystemExit(1)
-for item in items:
-    pid_file=str(item.get("pidFile") or "")
-    try:
-        with open(pid_file, encoding="utf-8") as fh:
-            pid=int(fh.read().strip())
-        os.kill(pid, 0)
-        with socket.create_connection((str(item.get("host") or "127.0.0.1"), int(item.get("port"))), timeout=1):
-            pass
-    except Exception:
-        raise SystemExit(1)
-PY
-    then
+    if [[ -f "${manifest}" ]] && python3 "${BASH_SOURCE[0]%/*}/dr_export_ownership.py" \
+      running "$(ftctl_dr_ablestack_export_persist_dir "${plan}")" "${manifest}"; then
       continue
     fi
     rm -f "${manifest}" 2>/dev/null || true
@@ -2279,6 +2320,8 @@ ftctl_dr_ablestack_error_code_for_rc() {
     114) printf 'DR_ABLESTACK_INCREMENTAL_APPLY_FAILED\n' ;;
     115) printf 'DR_QCOW2_OFFLINE_TRANSFER_FAILED\n' ;;
     116) printf 'DR_QCOW2_BASELINE_NOT_DURABLE\n' ;;
+    119) printf 'DR_TARGET_ARTIFACT_CHANGED\n' ;;
+    120) printf 'DR_WORKER_LEASE_LOST\n' ;;
     100) printf 'DR_TARGET_EXPORT_UNAVAILABLE\n' ;;
     *) printf 'DR_ABLESTACK_DRIVER_FAILED\n' ;;
   esac
@@ -2474,7 +2517,7 @@ print(positive if positive is not None else nonnegative if nonnegative is not No
 ftctl_dr_ablestack_prepare_targets() {
   local plan="${1-}" run="${2-}" profile_file="${3-}" disk_map="${4-}" manifest_path="${5-}" checkpoint_path="${6-}"
   local records_path count disk_json device source_path target_path source_format target_format size_bytes source_type target_type resolved_size
-  local source_at remote_transport="0"
+  local source_at remote_transport="0" backend persist_dir
 
   ftctl_dr_ablestack_prepare_cycle_disk_map "${plan}" "${profile_file}" "${disk_map}" || return $?
   if ftctl_dr_ablestack_remote_transport_load "${disk_map}" ||
@@ -2518,11 +2561,17 @@ ftctl_dr_ablestack_prepare_targets() {
         "plan=${plan} run=${run} device=${device} source=${source_path} explicit_size=${size_bytes:-0}"
       return 33
     fi
-    if [[ "${remote_transport}" != "1" ]] &&
-       ! ftctl_dr_ablestack_prepare_target "${target_path}" "${target_format}" "${resolved_size}" "${target_type}"; then
-      ftctl_log_event "dr-runtime" "dr.ablestack.target_prepare" "fail" "" "34" \
-        "plan=${plan} run=${run} device=${device} target=${target_path} target_type=${target_type} size=${resolved_size}"
-      return 34
+    ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
+    if [[ "${remote_transport}" != "1" ]]; then
+      persist_dir="$(ftctl_dr_ablestack_export_persist_dir "${plan}")"
+      ftctl_dr_ablestack_target_uri_for_qemu "${target_path}" backend
+      ftctl_dr_ablestack_backing_receipt "${persist_dir}" LOCAL "${device}" "${backend}" check >/dev/null || return $?
+      if ! ftctl_dr_ablestack_prepare_target "${target_path}" "${target_format}" "${resolved_size}" "${target_type}"; then
+        ftctl_log_event "dr-runtime" "dr.ablestack.target_prepare" "fail" "" "34" \
+          "plan=${plan} run=${run} device=${device} target=${target_path} target_type=${target_type} size=${resolved_size}"
+        return 34
+      fi
+      ftctl_dr_ablestack_backing_receipt "${persist_dir}" LOCAL "${device}" "${backend}" claim >/dev/null || return $?
     fi
     ftctl_dr_ablestack_append_disk_record "${records_path}" "${disk_json}" \
       "${source_format}" "${target_format}" "${resolved_size}" "${source_type}" "${target_type}"
@@ -2616,6 +2665,11 @@ ftctl_dr_ablestack_full_seed_once() {
     out=""
     err=""
     rc=0
+    ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
+    if [[ "${remote_transport}" != "1" && "${site_agent_transport}" != "1" ]]; then
+      ftctl_dr_ablestack_backing_receipt "$(ftctl_dr_ablestack_export_persist_dir "${plan}")" LOCAL \
+        "${device}" "${target_uri}" require >/dev/null || return $?
+    fi
     ftctl_dr_ablestack_transfer_target_format "${target_uri}" "${target_format}" transfer_target_format
     if [[ "${qcow2_transfer_mode}" == "qmp" ]]; then
       backup_result=""
@@ -2651,6 +2705,7 @@ ftctl_dr_ablestack_full_seed_once() {
   if [[ "${source_epoch}" =~ ^[0-9]+$ && "${target_epoch}" =~ ^[0-9]+$ && "${target_epoch}" -ge "${source_epoch}" ]]; then
     rpo="$((target_epoch - source_epoch))"
   fi
+  ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
   ftctl_dr_ablestack_write_manifest "${disk_map}" "${manifest_path}.records.jsonl" "${manifest_path}" "full-seed-complete" || return $?
   ftctl_dr_ablestack_write_checkpoint "${disk_map}" "${manifest_path}" "${checkpoint_path}" "TARGET_READY" \
     "${source_at}" "${target_at}" "${rpo}" "${requested_mode}" "${effective_mode}" false \
@@ -2808,6 +2863,7 @@ ftctl_dr_ablestack_incremental_once() {
     rbd snap create "${source_spec}@${current}" || return $?
     changed_bytes="$(rbd diff --from-snap "${previous}" --format json "${source_spec}@${current}" 2>/dev/null | python3 -c 'import json,sys; print(sum(int(x.get("length",0)) for x in json.load(sys.stdin)))' 2>/dev/null || printf '0')"
     total_changed_bytes="$((total_changed_bytes + changed_bytes))"
+    ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
     ftctl_cmd_run "${FTCTL_DR_FULL_SEED_TIMEOUT_SEC:-3600}" out err rc -- bash -lc \
       "rbd export-diff --from-snap $(printf '%q' "${previous}") $(printf '%q' "${source_spec}@${current}") - | ssh ${ssh_port_args}${identity_args}-o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC:-30} $(printf '%q' "${user}@${ssh_host}") rbd import-diff - $(printf '%q' "${target_spec}")" || true
     if [[ "${rc}" != "0" ]]; then
@@ -2823,6 +2879,7 @@ ftctl_dr_ablestack_incremental_once() {
   done < <(ftctl_dr_ablestack_disk_rows "${disk_map}")
   completed_at="$(ftctl_now_iso8601)"
   effective_mode="$(ftctl_dr_ablestack_incremental_effective_mode "${total_changed_bytes}")"
+  ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
   ftctl_dr_ablestack_write_manifest "${disk_map}" "${manifest_path}.records.jsonl" "${manifest_path}" "incremental-complete" || return $?
   ftctl_dr_ablestack_write_checkpoint "${disk_map}" "${manifest_path}" "${checkpoint_path}" "TARGET_READY" \
     "${started_at}" "${completed_at}" "0" CBT_INCREMENTAL "${effective_mode}" true "${total_changed_bytes}" "" \
@@ -2861,6 +2918,7 @@ ftctl_dr_ablestack_qcow2_incremental_once() {
     disk_index=$((disk_index + 1))
     result=""
     rc=0
+    ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
     if [[ "${transfer_mode}" == "offline-qsd" ]]; then
       ftctl_dr_ablestack_qcow2_offline_push_disk "${plan}" "${run}" "${sequence}" \
         "${disk_map}" "${disk_json}" "$((disk_index - 1))" "${disk_count}" result || rc=$?
@@ -2883,6 +2941,7 @@ ftctl_dr_ablestack_qcow2_incremental_once() {
   fi
   completed_at="$(ftctl_now_iso8601)"
   effective_mode="$(ftctl_dr_ablestack_incremental_effective_mode "${total_changed_bytes}")"
+  ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
   ftctl_dr_ablestack_write_manifest "${disk_map}" "${manifest_path}.records.jsonl" "${manifest_path}" "incremental-complete" || return $?
   ftctl_dr_ablestack_write_checkpoint "${disk_map}" "${manifest_path}" "${checkpoint_path}" "TARGET_READY" \
     "${started_at}" "${completed_at}" "0" CBT_INCREMENTAL "${effective_mode}" true "${total_changed_bytes}" "" \
@@ -2926,12 +2985,15 @@ ftctl_dr_ablestack_site_agent_incremental_once() {
     changed_bytes="$(python3 -c 'import json,sys; print(sum(int(x.get("length",0)) for x in json.load(open(sys.argv[1]))))' "${diff_json}")"
     total_changed_bytes="$((total_changed_bytes + changed_bytes))"
     local apply_rc=0
+    ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
     ftctl_dr_ablestack_apply_incremental_nbd "${source_spec}" "${previous}" "${current}" "${host}" "${port}" "${name}" "${diff_json}" || apply_rc=$?
     if [[ "${apply_rc}" != "0" ]]; then
       rbd snap rm "${source_spec}@${current}" >/dev/null 2>&1 || true
       rm -f "${diff_json}"
-      [[ "${apply_rc}" == "100" ]] && return 100
-      return 114
+      case "${apply_rc}" in
+        100|119|120) return "${apply_rc}" ;;
+        *) return 114 ;;
+      esac
     fi
     rm -f "${diff_json}"
     rbd snap rm "${source_spec}@${previous}" >/dev/null 2>&1 || true
@@ -2942,6 +3004,7 @@ ftctl_dr_ablestack_site_agent_incremental_once() {
   completed_at="$(ftctl_now_iso8601)"
   disk_count="$(ftctl_dr_ablestack_disk_count "${disk_map}")" || return $?
   effective_mode="$(ftctl_dr_ablestack_incremental_effective_mode "${total_changed_bytes}")"
+  ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
   ftctl_dr_ablestack_write_manifest "${disk_map}" "${manifest_path}.records.jsonl" "${manifest_path}" "incremental-complete" || return $?
   ftctl_dr_ablestack_write_checkpoint "${disk_map}" "${manifest_path}" "${checkpoint_path}" "TARGET_READY" \
     "${started_at}" "${completed_at}" "0" CBT_INCREMENTAL "${effective_mode}" true "${total_changed_bytes}" "" \

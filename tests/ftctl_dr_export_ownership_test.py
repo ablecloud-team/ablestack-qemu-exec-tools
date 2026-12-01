@@ -1,5 +1,6 @@
 import importlib.util
 import json
+from unittest.mock import patch
 from pathlib import Path
 import tempfile
 import unittest
@@ -86,6 +87,43 @@ class OwnershipTest(unittest.TestCase):
         for generation in (2, 1, 0, -1, "3", True):
             with self.assertRaises(ValueError):
                 self.gate("old", generation, "START")
+
+    def test_same_name_new_file_is_rejected_after_restart(self):
+        disk = self.root / "disk"
+        disk.write_bytes(b"original")
+        old = module.disk_receipt(self.root, "FORWARD", "vda", str(disk), "claim")
+        self.assertEqual(old, module.disk_receipt(self.root, "FORWARD", "vda", str(disk), "require"))
+        disk.rename(self.root / "retained")
+        disk.write_bytes(b"replacement")
+        for scope in (self.root, self.root / "different-host"):
+            with self.assertRaises(module.BackingChanged):
+                module.disk_receipt(scope, "FORWARD", "vda", str(disk), "check", old)
+        self.assertEqual(b"replacement", disk.read_bytes())
+        self.assertEqual(b"original", (self.root / "retained").read_bytes())
+
+    def test_rbd_id_changes_with_the_same_name(self):
+        path = "rbd:rbd/replica"
+        with patch.object(module.subprocess, "check_output", return_value='{"id":"a","block_name_prefix":"rbd_data.a"}'):
+            receipt = module.disk_receipt(self.root, "FORWARD", "vda", path, "claim")
+        with patch.object(module.subprocess, "check_output", return_value='{"id":"b","block_name_prefix":"rbd_data.b"}'):
+            with self.assertRaises(module.BackingChanged):
+                module.disk_receipt(self.root, "FORWARD", "vda", path, "require")
+            with self.assertRaises(module.BackingChanged):
+                module.disk_receipt(self.root / "other", "FORWARD", "vda", path, "check", receipt)
+
+    def test_process_restart_refuses_superseded_generation(self):
+        root = self.root / "old"
+        disk = self.root / "disk"
+        disk.touch()
+        self.gate("old", 3, "START")
+        module.disk_receipt(root, "FORWARD", "vda", str(disk), "claim")
+        with patch.object(module.os, "execvp") as launch:
+            module.serve(root, "FORWARD", "vda", str(disk), "3", "qemu-nbd", "argument")
+            launch.assert_called_once()
+            self.gate("old", 4, "STOP")
+            with self.assertRaises(module.BackingChanged):
+                module.serve(root, "FORWARD", "vda", str(disk), "3", "qemu-nbd", "argument")
+            launch.assert_called_once()
 
     def test_corrupt_tombstone_fails_closed(self):
         self.gate("old", 2, "STOP")

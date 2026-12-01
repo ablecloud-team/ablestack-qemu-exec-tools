@@ -228,6 +228,7 @@ fi
 # Preserve the pre-reversal request as recovery input. Replaying its generation
 # must not fingerprint a reversed map or reverse the source/target a second time.
 (
+  ftctl_dr_runtime_release_tombstone_path() { printf '%s/%s/release.json\n' "${TMP}" "$1"; }
   original="${TMP}/reverse-owner-request.json"
   jq '.request={exportGeneration:3,exportAuthorityScope:"plan-replay",exportDirection:"REVERSE",reverseTargetExport:true}' "${site_agent_profile}" > "${original}"
   ftctl_dr_runtime_profile_value() { jq -r ".${2} // empty" "$1"; }
