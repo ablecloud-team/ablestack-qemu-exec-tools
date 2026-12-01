@@ -6,3 +6,8 @@
 - Cloud가 FTCTL에 전달하는 기존 profile의 `request.targetCompute`에는 `serviceOfferingId`(UUID), `cpuNumber`, `cpuSpeed`, `memoryMiB`를 넣는다. FTCTL은 해당 Plan/Run의 동일 스냅샷을 게스트 준비 manifest의 `target.compute`에 기록한다. 소스 사양 및 boot hardware와 별개다. 실행 전용 정보는 Plan 매핑과 역방향 재복제의 기본 사양에 반영하지 않는다.
 - 기존 테스트 세션은 동일 Run이 소유한 VM만 다시 사용한다. 신규 테스트 VM과 해당 세션 자원만 변경·정리한다. 정리 후 Plan과 운영 replica 설정을 비교한다.
 - 검증은 두 실행 유형에서 신규·기존 및 고정형·가변형, 작고 큰 사양, 충돌·실패·재시작과 원본 단절을 포함한다. 실제 VM XML의 CPU·메모리, Cloud Run, FTCTL manifest를 대조한다. 기존 DR lifecycle 및 release tombstone도 확인한다.
+
+### Cloud #955 페일백 검증에서 발견한 저장소 경계
+
+- RBD 이미지의 복원점 메타데이터가 커지면 `qemu-img info` JSON을 인자 하나에 넣는 프로브가 Linux 인자 한도를 넘는다. 블록 복사의 크기 조회는 JSON을 표준 입력으로 읽고 기존 크기 검증을 유지한다.
+- GFS2 복원점의 복제 완료본을 대상 경로에 rename하면 관리 export가 기록한 inode가 바뀐다. 전체 디스크 검증 및 writer 차단 후 열린 대상 파일을 제자리에서 복원하고 fsync한다. 중단된 복원은 저널과 동일한 불변 복원점으로 재시도한다. 기존 물리 identity 비교를 유지하며, 이전 버전에서 이미 교체된 backing은 자동 승인하지 않는다.

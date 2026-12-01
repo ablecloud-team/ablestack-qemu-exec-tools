@@ -14,6 +14,7 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -210,6 +211,29 @@ def publish(request, directory, backend=None):
         return result
 
 
+def restore_file_backing(record):
+    target = Path(record["canonicalLocator"][5:])
+    # The writer fence protects the contents and the open descriptor protects
+    # the backing identity recorded by the managed export.
+    fd = os.open(target, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise CheckpointError("DR_CHECKPOINT_DISK_INVALID: restore target is not a regular file")
+        result = subprocess.run(
+            ["cp", "--reflink=auto", "--sparse=always", "--no-target-directory",
+             "--", record["checkpointPath"], f"/proc/self/fd/{fd}"],
+            pass_fds=(fd,), capture_output=True, text=True, check=False)
+        if result.returncode:
+            raise CheckpointError(result.stderr.strip() or "checkpoint file copy failed")
+        os.fsync(fd)
+        after = target.lstat()
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            raise CheckpointError("DR_CHECKPOINT_IDENTITY_MISMATCH: restore target changed")
+    finally:
+        os.close(fd)
+
+
 def restore(request, directory, backend=None):
     """Target-only restore. The caller must fence/drain all target writers first."""
     contract = identity(request)
@@ -246,12 +270,7 @@ def restore(request, directory, backend=None):
             if record["provider"] == "RBD":
                 command("rbd", "snap", "rollback", record["snapshot"])
             else:
-                target = Path(record["canonicalLocator"][5:])
-                temporary = target.with_name("." + target.name + ".dr-restore")
-                command("cp", "--reflink=auto", "--sparse=always", "--", record["checkpointPath"], str(temporary))
-                qcow.fsync_path(temporary)
-                os.replace(temporary, target)
-                qcow.fsync_path(target.parent)
+                restore_file_backing(record)
             completed.append(record["device"])
             atomic_json(journal, {"checkpointRef": contract["checkpointRef"], "completed": completed})
         journal.unlink()

@@ -664,4 +664,20 @@ awk '/^ftctl_dr_ablestack_site_agent_incremental_once\(\)/ { inside=1 }
   [[ "${rc}" == "97" && -e "${TMP}/source-disconnect" ]]
 )
 
+# rbd image metadata can make qemu-img's machine-readable output exceed
+# Linux's maximum size for one exec argument.
+(
+  source "${ROOT}/lib/ftctl/blockcopy.sh"
+  FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC=1
+  ftctl_cmd_run() {
+    local -n output="$2" exit_code="$4"
+    output="$(python3 -c 'import json; print(json.dumps({"virtual-size": 107374182400, "actual-size": 4096, "metadata": "x" * 250000}))')"
+    exit_code=0
+  }
+  ftctl_blockcopy_source_virtual_size_bytes "" "" rbd:rbd/test virtual_bytes
+  ftctl_blockcopy_source_allocated_size_bytes rbd:rbd/test allocated_bytes
+  ftctl_blockcopy_local_path_virtual_size_bytes /nonexistent-device local_bytes
+  [[ "${virtual_bytes}" == 107374182400 && "${allocated_bytes}" == 4096 && "${local_bytes}" == 107374182400 ]]
+)
+
 echo "ftctl DR ABLESTACK remote RBD smoke: PASS"

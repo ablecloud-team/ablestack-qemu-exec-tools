@@ -1010,7 +1010,7 @@ ftctl_blockcopy_source_virtual_size_bytes() {
   if [[ "${rc}" != "0" ]]; then
     return "${rc}"
   fi
-  size_value="$(python3 -c 'import json, sys; obj=json.loads(sys.argv[1]); print(obj.get("virtual-size", ""))' "${out}")" || return 1
+  size_value="$(python3 -c 'import json, sys; obj=json.load(sys.stdin); print(obj.get("virtual-size", ""))' <<< "${out}")" || return 1
   [[ "${size_value}" =~ ^[0-9]+$ ]] || return 1
   printf -v "${out_var}" '%s' "${size_value}"
 }
@@ -1027,7 +1027,7 @@ ftctl_blockcopy_source_allocated_size_bytes() {
   if [[ "${rc}" != "0" ]]; then
     return "${rc}"
   fi
-  size_value="$(python3 -c 'import json, sys; obj=json.loads(sys.argv[1]); print(obj.get("actual-size", obj.get("virtual-size", "")))' "${out}")" || return 1
+  size_value="$(python3 -c 'import json, sys; obj=json.load(sys.stdin); print(obj.get("actual-size", obj.get("virtual-size", "")))' <<< "${out}")" || return 1
   [[ "${size_value}" =~ ^[0-9]+$ ]] || return 1
   printf -v "${out_var}" '%s' "${size_value}"
 }
@@ -1054,7 +1054,7 @@ ftctl_blockcopy_local_path_virtual_size_bytes() {
   rc=0
   ftctl_cmd_run "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" out err rc -- qemu-img info --force-share --output=json "${path}" || true
   [[ "${rc}" == "0" ]] || return "${rc}"
-  size_value="$(python3 -c 'import json, sys; obj=json.loads(sys.argv[1]); print(obj.get("virtual-size", ""))' "${out}")" || return 1
+  size_value="$(python3 -c 'import json, sys; obj=json.load(sys.stdin); print(obj.get("virtual-size", ""))' <<< "${out}")" || return 1
   [[ "${size_value}" =~ ^[0-9]+$ ]] || return 1
   printf -v "${out_var}" '%s' "${size_value}"
 }

@@ -66,6 +66,38 @@ class Backend:
         pass
 
 
+class FileRestoreTest(unittest.TestCase):
+    def test_restore_preserves_backing_identity_and_copies_exact_sparse_contents(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            backing = root / "replica"
+            sealed = root / "sealed"
+            backing.write_bytes(b"existing image")
+            with sealed.open("wb") as handle:
+                handle.seek(4 * 1024 * 1024)
+                handle.write(b"restored")
+            before = backing.stat()
+            checkpoint.restore_file_backing({
+                "canonicalLocator": f"file:{backing}", "checkpointPath": str(sealed)})
+            self.assertEqual(before.st_ino, backing.stat().st_ino)
+            self.assertEqual(sealed.read_bytes(), backing.read_bytes())
+            self.assertLess(backing.stat().st_blocks * 512, backing.stat().st_size)
+
+    def test_restore_refuses_symlink_without_changing_its_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = root / "original"
+            original.write_bytes(b"original")
+            backing = root / "replica"
+            backing.symlink_to(original)
+            sealed = root / "sealed"
+            sealed.write_bytes(b"restored")
+            with self.assertRaises(OSError):
+                checkpoint.restore_file_backing({
+                    "canonicalLocator": f"file:{backing}", "checkpointPath": str(sealed)})
+            self.assertEqual(b"original", original.read_bytes())
+
+
 class PublicationTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
