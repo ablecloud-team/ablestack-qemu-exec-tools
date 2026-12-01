@@ -1336,7 +1336,15 @@ ftctl_dr_runtime_record_export_worker_role() {
       # This is an action-scoped Failback role, not scheduler authority.
       return 0
       ;;
-    source|target|coordinator)
+    target)
+      # Export placement and scheduler authority can coexist on one worker
+      # in a same-cluster Plan. Transport START cannot demote its source.
+      case "$(ftctl_dr_runtime_local_worker_role "${plan}")" in
+        source|coordinator) return 0 ;;
+      esac
+      ftctl_dr_runtime_record_worker_role "${plan}" "${role}"
+      ;;
+    source|coordinator)
       ftctl_dr_runtime_record_worker_role "${plan}" "${role}"
       ;;
     *)
