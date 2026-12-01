@@ -38,8 +38,8 @@ ftctl_dr_nutanix_request() {
   local method="$1" path="$2" result_var="$3" status_var="$4" prism_response="" prism_status="" prism_error=""
   n2k_nutanix_api_request_capture "${method}" "${prism_element}" "${path}" \
     "${prism_user}" "${prism_password}" "${prism_insecure}" "" prism_response prism_status prism_error || true
-  printf -v "${result_var}" '%s' "${body}"
-  printf -v "${status_var}" '%s' "${code}"
+  printf -v "${result_var}" '%s' "${prism_response}"
+  printf -v "${status_var}" '%s' "${prism_status}"
 }
 
 ftctl_dr_nutanix_snapshot_matches() {

@@ -1800,6 +1800,13 @@ ftctl_dr_scheduler_cycle_type() {
     else
       printf 'reverse-incremental\n'
     fi
+  elif [[ "${source_provider}" == "NUTANIX" && "${target_provider}" == "ABLESTACK" ]]; then
+    latest_completed_sequence="$(ftctl_dr_runtime_state_get_from_path "${state_path}" "latest_completed_checkpoint_sequence" 2>/dev/null || true)"
+    if [[ ! "${latest_completed_sequence}" =~ ^[1-9][0-9]*$ ]]; then
+      printf 'full-seed\n'
+    else
+      printf 'full-reseed\n'
+    fi
   elif [[ "${source_provider}" == "ABLESTACK" && "${target_provider}" == "ABLESTACK" ]]; then
     latest_completed_sequence="$(ftctl_dr_runtime_state_get_from_path "${state_path}" "latest_completed_checkpoint_sequence" 2>/dev/null || true)"
     if [[ ! "${latest_completed_sequence}" =~ ^[1-9][0-9]*$ ]]; then
