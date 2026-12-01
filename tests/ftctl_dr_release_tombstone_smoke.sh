@@ -72,6 +72,9 @@ jq -e '.state == "RELEASED" and .profile_exists == false' <<< "${released}" >/de
 mv "${LIVE_PATH}" "${TMP}/old-runtime"
 reopened="$(bash "${ROOT}/bin/ablestack_vm_ftctl.sh" dr-status --config "${CONFIG}" --plan "${LIVE_PLAN}" --json)"
 jq -e '.state == "RELEASED" and .scheduler_state == "STOPPED" and .profile_exists == false' <<< "${reopened}" >/dev/null
+reopened_run="$(bash "${ROOT}/bin/ablestack_vm_ftctl.sh" dr-status --config "${CONFIG}" \
+  --plan "${LIVE_PLAN}" --run "${LIVE_RUN}" --json)"
+jq -e --arg run "${LIVE_RUN}" '.state == "RELEASED" and .result == "ok" and .release_run_uuid == $run' <<< "${reopened_run}" >/dev/null
 stale_rc=0
 stale="$(bash "${ROOT}/bin/ablestack_vm_ftctl.sh" dr-sync-start --config "${CONFIG}" \
   --plan "${LIVE_PLAN}" --run "stale-run" --profile-json "${profile}" --wait=true --json)" || stale_rc=$?
