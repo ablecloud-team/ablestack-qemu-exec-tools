@@ -117,7 +117,8 @@ def apply(contract, candidate, expected, rows, mode, work, timeout):
             for row in rows:
                 validate_extents(row["extents"], row["size"])
         check()
-        store.record(STATE_KEY, {"baseline": last, "pending": candidate})
+        pending_state = {"baseline": last, "pending": candidate, "transferCompleted": False}
+        store.record(STATE_KEY, pending_state)
         for row in rows:
             check()
             if mode == "incremental":
@@ -125,6 +126,8 @@ def apply(contract, candidate, expected, rows, mode, work, timeout):
             else:
                 full_copy(row, timeout)
         check()
+        pending_state["transferCompleted"] = True
+        store.record(STATE_KEY, pending_state)
     return changed_bytes
 
 
@@ -133,6 +136,8 @@ def confirm_for_publication(store, contract, candidate, committed=None):
     validate_candidate(contract, candidate)
     state = store.record(STATE_KEY)
     if pending_matches(state, candidate):
+        if state.get("transferCompleted") is not True:
+            raise CheckpointError("DR_NUTANIX_TRANSFER_EVIDENCE_INCOMPLETE")
         return True
     saved = state.get("baseline") if state else None
     if committed and saved and saved.get("proofSha256") == committed["manifestSha256"]:

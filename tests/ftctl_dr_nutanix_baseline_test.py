@@ -89,6 +89,14 @@ class NutanixBaselineTest(unittest.TestCase):
             new_proof = publish(again, root / "proofs", nutanix_baseline=reseed)
             self.assertEqual(new_proof["manifestSha256"], Store(again).record(STATE_KEY)["baseline"]["proofSha256"])
 
+            failed, partial = cycle(5)
+            Path(rows[1]["target"]).write_bytes(b"invalid qcow2")
+            with self.assertRaisesRegex(CheckpointError, "TARGET_TRANSFER_FAILED"):
+                apply(failed, partial, "", rows, "full", root, 30)
+            with self.assertRaisesRegex(CheckpointError, "TRANSFER_EVIDENCE_INCOMPLETE"):
+                publish(failed, root / "proofs", nutanix_baseline=partial)
+            self.assertEqual(new_proof["manifestSha256"], Store(failed).record(STATE_KEY)["baseline"]["proofSha256"])
+
 
 if __name__ == "__main__":
     unittest.main()
