@@ -136,7 +136,7 @@ ftctl_dr_checkpoint_publish_worker() (
   manifest="$(ftctl_dr_ablestack_export_manifest_path "${plan}")"
   profile="$(ftctl_dr_ablestack_export_persist_profile_path "${plan}")"
   run="$(jq -r '.request.producerRunUuid' "${artifact}")"
-  local owner="$(ftctl_dr_ablestack_export_persist_dir "${plan}")"
+  local owner="$(ftctl_dr_ablestack_export_persist_dir "${plan}")/ownership.json"
   local generation="$(jq -r '.exportGeneration // 0' "${artifact}")"
   if [[ "${generation}" != "0" ]] && [[ ! -f "${owner}" || "$(jq -r '.generation' "${owner}")" != "${generation}" ]]; then
     printf '%s\n' '{"result":"error","error_code":"DR_CHECKPOINT_STALE_EXPORT_GENERATION"}'
