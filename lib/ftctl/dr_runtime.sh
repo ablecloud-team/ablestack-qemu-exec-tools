@@ -3481,9 +3481,12 @@ PY_INNER
      and .contract.checkpointRef == $ref and .contract.checkpointSequence == $seq' "$proof" >/dev/null || return 45
 
   journal="$workdir/restore-points.jsonl"
-  jq -c --arg source "$source_at" --arg target "$target_at" \
+  local checkpoint="$workdir/cutover-checkpoint.json"
+  jq --arg source "$source_at" --arg target "$target_at" \
     '.contract | del(.disks) | .runUuid = .producerRunUuid
-      | . + {sourceCheckpointAt:$source,targetDurableAt:$target,state:"READY"}' "$proof" > "$journal" || return 45
+      | . + {sourceCheckpointAt:$source,targetDurableAt:$target,state:"TARGET_READY",commitState:"LOCAL_DURABLE"}' \
+    "$proof" > "$checkpoint" || return 45
+  jq -c --arg checkpoint "$checkpoint" '. + {checkpoint:$checkpoint}' "$checkpoint" > "$journal" || return 45
   ftctl_dr_runtime_path_set "$run_path" "restore_points_path=$journal" "step=guest-preparation" "progress=80" || return 65
   cp -f "$run_path" "$status_path" || return 65
   boot_device="$(jq -er '[.mapping.disks[] | select(.source.boot == true) | .device]
