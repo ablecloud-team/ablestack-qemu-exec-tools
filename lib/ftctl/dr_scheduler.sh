@@ -3196,6 +3196,7 @@ ftctl_dr_scheduler_control_action() {
     pause)
       ftctl_dr_scheduler_update_state "${run_path}" "${status_path}" \
         "scheduler_state=PAUSED" \
+        "scheduler_desired_state=PAUSED" \
         "control_protocol_version=${FTCTL_DR_CONTROL_PROTOCOL_VERSION}" \
         "control_generation=${generation}" \
         "control_ack_generation=${generation}" \
@@ -3206,6 +3207,7 @@ ftctl_dr_scheduler_control_action() {
     run)
       ftctl_dr_scheduler_update_state "${run_path}" "${status_path}" \
         "scheduler_state=RUNNING" \
+        "scheduler_desired_state=RUNNING" \
         "control_protocol_version=${FTCTL_DR_CONTROL_PROTOCOL_VERSION}" \
         "control_generation=${generation}" \
         "control_ack_generation=${generation}" \

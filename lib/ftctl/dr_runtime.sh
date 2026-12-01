@@ -6102,7 +6102,7 @@ ftctl_dr_runtime_should_delegate_action() {
 
 ftctl_dr_runtime_start_background_worker() {
   local action="${1-}" plan="${2-}" run="${3-}" role="${4-}" mode="${5-}" restore_point="${6-}" force="${7-0}" dry_run="${8-0}" artifact_spec_path="${9-}" authority_spec_path="${10-}" log_path ftctl_bin profile_path
-  local run_path status_path now worker_pid
+  local run_path status_path now worker_pid run_projection_only="${11-0}"
   local -a worker_cmd
 
   log_path="$(ftctl_dr_runtime_run_log_path "${plan}" "${run}")"
@@ -6122,8 +6122,10 @@ ftctl_dr_runtime_start_background_worker() {
     "holder_pid=" \
     "holder_command=" \
     "holder_age_sec=" || true
-  cp -f "${run_path}" "${status_path}" 2>/dev/null || true
-  chmod 0644 "${status_path}" 2>/dev/null || true
+  if [[ "${run_projection_only}" != 1 ]]; then
+    cp -f "${run_path}" "${status_path}" 2>/dev/null || true
+    chmod 0644 "${status_path}" 2>/dev/null || true
+  fi
   ftctl_bin="${FTCTL_DR_RUNTIME_WORKER_COMMAND:-$(command -v ablestack_vm_ftctl 2>/dev/null || true)}"
   [[ -n "${ftctl_bin}" ]] || ftctl_bin="${0}"
   worker_cmd=("${ftctl_bin}" "${action}" "--plan" "${plan}" "--run" "${run}" "--profile-json" "${profile_path}" "--role" "${role:-coordinator}")
@@ -6146,8 +6148,10 @@ ftctl_dr_runtime_start_background_worker() {
     "worker_state=STARTED" \
     "worker_pid=${worker_pid}" \
     "worker_updated_at=${now}" || true
-  cp -f "${run_path}" "${status_path}" 2>/dev/null || true
-  chmod 0644 "${status_path}" 2>/dev/null || true
+  if [[ "${run_projection_only}" != 1 ]]; then
+    cp -f "${run_path}" "${status_path}" 2>/dev/null || true
+    chmod 0644 "${status_path}" 2>/dev/null || true
+  fi
 }
 
 ftctl_dr_runtime_mark_worker_terminal() {
@@ -6178,6 +6182,7 @@ ftctl_dr_runtime_action() {
   local target_vm_id target_external_ref checkpoint_lease_path test_sequence persisted_artifact_spec="" persisted_authority_spec=""
   local release_authority_side="" release_authority_generation="" release_resource_disposition="RETAIN_OPERATIONAL_VM"
   local remote_source_transition=0 operation_run="" operation_profile=""
+  local nutanix_control=0 canonical_profile worker_projection_path
 
   ftctl_dr_runtime_require_plan "${plan}" || return 2
   ftctl_dr_runtime_require_run "${run}" || return 2
@@ -6201,6 +6206,14 @@ ftctl_dr_runtime_action() {
       "authority_sequence_floor_invalid" "authority sequence floor must be a non-negative integer" 2
     return 2
   fi
+  canonical_profile="$(ftctl_dr_runtime_profile_path "${plan}")"
+  if [[ ( "${action}" == dr-sync-pause || "${action}" == dr-sync-resume ) && -f "${canonical_profile}" ]] &&
+      declare -F ftctl_dr_nutanix_profile_matches >/dev/null && ftctl_dr_nutanix_profile_matches "${canonical_profile}"; then
+    # Control Runs cannot replace the profile or authority sequence of a live writer.
+    nutanix_control=1
+    profile_file="${canonical_profile}"
+    authority_sequence_floor=""
+  fi
   if [[ "${authority_sequence_floor}" =~ ^[0-9]+$ ]]; then
     ftctl_dr_scheduler_floor_authority_sequence "${plan}" "${authority_sequence_floor}" >/dev/null || return $?
   fi
@@ -6210,7 +6223,7 @@ ftctl_dr_runtime_action() {
       operation_profile="$(ftctl_dr_runtime_run_path "${plan}" "${run}").profile.json"
       ;;
   esac
-  if [[ -n "${profile_file}" ]]; then
+  if [[ -n "${profile_file}" && "${nutanix_control}" != 1 ]]; then
     ftctl_dr_runtime_save_profile "${plan}" "${profile_file}" "${operation_run}" || {
       [[ "${json}" == "1" ]] && ftctl_dr_runtime_emit_error_json "${action}" "${plan}" "${run}" "profile_invalid" "profile JSON is missing or invalid" 2
       return 2
@@ -6245,6 +6258,8 @@ ftctl_dr_runtime_action() {
   external_ref="${run}"
   run_path="$(ftctl_dr_runtime_run_path "${plan}" "${run}")"
   status_path="$(ftctl_dr_runtime_status_path "${plan}")"
+  worker_projection_path="${status_path}"
+  [[ "${nutanix_control}" != 1 ]] || worker_projection_path=""
   if ftctl_dr_runtime_remote_source_transition "$(ftctl_dr_runtime_profile_path "${plan}")"; then
     remote_source_transition=1
   fi
@@ -6358,10 +6373,12 @@ ftctl_dr_runtime_action() {
   fi
 
   if ftctl_dr_runtime_should_delegate_action "${action}" "${wait_value}" "${dry_run}"; then
-    cp -f "${run_path}" "${status_path}"
-    chmod 0644 "${status_path}" 2>/dev/null || true
+    if [[ -n "${worker_projection_path}" ]]; then
+      cp -f "${run_path}" "${worker_projection_path}"
+      chmod 0644 "${worker_projection_path}" 2>/dev/null || true
+    fi
     command -v ftctl_lock_release >/dev/null 2>&1 && ftctl_lock_release || true
-    ftctl_dr_runtime_start_background_worker "${action}" "${plan}" "${run}" "${role}" "${mode}" "${restore_point}" "${force}" "${dry_run}" "${persisted_artifact_spec}" "${persisted_authority_spec}"
+    ftctl_dr_runtime_start_background_worker "${action}" "${plan}" "${run}" "${role}" "${mode}" "${restore_point}" "${force}" "${dry_run}" "${persisted_artifact_spec}" "${persisted_authority_spec}" "${nutanix_control}"
     ftctl_log_event "dr-runtime" "dr.action.accepted" "ok" "" "" \
       "plan=${plan} run=${run} action=${action} role=${role:-} mode=${mode:-} restore_point=${restore_point:-} force=${force} dry_run=${dry_run} wait=${wait_value:-} delegated=1"
     if [[ "${json}" == "1" ]]; then
@@ -6381,8 +6398,10 @@ ftctl_dr_runtime_action() {
       "worker_exit_code=" \
       "retryable=false" \
       "retry_after_sec=" || true
-    cp -f "${run_path}" "${status_path}" 2>/dev/null || true
-    chmod 0644 "${status_path}" 2>/dev/null || true
+    if [[ -n "${worker_projection_path}" ]]; then
+      cp -f "${run_path}" "${worker_projection_path}" 2>/dev/null || true
+      chmod 0644 "${worker_projection_path}" 2>/dev/null || true
+    fi
   fi
 
   case "${action}" in
@@ -6391,18 +6410,28 @@ ftctl_dr_runtime_action() {
         rc=0
         ftctl_dr_scheduler_control_action "${action}" "${plan}" "${run_path}" "${status_path}" \
           "$(ftctl_dr_runtime_profile_path "${plan}")" || rc=$?
-        if [[ "${rc}" != "0" && "${action}" == "dr-sync-resume" ]]; then
+        if [[ "${rc}" != "0" && ( "${action}" == dr-sync-resume || "${nutanix_control}" == 1 ) ]]; then
+          error_code=DR_SCHEDULER_NOT_RUNNING
+          error_message="Scheduler recovery did not establish a live worker"
+          step=scheduler-recovery-failed
+          if [[ "${action}" == dr-sync-pause ]]; then
+            step=scheduler-control-failed
+            error_code=DR_NUTANIX_PAUSE_NOT_ACKNOWLEDGED
+            error_message="Scheduler did not acknowledge Nutanix pause"
+          fi
           ftctl_dr_runtime_path_set "${run_path}" \
             "state=ERROR" \
-            "step=scheduler-recovery-failed" \
+            "step=${step}" \
             "progress=100" \
             "accepted=false" \
             "scheduler_state=ERROR" \
-            "error_code=DR_SCHEDULER_NOT_RUNNING" \
-            "error_message=Scheduler recovery did not establish a live worker" \
+            "error_code=${error_code}" \
+            "error_message=${error_message}" \
             "updated_at=$(ftctl_now_iso8601)" || true
-          cp -f "${run_path}" "${status_path}" 2>/dev/null || true
-          ftctl_dr_runtime_mark_worker_terminal "${run_path}" "${status_path}" "FAILED" "${rc}" "DR_SCHEDULER_NOT_RUNNING" "true" "2"
+          if [[ -n "${worker_projection_path}" ]]; then
+            cp -f "${run_path}" "${worker_projection_path}" 2>/dev/null || true
+          fi
+          ftctl_dr_runtime_mark_worker_terminal "${run_path}" "${worker_projection_path}" "FAILED" "${rc}" "${error_code}" "true" "2"
           [[ "${json}" == "1" ]] && ftctl_dr_runtime_emit_state_json "${action}" "error" "${plan}" "${run}" "${run_path}" "0"
           return "${rc}"
         fi
@@ -6800,9 +6829,11 @@ ftctl_dr_runtime_action() {
     fi
   fi
 
-  ftctl_dr_runtime_mark_worker_terminal "${run_path}" "${status_path}" "SUCCEEDED" "0" "" "false" ""
-  cp -f "${run_path}" "${status_path}"
-  chmod 0644 "${status_path}" 2>/dev/null || true
+  ftctl_dr_runtime_mark_worker_terminal "${run_path}" "${worker_projection_path}" "SUCCEEDED" "0" "" "false" ""
+  if [[ -n "${worker_projection_path}" ]]; then
+    cp -f "${run_path}" "${worker_projection_path}"
+    chmod 0644 "${worker_projection_path}" 2>/dev/null || true
+  fi
   ftctl_log_event "dr-runtime" "dr.action.accepted" "ok" "" "" \
     "plan=${plan} run=${run} action=${action} role=${role:-} mode=${mode:-} restore_point=${restore_point:-} force=${force} dry_run=${dry_run} wait=${wait_value:-}"
 
