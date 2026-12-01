@@ -149,7 +149,7 @@ from xml.etree import ElementTree
 systems = ElementTree.parse(sys.stdin).getroot().findall(".//operatingsystem")
 if len(systems) != 1:
     sys.exit(48)
-family = (systems[0].findtext("type") or "").lower()
+family = (systems[0].findtext("name") or systems[0].findtext("type") or "").lower()
 if family not in {"windows", "linux"}:
     sys.exit(48)
 print(json.dumps({"guestFamily": family, "guestId": systems[0].findtext("product_name") or family}))

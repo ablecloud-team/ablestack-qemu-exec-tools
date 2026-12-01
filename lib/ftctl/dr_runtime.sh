@@ -3451,8 +3451,18 @@ ftctl_dr_runtime_prepare_nutanix_cutover() (
   proof="$workdir/restore-proof.json"
   if [[ "$mode" == planned ]]; then
     sequence="$(ftctl_dr_runtime_state_get_from_path "$run_path" failover_final_checkpoint_sequence)"
-    jq -e --arg ref "$restore_ref" '.contract | select(.checkpointRef == $ref) | . + {nutanixCutover:true}' \
-      "$(ftctl_dr_checkpoint_committed_path "$plan")" > "$request" || return 45
+    python3 - "${FTCTL_LIB_BASE}/ftctl" "$disk_map" "$plan" "$restore_ref" > "$request" <<'PY_INNER' || return 45
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from dr_checkpoint import request_from_map
+mapping, plan, ref = sys.argv[2:]
+prefix, ref_plan, producer, sequence = ref.split(":")
+if prefix != "ftctl" or ref_plan != plan:
+    sys.exit(45)
+print(json.dumps(dict(request_from_map(plan, producer, int(sequence), json.loads(Path(mapping).read_text())),
+                      nutanixCutover=True)))
+PY_INNER
     source_at="$(ftctl_dr_runtime_state_get_from_path "$run_path" last_source_checkpoint_at)"
     target_at="$(ftctl_dr_runtime_state_get_from_path "$run_path" last_target_durable_at)"
   else
@@ -3489,6 +3499,7 @@ ftctl_dr_runtime_failover_worker() {
   local plan="${1-}" run="${2-}" profile_file="${3-}" restore_point="${4-}" mode="${5-}" run_path="${6-}" status_path="${7-}"
   local final_sync final_restore_point_ref rc=0 error_code now source_isolation_ack source_isolation_reason source_fence_state
   local source_runtime_quiesce_required=false source_runtime_quiesce_held=false nutanix=false
+  local frozen_ref="" disk_map sequence=1 baseline
   if ftctl_dr_nutanix_profile_matches "${profile_file}"; then nutanix=true; fi
 
   now="$(ftctl_now_iso8601)"
@@ -3528,9 +3539,20 @@ ftctl_dr_runtime_failover_worker() {
   cp -f "${run_path}" "${status_path}" 2>/dev/null || true
 
   if [[ "${nutanix}" == true && "${mode}" == planned ]]; then
-    ftctl_dr_scheduler_transition_begin "${plan}" "${run}" dr-failover "${run_path}" "${status_path}" || rc=$?
-    if [[ "${rc}" == 0 ]]; then
-      ftctl_dr_nutanix_poweroff_for_cutover "${plan}" "${profile_file}" true || rc=$?
+    disk_map="$(ftctl_dr_ablestack_disk_map_path "${plan}")"
+    ftctl_dr_ablestack_canonicalize_profile "${profile_file}" "${disk_map}" || return 63
+    baseline="$(ftctl_dr_nutanix_baseline get)" || return $?
+    frozen_ref="$(jq -r '.cutoverRef // empty' <<< "${baseline}")"
+    if [[ -z "${frozen_ref}" ]]; then
+      ftctl_dr_scheduler_transition_begin "${plan}" "${run}" dr-failover "${run_path}" "${status_path}" || rc=$?
+      if [[ "${rc}" == 0 ]]; then
+        ftctl_dr_nutanix_poweroff_for_cutover "${plan}" "${profile_file}" true || rc=$?
+      fi
+    else
+      ftctl_dr_nutanix_poweroff_for_cutover "${plan}" "${profile_file}" || rc=$?
+      restore_point="${frozen_ref}"
+      ftctl_dr_runtime_path_set "${run_path}" "failover_final_checkpoint_sequence=${frozen_ref##*:}" \
+        "failover_final_restore_point_ref=${frozen_ref}" || return 2
     fi
     if [[ "${rc}" != 0 ]]; then
       ftctl_dr_runtime_path_set "${run_path}" "state=ERROR" "accepted=false" "step=source-isolation-failed" \
@@ -3544,7 +3566,7 @@ ftctl_dr_runtime_failover_worker() {
   fi
 
   final_sync="false"
-  if [[ "${mode}" == "planned" ]] && { [[ "${nutanix}" == true ]] || ftctl_dr_runtime_profile_bool_default "${profile_file}" "request.finalSync" "true"; }; then
+  if [[ "${mode}" == "planned" && -z "${frozen_ref}" ]] && { [[ "${nutanix}" == true ]] || ftctl_dr_runtime_profile_bool_default "${profile_file}" "request.finalSync" "true"; }; then
     final_sync="true"
   fi
   if [[ "${final_sync}" == "true" ]]; then
@@ -8619,7 +8641,11 @@ ftctl_dr_runtime_failover_abort() {
   if command -v ftctl_dr_ablestack_cutover_quiesce_release >/dev/null 2>&1; then
     ftctl_dr_ablestack_cutover_quiesce_release "${plan}" "${run}" "${run_path}" "${status_path}" || rc=$?
   fi
-  if [[ "${rc}" == "0" && "${remote_source_transition}" == "1" ]]; then
+  if [[ "${rc}" == "0" ]] && ftctl_dr_nutanix_profile_matches "${run_path}.profile.json"; then
+    ftctl_dr_scheduler_control_set "${plan}" stop >/dev/null || rc=$?
+    scheduler_state="STOPPED"
+    scheduler_recovery_state="REQUIRES_AUTHORIZED_RECOVERY"
+  elif [[ "${rc}" == "0" && "${remote_source_transition}" == "1" ]]; then
     scheduler_state="PAUSED"
     scheduler_recovery_state="SOURCE_POWER_ON_REQUIRED"
   elif [[ "${rc}" == "0" ]] && command -v ftctl_dr_scheduler_resume_after_transition >/dev/null 2>&1; then
