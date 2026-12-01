@@ -3147,7 +3147,7 @@ ftctl_dr_scheduler_start() {
 
 ftctl_dr_scheduler_control_action() {
   local action="${1-}" plan="${2-}" run_path="${3-}" status_path="${4-}" profile_file="${5-}"
-  local command expected_state now generation
+  local command expected_state now generation canceled_run
   case "${action}" in
     dr-sync-pause) command="pause"; expected_state="PAUSED" ;;
     dr-sync-resume) command="run"; expected_state="RUNNING" ;;
@@ -3159,8 +3159,13 @@ ftctl_dr_scheduler_control_action() {
       "${profile_file}" "${run_path}" "${status_path}" || return $?
   fi
   if [[ "${action}" == "dr-cancel" ]]; then
-    generation="$(ftctl_dr_scheduler_cancel_active_transfer "${plan}" \
-      "$(ftctl_dr_runtime_state_get_from_path "${run_path}" run)" "${run_path}" "${status_path}")" || return $?
+    canceled_run="$(ftctl_dr_runtime_state_get_from_path "${run_path}" run)"
+    generation="$(ftctl_dr_scheduler_cancel_active_transfer "${plan}" "${canceled_run}" "${run_path}" "${status_path}")" || return $?
+    profile_file="$(ftctl_dr_runtime_profile_path "${plan}")"
+    if [[ -f "${profile_file}" ]] && declare -F ftctl_dr_nutanix_profile_matches >/dev/null &&
+        ftctl_dr_nutanix_profile_matches "${profile_file}"; then
+      ftctl_dr_nutanix_cleanup_canceled "${plan}" "${canceled_run}" "${profile_file}" || return $?
+    fi
   else
     generation="$(ftctl_dr_scheduler_request_and_wait "${plan}" "${command}" "${expected_state}" "${action}" "$(ftctl_dr_runtime_state_get_from_path "${run_path}" run)" "false")" || return $?
   fi

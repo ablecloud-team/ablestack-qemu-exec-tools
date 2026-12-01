@@ -128,7 +128,7 @@ ftctl_dr_nutanix_unmount_sources() {
   for dir in "${mount_root}"/*; do
     [[ -d "${dir}" && ! -L "${dir}" ]] || continue
     if mountpoint -q "${dir}"; then
-      timeout 20 umount -- "${dir}" || rc=1
+      timeout 20 umount --recursive -- "${dir}" || rc=1
     fi
     rmdir -- "${dir}" || rc=1
   done
@@ -209,16 +209,9 @@ ftctl_dr_nutanix_cleanup_cycle() {
   fi
 }
 
-ftctl_dr_nutanix_replication_cycle() (
-  local plan="$1" run="$2" profile="$3" sequence="$4" cycle_type="$5"
-  local prism_element prism_nfs_host prism_vm prism_user prism_password prism_insecure
-  local prism_uuid='^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
-  local credentials owned_name work receipt mount_root disk_map mapped source_disk inventory="" status="" mapping row bytes
-  local started source_at target_at rpo virtual_bytes=0 requested_mode=FULL_SEED manifest checkpoint
-  [[ "${cycle_type}" == full-seed || "${cycle_type}" == full-reseed ]] || return 135
-  [[ "${sequence}" =~ ^[1-9][0-9]*$ ]] || return 132
-  ftctl_dr_nutanix_preflight_code "${profile}" >/dev/null || return 130
-  ftctl_dr_nutanix_load_library || return $?
+ftctl_dr_nutanix_load_context() {
+  local plan="$1" profile="$2"
+  local credentials
   credentials="$(ftctl_dr_runtime_credential_path "${plan}")"
   [[ -f "${credentials}" && ! -L "${credentials}" ]] || return 131
   prism_element="$(ftctl_dr_runtime_profile_value "${profile}" source.endpoint)"
@@ -227,6 +220,47 @@ ftctl_dr_nutanix_replication_cycle() (
   prism_user="$(jq -er '.credentials.source | select(.type == "PRISM") | .principal | select(type=="string" and length>0)' "${credentials}")" || return 131
   prism_password="$(jq -er '.credentials.source.auth.password | select(type=="string" and length>0)' "${credentials}")" || return 131
   prism_insecure="$(jq -r 'if .credentials.source.tlsVerify == false then 1 else 0 end' "${credentials}")"
+}
+
+ftctl_dr_nutanix_cycle_name() {
+  local plan="$1" run="$2" sequence="$3"
+  printf 'mold-dr-%s\n' "$(printf '%s:%s:%s' "${plan}" "${run}" "${sequence}" | sha256sum | cut -c1-40)"
+}
+
+ftctl_dr_nutanix_cleanup_canceled() (
+  local plan="$1" run="$2" profile="$3" root directory suffix owned_name
+  local prism_element prism_nfs_host prism_vm prism_user prism_password prism_insecure
+  local prism_uuid='^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+  local N2K_NUTANIX_CONNECT_TIMEOUT=5 N2K_NUTANIX_MAX_TIME=8
+  [[ "${run}" =~ $prism_uuid ]] || return 2
+  root="$(dirname "$(ftctl_dr_checkpoint_pending_path "${plan}")")/nutanix"
+  for directory in "${root}/${run}-"*; do
+    [[ -d "${directory}" && ! -L "${directory}" ]] || continue
+    suffix="${directory##*-}"
+    [[ "${suffix}" =~ ^[1-9][0-9]*$ ]] || continue
+    if [[ -d "${directory}/mount" && ! -L "${directory}/mount" ]]; then
+      ftctl_dr_nutanix_unmount_sources "${directory}/mount" || return 133
+    fi
+    if [[ -s "${directory}/snapshot-receipt.json" ]]; then
+      ftctl_dr_nutanix_load_library || return $?
+      ftctl_dr_nutanix_load_context "${plan}" "${profile}" || return $?
+      owned_name="$(ftctl_dr_nutanix_cycle_name "${plan}" "${run}" "${suffix}")"
+      ftctl_dr_nutanix_snapshot_delete "${directory}/snapshot-receipt.json" || return 131
+    fi
+  done
+)
+
+ftctl_dr_nutanix_replication_cycle() (
+  local plan="$1" run="$2" profile="$3" sequence="$4" cycle_type="$5"
+  local prism_element prism_nfs_host prism_vm prism_user prism_password prism_insecure
+  local prism_uuid='^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+  local owned_name work receipt mount_root disk_map mapped source_disk inventory="" status="" mapping row bytes
+  local started source_at target_at rpo virtual_bytes=0 requested_mode=FULL_SEED manifest checkpoint
+  [[ "${cycle_type}" == full-seed || "${cycle_type}" == full-reseed ]] || return 135
+  [[ "${sequence}" =~ ^[1-9][0-9]*$ ]] || return 132
+  ftctl_dr_nutanix_preflight_code "${profile}" >/dev/null || return 130
+  ftctl_dr_nutanix_load_library || return $?
+  ftctl_dr_nutanix_load_context "${plan}" "${profile}" || return $?
 
   # The run directory is private. It contains API metadata, a recoverable ownership receipt and transient mountpoints.
   umask 077
@@ -236,7 +270,7 @@ ftctl_dr_nutanix_replication_cycle() (
   mount_root="${work}/mount"
   ftctl_ensure_dir "${mount_root}" 0700
   receipt="${work}/snapshot-receipt.json"
-  owned_name="mold-dr-$(printf '%s:%s:%s' "${plan}" "${run}" "${sequence}" | sha256sum | cut -c1-40)"
+  owned_name="$(ftctl_dr_nutanix_cycle_name "${plan}" "${run}" "${sequence}")"
   disk_map="$(ftctl_dr_ablestack_disk_map_path "${plan}")"
   ftctl_dr_ablestack_canonicalize_profile "${profile}" "${disk_map}" || return 132
   if jq -e '(.transport.exports // []) | length > 0' "${disk_map}" >/dev/null; then
