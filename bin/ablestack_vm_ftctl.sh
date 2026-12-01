@@ -426,7 +426,7 @@ parse_args() {
         print_version
         exit "${EXIT_OK}"
         ;;
-      protect|protect-start|status|reconcile|failover|failover-prepare|failback|failback-sync|failback-finalize|failback-reprotect|unprotect|fence-confirm|fence-clear|pause-protection|resume-protection|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-status|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
+      protect|protect-start|status|reconcile|failover|failover-prepare|failback|failback-sync|failback-finalize|failback-reprotect|unprotect|fence-confirm|fence-clear|pause-protection|resume-protection|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
         [[ -z "${CLI_COMMAND}" ]] || {
           echo "ERROR: multiple commands specified" >&2
           exit "${EXIT_USAGE}"
@@ -890,6 +890,9 @@ dispatch() {
         "${CLI_AUTHORITY_SEQUENCE_FLOOR}" "${CLI_RESUME_BASELINE_CHECKPOINT_SEQUENCE}" \
         "${CLI_MINIMUM_COMPLETED_CHECKPOINT_SEQUENCE}"
       ;;
+    dr-retire-detached-plan)
+      ftctl_dr_runtime_retire_detached_plan "${CLI_PLAN}" "${CLI_RUN}" "${CLI_ROLE}" "${CLI_JSON}" "${CLI_DRY_RUN}"
+      ;;
     dr-scheduler-run)
       ftctl_dr_scheduler_run_from_launch "${CLI_PLAN}" "${CLI_JSON}"
       ;;
@@ -917,11 +920,11 @@ dispatch() {
       ftctl_dr_checkpoint_ack "${CLI_PLAN}" "${CLI_ARTIFACT_SPEC_JSON}"
       ;;
     dr-target-export-start)
+      ftctl_dr_ablestack_target_export_start "${CLI_PLAN}" "${CLI_RUN}" "${CLI_PROFILE_JSON}" "${CLI_JSON}" || return $?
       ftctl_dr_runtime_record_export_worker_role "${CLI_PLAN}" "${CLI_ROLE:-target}"
-      ftctl_dr_ablestack_target_export_start "${CLI_PLAN}" "${CLI_RUN}" "${CLI_PROFILE_JSON}" "${CLI_JSON}"
       ;;
     dr-target-export-stop)
-      ftctl_dr_runtime_record_export_worker_role "${CLI_PLAN}" "${CLI_ROLE:-target}"
+      # Revocation is sent to all historical workers, including the source.
       ftctl_dr_ablestack_target_export_stop "${CLI_PLAN}" "${CLI_JSON}" "${CLI_RUN}" "${CLI_CHECKPOINT_SEQUENCE}" \
         "${CLI_PROFILE_JSON}"
       ;;

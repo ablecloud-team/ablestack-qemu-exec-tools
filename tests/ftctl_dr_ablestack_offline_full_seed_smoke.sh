@@ -134,4 +134,54 @@ ftctl_dr_ablestack_qcow2_incremental_once plan-offline run-scheduled unused "${m
 ! grep -q '^command qemu-img convert ' "${TRACE}"
 grep -q 'mode=offline-qsd reason=source_runtime_unavailable' "${TRACE}"
 
-printf 'ftctl ABLESTACK offline full seed smoke: PASS\n'
+# RBD seeds read from the same immutable point promoted as their baseline.
+rbd_map="${TMP}/rbd-disk-map.json"
+python3 - "${map}" "${rbd_map}" <<'MAP'
+import json
+import sys
+from pathlib import Path
+
+data = json.loads(Path(sys.argv[1]).read_text())
+for disk in data["disks"]:
+    disk.update(sourcePath=f"rbd:rbd/{disk['device']}", sourceFormat="raw", sourceType="rbd")
+Path(sys.argv[2]).write_text(json.dumps(data))
+MAP
+rbd() { printf 'rbd %s\n' "$*" >> "${TRACE}"; }
+ftctl_cmd_run() {
+  local out_var="$2" err_var="$3" rc_var="$4"
+  shift 5
+  printf 'command %s\n' "$*" >> "${TRACE}"
+  printf -v "${out_var}" '%s' ''
+  printf -v "${err_var}" '%s' ''
+  printf -v "${rc_var}" '%s' "${RBD_COPY_EXIT:-0}"
+}
+run_rbd_seed() {
+  ftctl_dr_ablestack_full_seed_once plan-rbd run-rbd unused "${rbd_map}" \
+    "${TMP}/manifest-rbd.json" "${TMP}/checkpoint-rbd.json" FULL_SEED FULL_SEED '' 10
+}
+: > "${TRACE}"
+run_rbd_seed
+rbd_baseline="$(ftctl_dr_ablestack_baseline_path plan-rbd vda)"
+seed="$(cat "${rbd_baseline}")"
+[[ -n "${seed}" ]]
+[[ "$(head -n 3 "${TRACE}" | grep -c '^rbd snap create ')" == "3" ]]
+for device in vda vdb vdc; do
+  [[ "$(cat "$(ftctl_dr_ablestack_baseline_path plan-rbd "${device}")")" == "${seed}" ]]
+  grep -Fq "rbd snap create rbd/${device}@${seed}" "${TRACE}"
+  grep -E '^command qemu-img convert ' "${TRACE}" | grep -F "rbd:rbd/${device}@${seed}" >/dev/null
+done
+! grep -q '^rbd snap rm ' "${TRACE}"
+
+# A partial seed invalidates the previous baseline, so the next try must seed.
+: > "${TRACE}"
+failure=0
+RBD_COPY_EXIT=72 run_rbd_seed || failure=$?
+[[ "${failure}" == "72" ]]
+[[ "$(grep -c '^command qemu-img convert ' "${TRACE}")" == "1" ]]
+! grep -q '^checkpoint$' "${TRACE}"
+for device in vda vdb vdc; do
+  [[ ! -e "$(ftctl_dr_ablestack_baseline_path plan-rbd "${device}")" ]]
+  [[ "$(grep -c "^rbd snap rm rbd/${device}@" "${TRACE}")" == "2" ]]
+done
+
+printf 'ftctl ABLESTACK full seed smoke: PASS\n'

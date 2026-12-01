@@ -5,11 +5,35 @@ from pathlib import Path
 import sys
 import tempfile
 import subprocess
+import fcntl
+import threading
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib/ftctl"))
 import dr_checkpoint as checkpoint
+from dr_checkpoint_store import storage_lock
+
+
+class SharedFileLockTest(unittest.TestCase):
+    def test_checkpoint_waits_for_a_short_shared_storage_operation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            lock = root / ".ftctl-dr-checkpoints" / "plan" / "retention.lock"
+            lock.parent.mkdir(parents=True)
+            contract = {"planUuid": "plan", "disks": [{"provider": "FILE", "storageRoot": directory}]}
+            with lock.open("a+") as holder:
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(checkpoint.CheckpointError, "DR_CHECKPOINT_BUSY"):
+                    with storage_lock(contract):
+                        self.fail("entered while the plan lock was held")
+                release = threading.Timer(0.1, fcntl.flock, args=(holder, fcntl.LOCK_UN))
+                release.start()
+                try:
+                    with storage_lock(contract, wait_seconds=1):
+                        pass
+                finally:
+                    release.join()
 
 
 class Backend:

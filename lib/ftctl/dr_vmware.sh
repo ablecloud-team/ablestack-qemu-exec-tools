@@ -318,7 +318,10 @@ def normalize_disk(item, index):
         value_at(item, "unitNumber", "unit"),
         value_at(source, "unitNumber", "unit"),
     )
-    inferred_cbt_disk_id = f"scsi{bus}:{unit}" if bus is not None and unit is not None else ""
+    controller = first_str(value_at(item, "controllerType"), value_at(source, "controllerType")).lower()
+    controller = controller or "scsi"
+    inferred_cbt_disk_id = (f"{controller}{bus}:{unit}"
+                            if controller in ("ide", "sata", "scsi") and bus is not None and unit is not None else "")
     cbt_disk_id = first_str(
         value_at(item, "cbtDiskId", "sourceCbtDiskId"),
         value_at(source, "cbtDiskId", "device"),
@@ -878,15 +881,18 @@ def int_or_none(value):
     except (TypeError, ValueError):
         return None
 
-def is_scsi_controller(device):
+def cbt_controller_kind(device):
     dtype = device_type(device).lower()
     label = device_label(device).lower()
-    has_bus = int_or_none(get_ci(device, "busNumber")) is not None
-    return has_bus and (
-        ("scsi" in dtype and "controller" in dtype)
-        or "scsi" in label
-        or get_ci(device, "sharedBus") is not None
-    )
+    if int_or_none(get_ci(device, "busNumber")) is None:
+        return ""
+    if "idecontroller" in dtype or label.startswith("ide"):
+        return "ide"
+    if "satacontroller" in dtype or "ahcicontroller" in dtype or label.startswith("sata"):
+        return "sata"
+    if ("scsi" in dtype and "controller" in dtype) or "scsi" in label or get_ci(device, "sharedBus") is not None:
+        return "scsi"
+    return ""
 
 def is_virtual_disk(device):
     dtype = device_type(device).lower()
@@ -898,12 +904,11 @@ def normalize_cbt_disk_id_from_vm(vm_obj, disk, item):
     devices = collect_vm_devices(vm_obj)
     controllers = {}
     for device in devices:
-        if not is_scsi_controller(device):
-            continue
+        kind = cbt_controller_kind(device)
         key = first_str(get_ci(device, "key"), get_ci(device, "Key"))
-        bus = int_or_none(first_str(get_ci(device, "busNumber"), get_ci(device, "BusNumber")))
-        if key and bus is not None:
-            controllers[key] = bus
+        bus = int_or_none(get_ci(device, "busNumber"))
+        if kind and key and bus is not None:
+            controllers[key] = (kind, bus)
 
     disk = obj(disk)
     source = obj(disk.get("source"))
@@ -926,20 +931,24 @@ def normalize_cbt_disk_id_from_vm(vm_obj, disk, item):
         key = first_str(get_ci(device, "key"), get_ci(device, "Key"))
         label = device_label(device)
         path = backing_path(device)
-        key_match = bool(wanted_key and key == wanted_key)
-        path_match = bool(wanted_path and path == wanted_path)
-        label_match = bool(wanted_label and label == wanted_label)
-        if not (key_match or path_match or label_match):
+        if wanted_key.isdigit():
+            matches = key == wanted_key
+        elif wanted_path:
+            matches = path == wanted_path
+        else:
+            matches = bool(wanted_label and label == wanted_label)
+        if not matches:
             continue
         controller_key = first_str(get_ci(device, "controllerKey"), get_ci(device, "ControllerKey"))
         unit = int_or_none(first_str(get_ci(device, "unitNumber"), get_ci(device, "UnitNumber")))
-        bus = controllers.get(controller_key)
-        if bus is None or unit is None:
+        controller = controllers.get(controller_key)
+        if controller is None or unit is None:
             continue
+        kind, bus = controller
         item["sourceDiskKey"] = first_str(item.get("sourceDiskKey"), key)
         item["sourceDiskRef"] = first_str(item.get("sourceDiskRef"), path)
         item["resolution"] = "vm-device-graph"
-        return f"scsi{bus}:{unit}"
+        return f"{kind}{bus}:{unit}"
     return ""
 
 def has_snapshot(value):
@@ -959,16 +968,18 @@ def disk_id_for(disk, index):
     disk = obj(disk)
     source = obj(disk.get("source"))
     cbt = first_str(disk.get("cbtDiskId"), source.get("cbtDiskId"))
-    if re.match(r"^scsi[0-9]+:[0-9]+$", cbt):
-        return cbt
     device = first_str(disk.get("device"), source.get("device"))
-    if re.match(r"^scsi[0-9]+:[0-9]+$", device):
-        return device
-    bus = first_str(disk.get("controllerBusNumber"), source.get("controllerBusNumber"), disk.get("controllerBus"), source.get("controllerBus"))
+    for selector in (cbt, device):
+        if re.fullmatch(r"(?:ide|sata|scsi)\d+:\d+", selector):
+            return selector
+    bus = first_str(disk.get("controllerBusNumber"), source.get("controllerBusNumber"),
+                    disk.get("controllerBus"), source.get("controllerBus"))
     unit = first_str(disk.get("unitNumber"), source.get("unitNumber"), disk.get("unit"), source.get("unit"))
-    if bus.isdigit() and unit.isdigit():
-        return f"scsi{bus}:{unit}"
+    controller = first_str(disk.get("controllerType"), source.get("controllerType"), "scsi").lower()
+    if controller in ("ide", "sata", "scsi") and bus.isdigit() and unit.isdigit():
+        return f"{controller}{bus}:{unit}"
     return ""
+
 
 def resolve_govc_bin(source_credential):
     candidates = []
@@ -1028,10 +1039,7 @@ for index, disk in enumerate(disks):
         "sourceDiskRef": first_str(obj(disk).get("sourceDiskRef"), obj(disk).get("sourceVmdkPath"), obj(disk).get("sourcePath"), obj(obj(disk).get("source")).get("diskRef")),
         "cbtDiskId": disk_id,
     }
-    if disk_id:
-        resolved.append(item)
-    else:
-        unresolved.append(item)
+    unresolved.append(item)
 
 status = {
     "schemaVersion": 2,
@@ -1117,20 +1125,21 @@ def read_state(vm_info=None):
 try:
     govc(["about"])
     initial_vm_info = read_vm_info()
-    if unresolved:
-        vm_obj = find_vm_object(initial_vm_info)
-        still_unresolved = []
-        for item in list(unresolved):
-            disk = disks[item["index"]]
-            disk_id = normalize_cbt_disk_id_from_vm(vm_obj, disk, item)
-            if disk_id:
-                item["cbtDiskId"] = disk_id
-                resolved.append(item)
-            else:
-                still_unresolved.append(item)
-        unresolved = still_unresolved
-        status["disks"] = resolved
-        status["unresolvedDisks"] = unresolved
+    vm_obj = find_vm_object(initial_vm_info)
+    still_unresolved = []
+    for item in unresolved:
+        disk = disks[item["index"]]
+        # Inventory saved by older Cloud versions may label IDE/SATA as SCSI.
+        # The matched device and controller from vCenter take precedence.
+        disk_id = normalize_cbt_disk_id_from_vm(vm_obj, disk, item) or item["cbtDiskId"]
+        if disk_id:
+            item["cbtDiskId"] = disk_id
+            resolved.append(item)
+        else:
+            still_unresolved.append(item)
+    unresolved = still_unresolved
+    status["disks"] = resolved
+    status["unresolvedDisks"] = unresolved
     if unresolved:
         status["message"] = "VMware CBT disk id was not resolved for one or more selected disks"
         write_status(80, "DR_VMWARE_CBT_DISK_ID_UNRESOLVED")

@@ -38,6 +38,19 @@ capacity_json="$(ftctl_dr_nbd_capacity_json)"
 [[ "$(jq -r '.errorCode' <<<"${capacity_json}")" == "DR_NBD_CAPACITY_INVALID" ]]
 unset FTCTL_DR_NBD_DEVICE_START FTCTL_DR_NBD_DEVICE_END
 
+# Live Netlink devices count even when nbds_max only records a smaller
+# initial allocation. Every device in the reserved range must be present.
+(
+  FTCTL_DR_NBD_DEVICE_START=1000
+  FTCTL_DR_NBD_DEVICE_END=1001
+  ftctl_dr_nbd_device_is_present() { [[ "$1" == /dev/nbd100[01] ]]; }
+  ftctl_dr_nbd_device_is_free() { [[ "$1" == /dev/nbd1000 ]]; }
+  capacity_json="$(ftctl_dr_nbd_capacity_json)"
+  jq -e '.moduleMaxDevices < .deviceEnd and .configured and .ready
+    and .presentDeviceCount == 2 and .freeDeviceCount == 1' <<<"${capacity_json}" >/dev/null
+)
+
+
 ftctl_dr_scheduler_slot_acquire plan-a /dev/null full-seed 210
 set +e
 (exec 210>&-; ftctl_dr_scheduler_slot_acquire plan-b /dev/null full-seed 211)

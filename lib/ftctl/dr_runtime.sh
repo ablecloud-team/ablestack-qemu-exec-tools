@@ -56,9 +56,18 @@ ftctl_dr_runtime_status_path() {
   printf '%s/status.state\n' "$(ftctl_dr_runtime_plan_dir "${plan}")"
 }
 
+ftctl_dr_runtime_persistent_release_path() {
+  printf '%s/%s/release.json\n' "$(ftctl_dr_ablestack_export_persist_root)" "$(ftctl_dr_runtime_key "${1-}")"
+}
+
 ftctl_dr_runtime_release_tombstone_path() {
-  local plan="${1-}"
-  printf '%s/release.json\n' "$(ftctl_dr_runtime_plan_dir "${plan}")"
+  local plan="${1-}" persistent
+  persistent="$(ftctl_dr_runtime_persistent_release_path "${plan}")"
+  if [[ -f "${persistent}" ]]; then
+    printf '%s\n' "${persistent}"
+  else
+    printf '%s/release.json\n' "$(ftctl_dr_runtime_plan_dir "${plan}")"
+  fi
 }
 
 ftctl_dr_runtime_run_dir() {
@@ -1327,7 +1336,15 @@ ftctl_dr_runtime_record_export_worker_role() {
       # This is an action-scoped Failback role, not scheduler authority.
       return 0
       ;;
-    source|target|coordinator)
+    target)
+      # Export placement and scheduler authority can coexist on one worker
+      # in a same-cluster Plan. Transport START cannot demote its source.
+      case "$(ftctl_dr_runtime_local_worker_role "${plan}")" in
+        source|coordinator) return 0 ;;
+      esac
+      ftctl_dr_runtime_record_worker_role "${plan}" "${role}"
+      ;;
+    source|coordinator)
       ftctl_dr_runtime_record_worker_role "${plan}" "${role}"
       ;;
     *)
@@ -1969,6 +1986,7 @@ ftctl_dr_runtime_failover_final_checkpoint() {
     case "${rc}" in
       65) return 65 ;;
       66) return 66 ;;
+      119|120) return "${rc}" ;;
       *) return 67 ;;
     esac
   fi
@@ -2273,7 +2291,7 @@ PY
 
 ftctl_dr_runtime_cleanup_test_session() {
   local plan="${1-}" run="${2-}" run_path="${3-}" status_path="${4-}"
-  local active_path session_path selection_path now rc=0
+  local active_path session_path selection_path now rc=0 profile_path
   local test_session_id test_lease_owner_run test_restore_point_ref test_restore_point_sequence test_manifest_path test_checkpoint_path
   local last_source last_target target_rpo restore_points_path test_artifacts_state test_artifacts_path test_artifact_count
 
@@ -2282,14 +2300,30 @@ ftctl_dr_runtime_cleanup_test_session() {
   session_path="$(ftctl_dr_runtime_test_session_path "${plan}" "${run}")"
   selection_path="$(mktemp -t ftctl.dr.test.cleanup.XXXXXX)"
   now="$(ftctl_now_iso8601)"
-  python3 - "${plan}" "${run}" "${active_path}" "${session_path}" "${selection_path}" "${now}" <<'PY' || rc=$?
+  profile_path="$(ftctl_dr_runtime_profile_path "${plan}")"
+  python3 - "${plan}" "${run}" "${active_path}" "${session_path}" "${selection_path}" "${now}" "${profile_path}" "${BASH_SOURCE[0]%/*}" <<'PY' || rc=$?
 import json
 import os
 import shutil
 import subprocess
 import sys
 
-plan, run, active_path, session_path, selection_path, now = sys.argv[1:7]
+plan, run, active_path, session_path, selection_path, now, profile_path, module_dir = sys.argv[1:9]
+sys.path.insert(0, module_dir)
+from dr_export_ownership import backing_matches, BackingChanged
+
+try:
+    with open(profile_path, encoding="utf-8") as fh:
+        expected_test_run = json.load(fh).get("request", {}).get("testOwnerRunUuid")
+except FileNotFoundError:
+    expected_test_run = None
+
+def failed(code, detail, status):
+    with open(selection_path, "w", encoding="utf-8") as fh:
+        fh.write(f"artifact_error_code={code}\n")
+        fh.write("artifact_error_message=" + " ".join(str(detail).split()) + "\n")
+    raise SystemExit(status)
+
 session = {}
 # Failed preparation has a run session before active.json is published.
 selected_path = session_path if os.path.exists(session_path) else active_path
@@ -2313,9 +2347,27 @@ if os.path.exists(selected_path):
         # A cleanup run may already contain the original test session after a retry.
         if session.get("cleanupRunUuid") != run:
             raise RuntimeError("DR_TEST_CLEANUP_OWNER_MISMATCH: session belongs to another run")
+if expected_test_run and session.get("runUuid") != expected_test_run:
+    failed("DR_TEST_CLEANUP_OWNER_MISMATCH", "Test artifacts belong to a different Run", 119)
+if session.get("state") == "CLEANED" and session.get("cleanupRunUuid") == run:
+    # Resume/replay after the physical cleanup has already completed.
+    session.get("testArtifacts", {})["records"] = []
 restore = session.get("restorePoint") if isinstance(session.get("restorePoint"), dict) else {}
 artifacts = session.get("testArtifacts") if isinstance(session.get("testArtifacts"), dict) else {}
 artifact_path = artifacts.get("path") if isinstance(artifacts, dict) else ""
+try:
+    for record in artifacts.get("records", []):
+        if not record.get("backingIdentity"):
+            continue
+        owned_path = record.get("clone") or record.get("path")
+        backing_matches(owned_path, record["backingIdentity"], missing_ok=True)
+        if record.get("sourceBackingIdentity") and not record.get("retainedCheckpoint"):
+            backing_matches(record["backing"], record["sourceBackingIdentity"])
+except BackingChanged as exc:
+    failed("DR_TARGET_ARTIFACT_CHANGED", exc, 119)
+except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    failed("DR_TEST_ARTIFACT_CLEANUP_PENDING", exc, 121)
+
 test_domain = session.get("testDomain") if isinstance(session.get("testDomain"), dict) else {}
 domain_name = test_domain.get("name") if isinstance(test_domain, dict) else ""
 if domain_name:
@@ -2329,7 +2381,8 @@ for record in artifacts.get("records", []) if isinstance(artifacts, dict) else [
         owned = record.get("ownedByFtctl") is True
         if (owned and path and storage_root and os.path.dirname(path) == storage_root
                 and os.path.basename(path).startswith("ftctl-dr-test-") and os.path.isfile(path)):
-            os.unlink(path)
+            if not record.get("backingIdentity") or backing_matches(path, record["backingIdentity"], missing_ok=True):
+                os.unlink(path)
     if not isinstance(record, dict) or record.get("type") != "rbd-clone":
         continue
     mapped = record.get("mappedDevice")
@@ -2351,14 +2404,32 @@ for record in artifacts.get("records", []) if isinstance(artifacts, dict) else [
             pass
     if clone.startswith("rbd:"):
         owner = "".join(ch if ch.isalnum() else "-" for ch in str(session.get("runUuid") or "")).strip("-")[:36]
+        if record.get("state") != "CREATED" and not record.get("backingIdentity"):
+            # A failed clone command does not establish ownership of its name.
+            continue
         if not owner or clone != backing + "-ftctl-test-" + owner:
             raise RuntimeError("DR_TEST_CLEANUP_OWNER_MISMATCH: unowned RBD clone")
-        removed = subprocess.run(["rbd", "rm", clone[4:]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if removed.returncode != 0:
+        should_remove = True
+        if record.get("backingIdentity"):
+            try:
+                should_remove = backing_matches(clone, record["backingIdentity"], missing_ok=True)
+            except BackingChanged as exc:
+                failed("DR_TARGET_ARTIFACT_CHANGED", exc, 119)
+            except (OSError, subprocess.SubprocessError) as exc:
+                failed("DR_TEST_ARTIFACT_CLEANUP_PENDING", exc, 121)
+        removed = subprocess.run(["rbd", "rm", clone[4:]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) if should_remove else None
+        if removed is not None and removed.returncode != 0:
             probe = subprocess.run(["rbd", "info", clone[4:]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if probe.returncode != 2 or "No such file or directory" not in probe.stderr:
-                raise RuntimeError("DR_TEST_ARTIFACT_CLEANUP_FAILED: RBD clone removal failed: " + clone)
+                failed("DR_TEST_ARTIFACT_CLEANUP_PENDING", "RBD clone removal is pending: " + clone, 121)
     if backing.startswith("rbd:") and snapshot and not record.get("retainedCheckpoint"):
+        if record.get("sourceBackingIdentity"):
+            try:
+                backing_matches(backing, record["sourceBackingIdentity"])
+            except BackingChanged as exc:
+                failed("DR_TARGET_ARTIFACT_CHANGED", exc, 119)
+            except (OSError, subprocess.SubprocessError) as exc:
+                failed("DR_TEST_ARTIFACT_CLEANUP_PENDING", exc, 121)
         snap_ref = backing[4:] + "@" + snapshot
         subprocess.run(["rbd", "snap", "unprotect", snap_ref], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["rbd", "snap", "rm", snap_ref], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -2400,6 +2471,11 @@ with open(selection_path, "w", encoding="utf-8") as fh:
     fh.write(f"test_artifact_count={artifacts.get('count', '') if isinstance(artifacts, dict) else ''}\n")
 PY
   [[ "${rc}" == "0" ]] || {
+    local cleanup_code cleanup_message
+    cleanup_code="$(ftctl_dr_runtime_state_get_from_path "${selection_path}" "artifact_error_code")"
+    cleanup_message="$(ftctl_dr_runtime_state_get_from_path "${selection_path}" "artifact_error_message")"
+    ftctl_dr_runtime_path_set "${run_path}" "error_code=${cleanup_code:-DR_TEST_CLEANUP_FAILED}" \
+      "error_message=${cleanup_message}" || true
     rm -f "${selection_path}" 2>/dev/null || true
     return "${rc}"
   }
@@ -2527,6 +2603,8 @@ import subprocess
 import sys
 
 session_path, artifacts_dir, state_path, now, artifact_spec_path, checkpoint_tool = sys.argv[1:7]
+sys.path.insert(0, os.path.dirname(checkpoint_tool))
+from dr_export_ownership import backing_identity, backing_matches, BackingChanged
 with open(session_path, "r", encoding="utf-8") as fh:
     session = json.load(fh)
 try:
@@ -2566,21 +2644,30 @@ def cleanup_records():
             clone = str(record.get("clone") or "")
             backing = str(record.get("backing") or "")
             snapshot = str(record.get("snapshot") or "")
-            if clone.startswith("rbd:"):
+            if (clone.startswith("rbd:") and record.get("backingIdentity")
+                    and backing_matches(clone, record["backingIdentity"], missing_ok=True)):
                 subprocess.run(["rbd", "rm", clone[4:]], check=False,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if backing.startswith("rbd:") and snapshot and not record.get("retainedCheckpoint"):
+            if (backing.startswith("rbd:") and snapshot and not record.get("retainedCheckpoint")
+                    and record.get("sourceBackingIdentity")
+                    and backing_matches(backing, record["sourceBackingIdentity"], missing_ok=True)):
                 snap_ref = backing[4:] + "@" + snapshot
                 subprocess.run(["rbd", "snap", "unprotect", snap_ref], check=False,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.run(["rbd", "snap", "rm", snap_ref], check=False,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         path = str(record.get("path") or "")
-        if record.get("type") in ("qcow2-overlay", "qcow2-copy", "qcow2-checkpoint-overlay") and path and os.path.isfile(path):
+        if (record.get("type") in ("qcow2-overlay", "qcow2-copy", "qcow2-checkpoint-overlay") and path
+                and record.get("backingIdentity")
+                and backing_matches(path, record["backingIdentity"], missing_ok=True)):
             os.unlink(path)
 
 def fail(code, message):
-    cleanup_records()
+    try:
+        cleanup_records()
+    except (OSError, BackingChanged, subprocess.SubprocessError):
+        # Preserve the journal so the operator can retry without touching a replacement.
+        pass
     structured_code = ""
     if str(message).startswith("DR_") and ":" in str(message):
         structured_code, message = str(message).split(":", 1)
@@ -2688,7 +2775,9 @@ else:
                 error = json.loads((result.stderr or "").strip().splitlines()[-1])
                 fail(46, f"{error.get('errorCode')}: {error.get('errorMessage')}")
             set_result = json.loads(result.stdout)
-            records.extend(set_result.get("records") or [])
+            for record in set_result.get("records", []):
+                record["backingIdentity"] = backing_identity(record["path"])
+                records.append(record)
         except (OSError, ValueError, IndexError) as exc:
             fail(46, f"immutable checkpoint set materialization failed: {exc}")
         disks = []
@@ -2720,8 +2809,7 @@ else:
                 sys.path.insert(0, os.path.dirname(checkpoint_tool))
                 from dr_checkpoint_store import storage_lock
                 with storage_lock({"planUuid": str(session.get("planUuid")), "disks": [{"provider": "RBD", "canonicalLocator": locator}]}):
-                    subprocess.run(["rbd", "info", source_rbd], check=True,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                    source_identity = backing_identity(f"rbd:{source_rbd}")
                     proof_result = subprocess.run(["rbd", "image-meta", "get", source_rbd, snapshot], check=False,
                                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                     reused_seal = proof_result.returncode == 0
@@ -2737,6 +2825,7 @@ else:
                         "state": "CREATING",
                         "type": "rbd-clone",
                         "backing": f"rbd:{source_rbd}",
+                        "sourceBackingIdentity": source_identity,
                         "snapshot": snapshot,
                         "retainedCheckpoint": existing_only or reused_seal,
                         "checkpointRef": checkpoint_ref,
@@ -2747,6 +2836,7 @@ else:
                     if not existing_only and not reused_seal:
                         subprocess.run(["rbd", "snap", "protect", snap_spec], check=True)
                     subprocess.run(["rbd", "clone", snap_spec, clone_spec], check=True)
+                    records[-1]["backingIdentity"] = backing_identity(f"rbd:{clone_spec}")
                     records[-1]["state"] = "CREATED"
             except subprocess.CalledProcessError as exc:
                 stderr = (exc.stderr or "").strip() if isinstance(exc.stderr, str) else ""
@@ -2819,6 +2909,7 @@ else:
             record.update({
                 "device": disk.get("device") or f"disk{index}",
                 "source": target_path,
+                "backingIdentity": backing_identity(record["path"]),
                 "sizeBytes": disk.get("sizeBytes") or disk.get("capacityBytes") or 0,
                 "command": command,
             })
@@ -5408,6 +5499,9 @@ PY
   ftctl_dr_runtime_json_string_field "plan_uuid" "${plan}"
   ftctl_dr_runtime_json_string_field "status_scope" "${status_scope}"
   [[ -n "${run}" ]] && ftctl_dr_runtime_json_string_field "run_uuid" "${run}"
+  if [[ "${state}" == "RELEASED" ]]; then
+    ftctl_dr_runtime_json_string_field "release_run_uuid" "$(ftctl_dr_runtime_state_get_from_path "${state_path}" "run")"
+  fi
   ftctl_dr_runtime_json_string_field "action" "${action}"
   ftctl_dr_runtime_json_string_field "state" "${state:-PLANNED}"
   ftctl_dr_runtime_json_string_field "step" "${step:-planned}"
@@ -5823,7 +5917,7 @@ ftctl_dr_runtime_action_state() {
     dr-failover) printf 'RUNNING|failover-accepted|1\n' ;;
     dr-failback) printf 'RUNNING|failback-accepted|1\n' ;;
     dr-reprotect) printf 'RUNNING|reprotect-accepted|1\n' ;;
-    dr-release) printf 'RELEASED|release-completed|100\n' ;;
+    dr-release) printf 'RUNNING|release-draining|40\n' ;;
     *) printf 'RUNNING|accepted|1\n' ;;
   esac
 }
@@ -6062,6 +6156,21 @@ ftctl_dr_runtime_action() {
 
   ftctl_dr_runtime_require_plan "${plan}" || return 2
   ftctl_dr_runtime_require_run "${run}" || return 2
+  local release_receipt
+  release_receipt="$(ftctl_dr_runtime_release_tombstone_path "${plan}")"
+  if [[ -f "${release_receipt}" ]]; then
+    if [[ "${action}" == "dr-release" ]] &&
+       jq -e --arg plan "${plan}" --arg run "${run}" \
+         '.plan_uuid == $plan and .run_uuid == $run and .state == "RELEASED"' "${release_receipt}" >/dev/null &&
+       ftctl_dr_runtime_restore_release_status "${plan}"; then
+      [[ "${json}" != "1" ]] || ftctl_dr_runtime_emit_state_json "${action}" "accepted" "${plan}" "${run}" \
+        "$(ftctl_dr_runtime_status_path "${plan}")" "0"
+      return 0
+    fi
+    [[ "${json}" != "1" ]] || ftctl_dr_runtime_emit_error_json "${action}" "${plan}" "${run}" \
+      "DR_WORKER_LEASE_LOST" "This Plan has a completed release receipt" 120
+    return 120
+  fi
   if [[ -n "${authority_sequence_floor}" && ! "${authority_sequence_floor}" =~ ^[0-9]+$ ]]; then
     [[ "${json}" == "1" ]] && ftctl_dr_runtime_emit_error_json "${action}" "${plan}" "${run}" \
       "authority_sequence_floor_invalid" "authority sequence floor must be a non-negative integer" 2
@@ -6108,16 +6217,27 @@ ftctl_dr_runtime_action() {
   if ftctl_dr_runtime_remote_source_transition "$(ftctl_dr_runtime_profile_path "${plan}")"; then
     remote_source_transition=1
   fi
-  if [[ "${action}" == "dr-release" && -f "${status_path}" ]]; then
+  if [[ "${action}" == "dr-release" ]]; then
+    local release_profile request_side
+    release_profile="$(ftctl_dr_runtime_profile_path "${plan}")"
     release_authority_side="$(ftctl_dr_runtime_state_get_from_path "${status_path}" "active_side")"
     release_authority_generation="$(ftctl_dr_runtime_state_get_from_path "${status_path}" "cloud_authority_generation")"
-    if [[ -n "${profile_file}" && -f "${profile_file}" ]]; then
-      release_resource_disposition="$(jq -r '.request.resourceDisposition // "RETAIN_OPERATIONAL_VM"' "${profile_file}" 2>/dev/null || printf 'RETAIN_OPERATIONAL_VM')"
-    elif [[ -f "$(ftctl_dr_runtime_profile_path "${plan}")" ]]; then
-      release_resource_disposition="$(jq -r '.request.resourceDisposition // "RETAIN_OPERATIONAL_VM"' "$(ftctl_dr_runtime_profile_path "${plan}")" 2>/dev/null || printf 'RETAIN_OPERATIONAL_VM')"
+    if [[ -f "${release_profile}" ]]; then
+      release_resource_disposition="$(jq -r '.request.resourceDisposition // "RETAIN_OPERATIONAL_VM"' "${release_profile}")" || return 2
+      request_side="$(jq -r '.request.releaseAuthoritySide // empty' "${release_profile}")" || return 2
+      case "${request_side}" in
+        SOURCE|TARGET) release_authority_side="${request_side}" ;;
+        "") ;;
+        *) return 2 ;;
+      esac
     fi
   fi
   ftctl_dr_runtime_write_state "${run_path}" "${plan}" "${run}" "${action}" "${state}" "${step}" "${progress}" "${external_ref}" ""
+  if [[ "${action}" == "dr-release" ]]; then
+    # The delegated worker reads the same authority from the pending status.
+    ftctl_dr_runtime_path_set "${run_path}" \
+      "active_side=${release_authority_side}" "cloud_authority_generation=${release_authority_generation}" || return $?
+  fi
   case "${action}" in
     dr-sync-pause|dr-sync-resume)
       ftctl_dr_runtime_inherit_resume_checkpoint "${plan}" "${run_path}" "${status_path}" || return $? ;;
@@ -6256,10 +6376,23 @@ ftctl_dr_runtime_action() {
           return "${rc}"
         fi
       fi
-      if [[ "${action}" == "dr-release" && "${rc:-0}" == "0" ]]; then
-        ftctl_dr_runtime_write_release_tombstone "${plan}" "${run}" "${run_path}" "${status_path}" \
-          "${release_authority_side:-SOURCE}" "${release_authority_generation}" \
-          "${release_resource_disposition}" || return $?
+      if [[ "${action}" == "dr-release" ]]; then
+        error_code="DR_RELEASE_DRAIN_PENDING"
+        if [[ "${rc:-0}" == "0" ]]; then
+          error_code="DR_RELEASE_RECEIPT_WRITE_FAILED"
+          ftctl_dr_runtime_write_release_tombstone "${plan}" "${run}" "${run_path}" "${status_path}" \
+            "${release_authority_side:-SOURCE}" "${release_authority_generation}" \
+            "${release_resource_disposition}" || rc=$?
+        fi
+        if [[ "${rc:-0}" != "0" ]]; then
+          ftctl_dr_runtime_path_set "${run_path}" "state=ERROR" "step=release-pending" \
+            "progress=100" "accepted=false" "error_code=${error_code}" "retryable=true" || true
+          cp -f "${run_path}" "${status_path}" || true
+          ftctl_dr_runtime_mark_worker_terminal "${run_path}" "${status_path}" "FAILED" "${rc}" "${error_code}" "true" "2"
+          [[ "${json}" != "1" ]] || ftctl_dr_runtime_emit_state_json "${action}" "error" "${plan}" "${run}" "${run_path}" "0"
+          return "${rc}"
+        fi
+        state="RELEASED" step="release-completed"
       fi
       ;;
     dr-test-failover|dr-test-prepare)
@@ -6407,12 +6540,16 @@ ftctl_dr_runtime_action() {
       fi
       ftctl_dr_runtime_cleanup_test_session "${plan}" "${run}" "${run_path}" "${status_path}" || rc=$?
       if [[ "${rc}" != "0" ]]; then
+        error_code="$(ftctl_dr_runtime_state_get_from_path "${run_path}" "error_code")"
+        [[ -n "${error_code}" ]] || error_code="DR_TEST_CLEANUP_FAILED"
         ftctl_dr_runtime_path_set "${run_path}" \
           "state=ERROR" \
           "step=test-cleanup-failed" \
           "progress=100" \
           "accepted=false" \
-          "error_code=DR_TEST_CLEANUP_FAILED" \
+          "error_code=${error_code}" \
+          "cleanup_required=true" \
+          "retryable=$([[ "${rc}" == "121" ]] && printf true || printf false)" \
           "updated_at=$(ftctl_now_iso8601)" || true
         cp -f "${run_path}" "${status_path}" 2>/dev/null || true
         chmod 0644 "${status_path}" 2>/dev/null || true
@@ -6645,28 +6782,17 @@ ftctl_dr_runtime_write_release_tombstone() {
   local resource_disposition="${7-RETAIN_OPERATIONAL_VM}"
   local tombstone_path now
 
-  tombstone_path="$(ftctl_dr_runtime_release_tombstone_path "${plan}")"
+  tombstone_path="$(ftctl_dr_runtime_persistent_release_path "${plan}")"
   now="$(ftctl_now_iso8601)"
-  ftctl_dr_runtime_path_set "${run_path}" \
-    "action=dr-release" "state=RELEASED" "step=release-completed" "progress=100" \
-    "active_side=${authority_side^^}" "cloud_authority_generation=${authority_generation}" \
-    "scheduler_state=STOPPED" "scheduler_desired_state=STOPPED" \
-    "control_state=STOPPED" "cycle_state=IDLE" "worker_state=SUCCEEDED" \
-    "protection_state=UNPROTECTED" "release_state=RELEASED" \
-    "resource_disposition=${resource_disposition}" \
-    "profile_removed=true" "runtime_removed=false" \
-    "vm_mutated=false" "storage_mutated=false" "network_mutated=false" \
-    "released_at=${now}" "accepted=true" "retryable=false" \
-    "error_code=" "error_message=" "updated_at=${now}" || return 2
-  cp -f "${run_path}" "${status_path}" || return 2
-  chmod 0644 "${status_path}" 2>/dev/null || true
   python3 - "${tombstone_path}" "${plan}" "${run}" "${authority_side^^}" \
-    "${authority_generation}" "${now}" "${resource_disposition}" <<'PY' || return 2
-import json
-import os
+    "${authority_generation}" "${now}" "${resource_disposition}" "${BASH_SOURCE[0]%/*}" <<'PY' || return 2
 import sys
 
-path, plan, run, active_side, generation, released_at, resource_disposition = sys.argv[1:8]
+from pathlib import Path
+
+path, plan, run, active_side, generation, released_at, resource_disposition, module_dir = sys.argv[1:9]
+sys.path.insert(0, module_dir)
+from dr_export_ownership import write_receipt
 payload = {
     "schema_version": 1,
     "contract_version": "dr-release-tombstone-v1",
@@ -6687,17 +6813,96 @@ payload = {
     "network_mutated": False,
     "released_at": released_at,
 }
-os.makedirs(os.path.dirname(path), exist_ok=True)
-tmp = path + ".tmp"
-with open(tmp, "w", encoding="utf-8") as fh:
-    json.dump(payload, fh, sort_keys=True, separators=(",", ":"))
-    fh.write("\n")
-os.replace(tmp, path)
+write_receipt(Path(path), payload)
 PY
-  rm -f "$(ftctl_dr_runtime_profile_path "${plan}")"
+  rm -f -- "$(ftctl_dr_runtime_profile_path "${plan}")" || return 2
+  ftctl_dr_runtime_path_set "${run_path}" \
+    "action=dr-release" "state=RELEASED" "step=release-completed" "progress=100" \
+    "active_side=${authority_side^^}" "cloud_authority_generation=${authority_generation}" \
+    "scheduler_state=STOPPED" "scheduler_desired_state=STOPPED" \
+    "control_state=STOPPED" "cycle_state=IDLE" "worker_state=SUCCEEDED" \
+    "protection_state=UNPROTECTED" "release_state=RELEASED" \
+    "resource_disposition=${resource_disposition}" \
+    "profile_removed=true" "runtime_removed=false" \
+    "vm_mutated=false" "storage_mutated=false" "network_mutated=false" \
+    "released_at=${now}" "accepted=true" "retryable=false" \
+    "error_code=" "error_message=" "updated_at=${now}" || return 2
+  cp -f "${run_path}" "${status_path}" || return 2
+  chmod 0644 "${status_path}" 2>/dev/null || true
   ftctl_log_event "dr-runtime" "dr.release.tombstone" "ok" "" "" \
     "plan=${plan} run=${run} active_side=${authority_side^^} generation=${authority_generation:-} resource_disposition=${resource_disposition}"
 }
+
+ftctl_dr_runtime_retire_detached_plan() (
+  local plan="${1-}" run="${2-}" role="${3-}" json="${4-0}" inspect="${5-0}"
+  local receipt root owner lock_path temp generation active_run reply
+  local uuid='^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'
+  if [[ ! "${plan}" =~ ${uuid} || ! "${run}" =~ ${uuid} || ! "${role}" =~ ^(source|target)$ ]]; then
+    ftctl_dr_runtime_emit_error_json dr-retire-detached-plan "${plan}" "${run}" DR_DETACHED_SCOPE_INVALID "Invalid Plan, Run or host role" 2
+    return 2
+  fi
+  receipt="$(ftctl_dr_runtime_release_tombstone_path "${plan}")"
+  root="$(ftctl_dr_ablestack_export_persist_dir "${plan}")"
+  owner="${root}/ownership.json"
+  if [[ "${inspect}" == 1 ]] && {
+      ! jq -e --arg plan "${plan}" '.plan_uuid == $plan and .state == "RELEASED"
+          and .scheduler_state == "STOPPED" and .profile_removed == true' "${receipt}" >/dev/null 2>&1 ||
+      ! jq -e --arg plan "${plan}" '.operation == "STOP" and (.scope == null or .scope == $plan)' "${owner}" >/dev/null 2>&1 ||
+      ! jq -e --arg plan "${plan}" '.planUuid == $plan and .desiredState == "STOPPED"
+          and .actualState == "STOPPED"' "${root}/intent.json" >/dev/null 2>&1; }; then
+    jq -nc --arg plan "${plan}" --arg run "${run}" '
+      {command:"dr-retire-detached-plan",result:"ok",accepted:true,plan_uuid:$plan,run_uuid:$run,
+       state:"PENDING",step:"detached-plan-retirement-pending",progress:100}'
+    return 0
+  fi
+  if [[ ! -f "${receipt}" ]]; then
+    ftctl_dr_runtime_action dr-release "${plan}" "${run}" "" "${role}" "" "" 1 0 true 0 >/dev/null || {
+      ftctl_dr_runtime_emit_error_json dr-retire-detached-plan "${plan}" "${run}" DR_DETACHED_DRAIN_PENDING "Plan scheduler drain did not complete" 120
+      return 120
+    }
+    receipt="$(ftctl_dr_runtime_release_tombstone_path "${plan}")"
+  fi
+  if ! jq -e --arg plan "${plan}" '.plan_uuid == $plan and .state == "RELEASED"
+      and .scheduler_state == "STOPPED" and .profile_removed == true' "${receipt}" >/dev/null; then
+    ftctl_dr_runtime_emit_error_json dr-retire-detached-plan "${plan}" "${run}" DR_DETACHED_RECEIPT_MISMATCH "Plan retirement receipt is unverified" 120
+    return 120
+  fi
+  if [[ "${inspect}" == 1 ]]; then
+    jq -nc --arg plan "${plan}" --arg run "${run}" '
+      {command:"dr-retire-detached-plan",result:"ok",accepted:true,plan_uuid:$plan,run_uuid:$run,
+       state:"RELEASED",step:"detached-plan-retired",progress:100,
+       scheduler_state:"STOPPED",export_state:"STOPPED",profile_removed:true}'
+    return 0
+  fi
+  lock_path="$(ftctl_dr_ablestack_target_export_lock_path "${plan}")"
+  ftctl_ensure_dir "$(dirname "${lock_path}")" "0750"
+  exec 203>"${lock_path}"
+  flock -w "${FTCTL_DR_TARGET_EXPORT_LOCK_TIMEOUT_SEC:-30}" 203 || return 93
+  generation=1
+  if [[ -f "${owner}" ]]; then
+    generation="$(jq -er --arg plan "${plan}" '
+      select(.scope == null or .scope == $plan)
+      | select(.generation | type == "number")
+      | .generation + (if .operation == "STOP" then 0 else 1 end)' "${owner}")" || return 93
+  fi
+  [[ "${generation}" =~ ^[1-9][0-9]*$ ]] || return 93
+  temp="$(mktemp)" || return 93
+  trap 'rm -f -- "${temp}"' EXIT
+  jq -n --arg plan "${plan}" --argjson generation "${generation}" '
+    {request:{actionIntent:"RELEASE",releaseExportAuthorityScope:$plan,exportGeneration:$generation}}' > "${temp}"
+  reply="$(ftctl_dr_ablestack_target_export_stop_unlocked "${plan}" 1 "${run}" "" "${temp}")" || {
+    ftctl_dr_runtime_emit_error_json dr-retire-detached-plan "${plan}" "${run}" DR_DETACHED_EXPORT_DRAIN_PENDING "Plan export drain did not complete" 93
+    return 93
+  }
+  jq -e --argjson generation "${generation}" '.state == "STOPPED" and .exportGeneration == $generation' <<< "${reply}" >/dev/null || return 93
+  active_run="$(jq -er '.run_uuid' "${receipt}")" || return 93
+  if [[ "${json}" == 1 ]]; then
+    jq -nc --arg plan "${plan}" --arg run "${run}" --arg releasedRun "${active_run}" --argjson gen "${generation}" '
+      {command:"dr-retire-detached-plan",result:"ok",accepted:true,plan_uuid:$plan,run_uuid:$run,
+       release_run_uuid:$releasedRun,state:"RELEASED",step:"detached-plan-retired",progress:100,
+       scheduler_state:"STOPPED",export_state:"STOPPED",exportGeneration:$gen,profile_removed:true}'
+  fi
+)
 
 ftctl_dr_runtime_restore_release_status() {
   local plan="${1-}" tombstone_path status_path contract plan_uuid run state step protection_state
@@ -8343,6 +8548,8 @@ ftctl_dr_runtime_capabilities() {
     "dr-failback-commit-status"
     "dr-failback-abort"
     "dr-release"
+    "dr-retire-detached-plan"
+    "dr-checkpoint-manage"
     "dr-status"
     "dr-transition-preflight"
     "dr-reconcile"
@@ -8378,6 +8585,47 @@ PY
   done
 }
 
+ftctl_dr_runtime_restore_completed_cycle_projection() {
+  local plan="${1-}" run="${2-}" path="${3-}" scheduler_path restore_points_path
+  local sequence token record manifest checkpoint durable_at source_at
+  [[ "$(ftctl_dr_runtime_state_get_from_path "${path}" step)" != "full-resync-completed" ]] || return 0
+
+  scheduler_path="$(ftctl_dr_runtime_plan_dir "${plan}")/scheduler/sequence.state"
+  [[ "$(ftctl_dr_runtime_state_get_from_path "${scheduler_path}" requested_cycle_owner_run)" == "${run}" \
+        && "$(ftctl_dr_runtime_state_get_from_path "${scheduler_path}" requested_cycle_state)" == "COMPLETED" \
+        && "$(ftctl_dr_runtime_state_get_from_path "${scheduler_path}" requested_cycle_mode)" == "FULL_RESEED" ]] || return 0
+  sequence="$(ftctl_dr_runtime_state_get_from_path "${scheduler_path}" requested_cycle_sequence)"
+  [[ "${sequence}" =~ ^[1-9][0-9]*$ ]] || return 0
+  token="${plan}:${sequence}"
+  restore_points_path="$(ftctl_dr_runtime_state_get_from_path "${path}" restore_points_path)"
+  [[ -n "${restore_points_path}" ]] || restore_points_path="$(ftctl_dr_runtime_plan_dir "${plan}")/restore-points.jsonl"
+  record="$(jq -sc --arg plan "${plan}" --arg run "${run}" --argjson seq "${sequence}" \
+    'map(select(.planUuid == $plan and .runUuid == $run and .checkpointSequence == $seq
+        and .state == "TARGET_READY" and (.cycleType == "full-reseed" or .cycleType == "full-seed")))
+      | if length == 1 then .[0] else empty end' "${restore_points_path}" 2>/dev/null)" || return 0
+  [[ -n "${record}" ]] || return 0
+  manifest="$(jq -r '.manifest // empty' <<< "${record}")"
+  checkpoint="$(jq -r '.checkpoint // empty' <<< "${record}")"
+  jq -e --arg plan "${plan}" --arg run "${run}" '.planUuid == $plan and .runUuid == $run' "${manifest}" >/dev/null 2>&1 || return 0
+  jq -e --arg plan "${plan}" --arg run "${run}" --arg token "${token}" --argjson seq "${sequence}" \
+    '.planUuid == $plan and .runUuid == $run and .sequence == $seq and .cycleToken == $token and .state == "TARGET_READY"
+      and .cycleCommitState == "LOCAL_DURABLE" and (.requestedMode == "FULL_RESEED" or .requestedMode == "FULL_SEED")
+      and (.targetDurableAt | type == "string")' "${checkpoint}" >/dev/null 2>&1 || return 0
+  durable_at="$(jq -r '.targetDurableAt' "${checkpoint}")"
+  source_at="$(jq -r '.sourceCheckpointAt // empty' "${checkpoint}")"
+  ftctl_dr_runtime_path_set "${path}" \
+    "state=READY" "step=full-resync-completed" "progress=100" \
+    "control_request_run_uuid=${run}" "requested_cycle_owner_run=${run}" \
+    "requested_cycle_sequence=${sequence}" "requested_cycle_state=COMPLETED" \
+    "checkpoint_sequence=${sequence}" "checkpoint_path=${checkpoint}" "manifest_path=${manifest}" \
+    "latest_completed_checkpoint_sequence=${sequence}" "latest_completed_cycle_token=${token}" \
+    "latest_completed_checkpoint_state=READY" "latest_completed_requested_mode=FULL_RESEED" \
+    "latest_completed_effective_mode=FULL_SEED" "latest_completed_producer_run_uuid=${run}" \
+    "latest_completed_target_durable_at=${durable_at}" "latest_completed_source_checkpoint_at=${source_at}" \
+    "data_commit_state=LOCAL_DURABLE" "target_durable=true" \
+    "cycle_state=IDLE" "worker_state=TERMINAL_PUBLISHED" "worker_exit_code=0" "error_code=" "error_message="
+}
+
 ftctl_dr_runtime_repair_requested_cycle_terminal() {
   local plan="${1-}" run="${2-}" path="${3-}"
   local state step progress owner requested_state mode commit_state durable sequence token expected_token
@@ -8388,6 +8636,10 @@ ftctl_dr_runtime_repair_requested_cycle_terminal() {
   [[ -n "${plan}" && -n "${run}" && -f "${path}" ]] || return 0
   terminal_path="$(ftctl_dr_runtime_run_journal_path "${plan}" "${run}" terminal)"
   terminal_state="$(ftctl_dr_runtime_journal_value "${terminal_path}" terminal_state)"
+  if [[ "${terminal_state}" == "SUCCEEDED" ]]; then
+    ftctl_dr_runtime_restore_completed_cycle_projection "${plan}" "${run}" "${path}"
+    return $?
+  fi
   if [[ -f "${terminal_path}" && "${terminal_state}" != "FAILED" ]]; then
     return 0
   fi
@@ -8554,9 +8806,17 @@ ftctl_dr_runtime_status() {
     path="$(ftctl_dr_runtime_status_path "${plan}")"
   fi
 
+  local release_receipt
+  release_receipt="$(ftctl_dr_runtime_release_tombstone_path "${plan}")"
   if [[ ! -f "${path}" && -z "${run}" ]]; then
     ftctl_dr_runtime_restore_release_status "${plan}" || true
     path="$(ftctl_dr_runtime_status_path "${plan}")"
+  elif [[ -n "${run}" && ! -f "$(ftctl_dr_runtime_run_path "${plan}" "${run}")" && -f "${release_receipt}" ]] &&
+       jq -e --arg plan "${plan}" --arg run "${run}" '.plan_uuid == $plan and .run_uuid == $run' \
+         "${release_receipt}" >/dev/null && ftctl_dr_runtime_restore_release_status "${plan}"; then
+    path="$(ftctl_dr_runtime_run_path "${plan}" "${run}")"
+    ftctl_dr_runtime_ensure_plan_dirs "${plan}"
+    cp -f "$(ftctl_dr_runtime_status_path "${plan}")" "${path}" || return $?
   fi
 
   if [[ ! -f "${path}" ]]; then

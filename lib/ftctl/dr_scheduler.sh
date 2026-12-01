@@ -1181,10 +1181,16 @@ ftctl_dr_scheduler_wait_for_ack() {
   local expected_request_run="${5-}" expected_session="${6-}" expected_epoch="${7-}"
   local expected_pid="${8-}" expected_start_ticks="${9-}"
   local ack_path deadline ack_generation ack_state ack_request_run ack_session ack_epoch ack_pid ack_start_ticks
+  local control_generation
   ack_path="$(ftctl_dr_scheduler_control_ack_path "${plan}")"
   [[ "${timeout_sec}" =~ ^[0-9]+$ ]] || timeout_sec="${FTCTL_DR_CONTROL_ACK_TIMEOUT_SEC}"
   deadline=$(( $(date +%s) + timeout_sec ))
   while (( $(date +%s) <= deadline )); do
+    control_generation="$(ftctl_dr_scheduler_control_generation "${plan}")"
+    # Only the current control generation can receive a new acknowledgement.
+    if [[ "${generation}" =~ ^[0-9]+$ ]] && (( control_generation > generation )); then
+      return 21
+    fi
     ack_generation="$(ftctl_state_read_kv "${ack_path}" "generation" 2>/dev/null || true)"
     ack_state="$(ftctl_state_read_kv "${ack_path}" "state" 2>/dev/null || true)"
     ack_request_run="$(ftctl_state_read_kv "${ack_path}" "request_run_uuid" 2>/dev/null || true)"
@@ -1564,14 +1570,14 @@ ftctl_dr_scheduler_resume_after_transition() {
   if [[ "${wait_rc}" != "0" ]]; then
     control_generation="$(ftctl_dr_scheduler_control_generation "${plan}")"
     control_command="$(ftctl_dr_scheduler_control_command "${plan}")"
-    if [[ "${wait_rc}" != "21" || "${control_generation}" != "${generation}" ||
+    if [[ "${wait_rc}" != "21" || "${control_generation}" -lt "${generation}" ||
           "${control_command}" != "run" ]] ||
         ! ftctl_dr_scheduler_active_worker_valid "${plan}" "${session}"; then
       return "${wait_rc}"
     fi
-    # A running worker can finish an in-flight RPO cycle before acknowledging
-    # the new generation. The live lease and unchanged RUN request prove that
-    # source protection is active while the protocol ACK converges.
+    # A later RUN request may supersede cleanup recovery. The live lease and
+    # current RUN command preserve protection while its acknowledgement settles.
+    generation="${control_generation}"
     control_state="RUNNING_PENDING_ACK"
   fi
   ack_generation="$(ftctl_state_read_kv "$(ftctl_dr_scheduler_control_ack_path "${plan}")" \
@@ -1672,6 +1678,7 @@ ftctl_dr_scheduler_update_state() {
   local state_path="${1-}" status_path="${2-}"
   shift 2
   ftctl_dr_runtime_path_set "${state_path}" "$@" || return $?
+  [[ "${state_path}" != "${status_path}" ]] || return 0
   ftctl_dr_runtime_atomic_copy "${state_path}" "${status_path}" "0644" || return $?
 }
 
@@ -1819,24 +1826,60 @@ ftctl_dr_scheduler_cycle_type() {
   fi
 }
 
+ftctl_dr_scheduler_write_fence() {
+  local plan="${1-}"
+  local expected_plan="${dr_write_plan:-}" lease authority
+  # Direct provider and FT/HA calls have no DR scheduler lease.
+  [[ -n "${expected_plan}" ]] || return 0
+  [[ "${plan}" == "${expected_plan}" ]] || return 120
+  [[ ! -f "$(ftctl_dr_runtime_release_tombstone_path "${plan}")" ]] || return 120
+  if [[ -n "${dr_write_lease:-}" ]]; then
+    lease="$(ftctl_dr_scheduler_lease_identity "${plan}")" || return 120
+    [[ "${lease}" == "${dr_write_lease}" ]] || return 120
+    [[ "$(ftctl_dr_scheduler_process_start_ticks "${worker_process_pid}")" == "${start_ticks}" ]] || return 120
+  fi
+  [[ "$(ftctl_dr_scheduler_current_authority_sequence "${plan}")" == "${dr_write_authority}" ]] || return 120
+  authority="$(ftctl_dr_scheduler_write_authority_snapshot "${plan}" "${dr_write_profile}")" || return 120
+  [[ "${authority}" == "${dr_write_snapshot}" ]] || return 120
+}
+
+ftctl_dr_scheduler_write_authority_snapshot() {
+  local plan="${1-}" profile="${2-}" session
+  session="$(ftctl_dr_runtime_active_failover_session_path "${plan}")"
+  [[ -f "${profile}" ]] || return 120
+  sha256sum -- "${profile}" || return 120
+  if [[ -f "${session}" ]]; then
+    sha256sum -- "${session}" || return 120
+  fi
+}
+
+ftctl_dr_scheduler_lease_identity() {
+  awk -F= '$1 ~ /^(plan_uuid|scheduler_session_uuid|lease_epoch|worker_pid|worker_start_ticks|worker_run_uuid|state)$/ {print $0}' \
+    "$(ftctl_dr_scheduler_lease_path "${1-}")"
+}
+
 ftctl_dr_scheduler_run_cycle() {
   local plan="${1-}" run="${2-}" profile_file="${3-}" sequence="${4-}" cycle_type="${5-}"
   local source_provider target_provider
+  local dr_write_plan="${plan}" dr_write_profile="${profile_file}" dr_write_authority dr_write_snapshot
+  dr_write_authority="$(ftctl_dr_scheduler_current_authority_sequence "${plan}")"
+  dr_write_snapshot="$(ftctl_dr_scheduler_write_authority_snapshot "${plan}" "${profile_file}")" || return 120
+  ftctl_dr_scheduler_write_fence "${plan}" || return $?
   source_provider="$(ftctl_dr_scheduler_profile_provider "${profile_file}" source)"
   target_provider="$(ftctl_dr_scheduler_profile_provider "${profile_file}" target)"
+  local output rc=0
   if [[ "${source_provider}" == "ABLESTACK" && "${target_provider}" == "ABLESTACK" ]]; then
-    ftctl_dr_ablestack_replication_cycle "${plan}" "${run}" "${profile_file}" "${sequence}" "${cycle_type}"
-    return $?
+    output="$(ftctl_dr_ablestack_replication_cycle "${plan}" "${run}" "${profile_file}" "${sequence}" "${cycle_type}")" || rc=$?
+  elif [[ "${source_provider}" == "ABLESTACK" && "${target_provider}" == "VMWARE" ]]; then
+    output="$(ftctl_dr_kvm_vmware_replication_cycle "${plan}" "${run}" "${profile_file}" "${sequence}" "${cycle_type}")" || rc=$?
+  elif [[ "${source_provider}" == "VMWARE" ]]; then
+    output="$(ftctl_dr_vmware_replication_cycle "${plan}" "${run}" "${profile_file}" "${sequence}" "${cycle_type}")" || rc=$?
+  else
+    return 66
   fi
-  if [[ "${source_provider}" == "ABLESTACK" && "${target_provider}" == "VMWARE" ]]; then
-    ftctl_dr_kvm_vmware_replication_cycle "${plan}" "${run}" "${profile_file}" "${sequence}" "${cycle_type}"
-    return $?
-  fi
-  if [[ "${source_provider}" == "VMWARE" ]]; then
-    ftctl_dr_vmware_replication_cycle "${plan}" "${run}" "${profile_file}" "${sequence}" "${cycle_type}"
-    return $?
-  fi
-  return 66
+  [[ "${rc}" == "0" ]] || return "${rc}"
+  ftctl_dr_scheduler_write_fence "${plan}" || return $?
+  printf '%s\n' "${output}"
 }
 
 ftctl_dr_scheduler_sleep_or_stop() {
@@ -1941,14 +1984,19 @@ ftctl_dr_scheduler_worker() {
   local initial_jitter cycle_jitter bandwidth_limit_mbps resource_retry_sec resource_retry_attempt resource_retry_delay
   local resource_error_code resource_error_message resource_step resource_component
   local source_retry_attempt source_retry_delay source_outage_since cleanup_retry_attempt cleanup_retry_delay
+  local snapshot_status
   local pending_resource_sequence pending_resource_cycle_type pending_resource_run pending_resource_request_bound
   local pending_source_sequence pending_source_cycle_type pending_source_run pending_source_request_bound
   local pending_cleanup_sequence pending_cleanup_cycle_type pending_cleanup_run pending_cleanup_request_bound
   local pending_reseed_sequence pending_reseed_cycle_type pending_reseed_run pending_reseed_request_bound
   local pending_reseed_reason pending_reseed_attempt automatic_reseed_guard_generation current_baseline_generation
   local scheduler_code_path scheduler_code_sha256 scheduler_started_at worker_process_pid
+  local dr_write_lease
 
   [[ -n "${plan}" && -n "${run}" && -f "${profile_file}" && -f "${state_path}" ]] || return 2
+  if [[ "$(ftctl_dr_runtime_state_get_from_path "${state_path}" step)" == "full-resync-completed" ]]; then
+    state_path="${status_path}"
+  fi
   ftctl_ensure_dir "$(ftctl_dr_scheduler_dir "${plan}")" "0755"
   session="$(ftctl_dr_scheduler_session_uuid "${plan}" "${profile_file}")"
   owner_lock_path="$(ftctl_dr_scheduler_owner_lock_path "${plan}")"
@@ -1969,6 +2017,7 @@ ftctl_dr_scheduler_worker() {
   start_ticks="$(ftctl_dr_scheduler_process_start_ticks "${worker_process_pid}" 2>/dev/null || true)"
   [[ "${start_ticks}" =~ ^[0-9]+$ ]] || start_ticks=0
   ftctl_dr_scheduler_write_heartbeat "${plan}" "${session}" "${lease_epoch}" "${run}" "${worker_process_pid}" "${start_ticks}"
+  dr_write_lease="$(ftctl_dr_scheduler_lease_identity "${plan}")" || return 120
   pid_path="$(ftctl_dr_scheduler_pid_path "${plan}" "${run}")"
   restore_points_path="$(ftctl_dr_scheduler_restore_points_path "${plan}")"
   sequence_path="$(ftctl_dr_scheduler_sequence_path "${plan}")"
@@ -2045,6 +2094,11 @@ ftctl_dr_scheduler_worker() {
   fi
 
   while true; do
+    if [[ "$(ftctl_dr_scheduler_lease_identity "${plan}")" != "${dr_write_lease}" ]]; then
+      ftctl_log_event "dr-runtime" "dr.scheduler.lease" "fail" "" "DR_WORKER_LEASE_LOST" "plan=${plan} run=${run}"
+      exec 205>&-
+      return 120
+    fi
     if ! ftctl_dr_scheduler_active_worker_valid "${plan}" "${session}" \
         && ! ftctl_dr_scheduler_repair_self_ownership "${plan}" "${session}" "${lease_epoch}" "${run}" "${worker_process_pid}" "${start_ticks}"; then
       ftctl_dr_scheduler_update_state "${state_path}" "${status_path}" \
@@ -2336,6 +2390,11 @@ ftctl_dr_scheduler_worker() {
     fi
     ftctl_dr_scheduler_slot_release 203
     ftctl_dr_scheduler_lock_release "${plan}" "cycle" 202
+    if [[ "${rc}" == "120" && "$(ftctl_dr_scheduler_lease_identity "${plan}")" != "${dr_write_lease}" ]]; then
+      ftctl_log_event "dr-runtime" "dr.scheduler.lease" "fail" "" "DR_WORKER_LEASE_LOST" "plan=${plan} run=${cycle_run} sequence=${sequence}"
+      exec 205>&-
+      return 120
+    fi
     if [[ "${rc}" == "107" ]]; then
       ftctl_dr_scheduler_update_state "${state_path}" "${status_path}" \
         "step=waiting-checkpoint-publication" "cycle_state=WAITING_CHECKPOINT" \
@@ -2437,6 +2496,14 @@ ftctl_dr_scheduler_worker() {
         continue
       fi
       if [[ "${rc}" == "99" ]]; then
+        snapshot_status="$(ftctl_dr_vmware_source_snapshot_status_path "${plan}")"
+        error_code="$(jq -r '.cleanupErrorCode // empty' "${snapshot_status}" 2>/dev/null || true)"
+        case "${error_code}" in
+          DR_VMWARE_SNAPSHOT_OWNERSHIP_CONFLICT|DR_VMWARE_SNAPSHOT_ACCESS_DENIED|DR_VMWARE_SNAPSHOT_CLEANUP_FAILED|DR_SOURCE_SITE_UNAVAILABLE)
+            error_message="$(jq -r '.cleanupMessage // empty' "${snapshot_status}")"
+            ;;
+          *) error_code="DR_VMWARE_SNAPSHOT_CLEANUP_PENDING" ; error_message="" ;;
+        esac
         now="$(ftctl_now_iso8601)"
         cleanup_retry_attempt=$((cleanup_retry_attempt + 1))
         cleanup_retry_delay="$(ftctl_dr_scheduler_source_retry_delay "${plan}" "${cleanup_retry_attempt}")"
@@ -2468,11 +2535,11 @@ ftctl_dr_scheduler_worker() {
           "retryable=true" \
           "retry_after_sec=${cleanup_retry_delay}" \
           "next_retry_at=$(ftctl_dr_scheduler_iso_from_epoch $(( $(date +%s) + cleanup_retry_delay )))" \
-          "error_code=DR_VMWARE_SNAPSHOT_CLEANUP_PENDING" \
-          "error_message=The previous durable VMware source snapshot is awaiting cleanup" \
+          "error_code=${error_code}" \
+          "error_message=${error_message:-The previous VMware source snapshot is awaiting cleanup}" \
           "updated_at=${now}" || true
         ftctl_log_event "dr-runtime" "dr.scheduler.snapshot-cleanup" "wait" "" "99" \
-          "plan=${plan} run=${cycle_run} sequence=${sequence} retry_attempt=${cleanup_retry_attempt} retry_after=${cleanup_retry_delay}"
+          "plan=${plan} run=${cycle_run} sequence=${sequence} reason=${error_code} retryable=true retry_attempt=${cleanup_retry_attempt} retry_after=${cleanup_retry_delay}"
         ftctl_dr_scheduler_sleep_or_stop "${plan}" "${cleanup_retry_delay}" "${control_generation}" || true
         continue
       fi
@@ -2563,6 +2630,10 @@ ftctl_dr_scheduler_worker() {
         114) error_code="DR_ABLESTACK_INCREMENTAL_APPLY_FAILED" ;;
         115) error_code="DR_QCOW2_OFFLINE_TRANSFER_FAILED" ;;
         116) error_code="DR_QCOW2_BASELINE_NOT_DURABLE" ;;
+        117) error_code="DR_VMWARE_SNAPSHOT_ACCESS_DENIED" ;;
+        118) error_code="DR_VMWARE_SNAPSHOT_CREATE_FAILED" ;;
+        119) error_code="DR_TARGET_ARTIFACT_CHANGED" ;;
+        120) error_code="DR_WORKER_LEASE_LOST" ;;
         66) error_code="DR_UNSUPPORTED_DIRECTION" ;;
         *) error_code="DR_REPLICATION_CYCLE_FAILED" ;;
       esac
@@ -2573,6 +2644,13 @@ ftctl_dr_scheduler_worker() {
         failed_component="kvm-vddk-writer"
       fi
       case "${error_code}" in
+        DR_VMWARE_SNAPSHOT_ACCESS_DENIED|DR_VMWARE_SNAPSHOT_CREATE_FAILED)
+          snapshot_status="$(ftctl_dr_vmware_source_snapshot_status_path "${plan}")"
+          error_message="$(jq -r '.message // "Could not create VMware source snapshot"' "${snapshot_status}" 2>/dev/null)" \
+            || error_message="Could not create VMware source snapshot"
+          data_commit_state="NOT_STARTED"
+          cycle_retry_mode="FULL_RETRY"
+          ;;
         DR_CBT_METRICS_INVALID)
           error_message="Disk data was copied, but the cycle metrics could not be validated"
           data_commit_state="DATA_COPIED_METADATA_FAILED"
@@ -2582,6 +2660,11 @@ ftctl_dr_scheduler_worker() {
           error_message="Disk data was copied, but the local cycle metadata commit failed"
           data_commit_state="LOCAL_COMMIT_FAILED"
           cycle_retry_mode="RESEED_REQUIRED"
+          ;;
+        DR_TARGET_ARTIFACT_CHANGED|DR_WORKER_LEASE_LOST)
+          error_message="DR write rejected because the target backing or active ownership changed"
+          data_commit_state="BLOCKED"
+          cycle_retry_mode="OPERATOR_REPAIR_REQUIRED"
           ;;
         DR_CBT_RESEED_LOOP_DETECTED|DR_CBT_BASELINE_NOT_DURABLE)
           error_message="Automatic reseed was blocked until the CBT baseline is repaired or explicitly reset"
@@ -2917,6 +3000,12 @@ ftctl_dr_scheduler_worker() {
       fi
     fi
 
+    if [[ "${cycle_request_bound}" == "true" && "${state_path}" == "$(ftctl_dr_runtime_run_path "${plan}" "${cycle_run}")" ]]; then
+      # A requested full seed may also have launched this scheduler. Later
+      # cycles publish only Plan state after that Run's terminal is committed.
+      state_path="${status_path}"
+    fi
+
     if [[ "${max_cycles}" =~ ^[1-9][0-9]*$ && "${sequence}" -ge "${max_cycles}" ]]; then
       now="$(ftctl_now_iso8601)"
       ftctl_dr_scheduler_update_state "${state_path}" "${status_path}" \
@@ -3017,8 +3106,10 @@ ftctl_dr_scheduler_start() {
   (
     trap - EXIT
     unset FTCTL_HELD_LOCK_FILE
+    # The caller may own the transition lock while launching this worker.
+    FTCTL_DR_TRANSITION_LOCK_HELD=0
     ftctl_dr_scheduler_worker "${plan}" "${run}" "${profile_file}" "${state_path}" "${status_path}"
-  ) >> "${log_path}" 2>&1 &
+  ) 203>&- >> "${log_path}" 2>&1 &
   pid="$!"
   printf '%s\n' "${pid}" > "${pid_path}"
   now="$(ftctl_now_iso8601)"

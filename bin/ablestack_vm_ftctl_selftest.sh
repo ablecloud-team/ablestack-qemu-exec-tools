@@ -291,6 +291,7 @@ selftest_prepare_config_file() {
   selftest_prepare_installed_cli_wrapper
   cat > "${SELFTEST_CONFIG}" <<EOF
 FTCTL_RUN_DIR="${SELFTEST_ROOT}/run"
+FTCTL_DR_TARGET_EXPORT_PERSIST_ROOT="${SELFTEST_ROOT}/export-state"
 FTCTL_LOG_DIR="${SELFTEST_ROOT}/log"
 FTCTL_EVENTS_LOG="${SELFTEST_ROOT}/log/events.log"
 FTCTL_STATE_DIR="${SELFTEST_ROOT}/state"
@@ -6555,7 +6556,7 @@ JSON
     --json)"
   selftest_assert_contains "${out}" '"state":"RELEASED"' "release state"
   selftest_assert_contains "${out}" '"step":"release-completed"' "release step"
-  local release_tombstone="${SELFTEST_ROOT}/run/dr-runtime/plans/plan-control/release.json"
+  local release_tombstone="${SELFTEST_ROOT}/export-state/plan-control/release.json"
   [[ -f "${release_tombstone}" ]] || selftest_fail "release tombstone must be persisted"
   selftest_assert_file_contains "${release_tombstone}" '"contract_version":"dr-release-tombstone-v1"'
   selftest_assert_file_contains "${release_tombstone}" '"vm_mutated":false'
@@ -6770,9 +6771,12 @@ selftest_case_dr_ablestack_rbd_target_prepare_preserves_empty_source_format() {
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "${call_log}"
 if [[ "\$1" == "info" ]]; then
-  exit 2
+  [[ -f "${SELFTEST_ROOT}/mock-rbd-image" ]] || exit 2
+  printf '{"id":"test-rbd-id","block_name_prefix":"rbd_data.test-rbd-id"}\n'
+  exit 0
 fi
 if [[ "\$1" == "create" ]]; then
+  touch "${SELFTEST_ROOT}/mock-rbd-image"
   exit 0
 fi
 exit 0

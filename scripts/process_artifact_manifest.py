@@ -27,6 +27,7 @@ TARGETS = (
     ("rocky", "9.6", "rocky/ABLESTACK-Tools-rocky9.6-{version}.iso"),
     ("rocky", "9.7", "rocky/ABLESTACK-Tools-rocky9.7-{version}.iso"),
     ("rocky", "9.8", "rocky/ABLESTACK-Tools-rocky9.8-{version}.iso"),
+    ("rocky", "9.9", "rocky/ABLESTACK-Tools-rocky9.9-{version}.iso"),
     ("rocky", "10.2", "rocky/ABLESTACK-Tools-rocky10.2-{version}.iso"),
     ("ubuntu", "22.04,24.04,26.04", "ubuntu/ABLESTACK-Tools-ubuntu-{version}.iso"),
     ("windows", "2022,2025", "windows/ABLESTACK-Tools-windows-{version}.iso"),

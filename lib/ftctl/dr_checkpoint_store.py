@@ -2,7 +2,7 @@
 # Licensed to the Apache Software Foundation (ASF) under one
 # or more contributor license agreements. See the NOTICE file
 # distributed with this work for additional information.
-"""Shared checkpoint leases, retention preview and explicit set cleanup."""
+"""Shared checkpoint leases, retention preview and checkpoint set cleanup."""
 import contextlib
 import concurrent.futures
 import fcntl
@@ -13,8 +13,11 @@ import time
 import uuid
 
 
+FILE_CHECKPOINT_LOCK_WAIT_SECONDS = 60
+
+
 @contextlib.contextmanager
-def storage_lock(contract):
+def storage_lock(contract, *, wait_seconds=0):
     """One plan lock on the target storage, including across worker hosts."""
     from dr_checkpoint import digest, CheckpointError
     first = contract["disks"][0]
@@ -22,10 +25,16 @@ def storage_lock(contract):
         root = Path(first["storageRoot"]).resolve() / ".ftctl-dr-checkpoints" / contract["planUuid"]
         root.mkdir(parents=True, exist_ok=True)
         with (root / "retention.lock").open("a+") as handle:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise CheckpointError("DR_CHECKPOINT_BUSY: shared storage operation in progress") from exc
+            deadline = time.monotonic() + wait_seconds
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as exc:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise CheckpointError("DR_CHECKPOINT_BUSY: shared storage operation in progress") from exc
+                    time.sleep(min(0.2, remaining))
             yield lambda: None
         return
     import rados
@@ -77,7 +86,7 @@ def overlay_guard(backing, output):
     root = Path(*parts[:index])
     plan = parts[index + 1]
     contract = {"planUuid": plan, "disks": [{"provider": "FILE", "storageRoot": str(root)}]}
-    with storage_lock(contract):
+    with storage_lock(contract, wait_seconds=FILE_CHECKPOINT_LOCK_WAIT_SECONDS):
         if not backing.is_file():
             raise RuntimeError("DR_CHECKPOINT_ARTIFACT_MISSING")
         atomic_json(root / ".ftctl-dr-checkpoints" / plan / "pins" / (digest(str(output)) + ".json"),
@@ -175,7 +184,10 @@ class Store:
                  "protectedReasons": [], "disks": [], "completedDevices": journal.get("completed", [])}
         for record in proof["records"]:
             locator = record.get("checkpointPath") or record.get("snapshot")
-            entry["disks"].append({"device": record["device"], "locator": locator})
+            disk = {"device": record["device"], "locator": locator}
+            if self.file and record["metadata"].get("copyStats"):
+                disk["copyStats"] = record["metadata"]["copyStats"]
+            entry["disks"].append(disk)
             if entry["state"] == "DELETED" or record["device"] in entry["completedDevices"]:
                 continue
             try:
@@ -235,11 +247,12 @@ class Store:
                 entry["error"] = str(exc)[:500]
         return entry
 
-    def preview(self):
+    def preview(self, detached=False):
         from dr_checkpoint import CheckpointError
         count = self.request.get("keepCount", 5)
         days = self.request.get("keepDays", 0)
-        if type(count) is not int or count < 2 or count > 10000 or type(days) is not int or days < 0 or days > 36500:
+        minimum_count = 0 if detached else 2
+        if type(count) is not int or count < minimum_count or count > 10000 or type(days) is not int or days < 0 or days > 36500:
             raise CheckpointError("DR_CHECKPOINT_POLICY_INVALID")
         proofs = self.proofs()
         if not self.file:
@@ -320,13 +333,67 @@ class Store:
             raise
 
 
-def execute(request):
+def automatic_cleanup(store, pairs, attempt, check):
     from dr_checkpoint import CheckpointError
-    store = Store(request)
+    key = "ftctl-dr-gc-automatic"
+    sequence, budget = attempt["sequence"], attempt["budget"]
+    receipt = store.record(key)
+    if receipt and sequence < receipt["sequence"]:
+        raise CheckpointError("DR_CHECKPOINT_AUTO_ATTEMPT_STALE")
+    if receipt and sequence == receipt["sequence"]:
+        if receipt["state"] == "COMPLETED":
+            return receipt
+    else:
+        if receipt and receipt["state"] != "COMPLETED":
+            raise CheckpointError("DR_CHECKPOINT_AUTO_ATTEMPT_PENDING")
+        candidates = sorted(
+            (entry for _, entry in pairs if entry["state"] != "DELETED" and entry["eligible"]),
+            key=lambda entry: (entry["state"] != "DELETING", entry["createdEpoch"], entry["sequence"]))
+        selected = [{field: entry[field] for field in ("checkpointRef", "manifestSha256")}
+                    for entry in candidates[:budget]]
+        retained = {}
+        for _, entry in pairs:
+            for reason in entry["protectedReasons"]:
+                retained[reason] = retained.get(reason, 0) + 1
+        receipt = {"sequence": sequence, "budget": budget, "state": "RUNNING",
+                   "selected": selected, "retainedByReason": retained}
+        check()
+        store.record(key, receipt)
+
+    by_ref = {entry["checkpointRef"]: (proof, entry) for proof, entry in pairs}
+    results = []
+    for item in receipt["selected"]:
+        ref = item["checkpointRef"]
+        if ref not in by_ref or by_ref[ref][0]["manifestSha256"] != item["manifestSha256"]:
+            raise CheckpointError("DR_CHECKPOINT_AUTO_SELECTION_STALE")
+        proof, entry = by_ref[ref]
+        if entry["protectedReasons"]:
+            results.append(dict(item, state="BLOCKED", reasons=entry["protectedReasons"]))
+            continue
+        entry.update(store.delete(proof, entry, check))
+        entry["eligible"] = False
+        results.append(dict(item, state=entry["state"]))
+    receipt.update(state="COMPLETED", results=results)
+    check()
+    store.record(key, receipt)
+    return receipt
+
+
+def execute(request, *, detached=False):
+    from dr_checkpoint import CheckpointError
     selected = request.get("selected", [])
-    guard = storage_lock(store.contract) if selected else contextlib.nullcontext(lambda: None)
+    attempt = request.get("automatic")
+    if attempt is not None:
+        if (detached or selected or not isinstance(attempt, dict)
+                or type(attempt.get("sequence")) is not int or attempt["sequence"] <= 0
+                or type(attempt.get("budget")) is not int or not 1 <= attempt["budget"] <= 10):
+            raise CheckpointError("DR_CHECKPOINT_AUTO_REQUEST_INVALID")
+        request = dict(request, reason="Automatic checkpoint cleanup " + str(attempt["sequence"]))
+    store = Store(request)
+    guard = storage_lock(store.contract) if selected or attempt is not None else contextlib.nullcontext(lambda: None)
     with guard as check:
-        pairs = store.preview()
+        pairs = store.preview(detached=detached)
+        receipt = automatic_cleanup(store, pairs, attempt, check) if attempt is not None else None
         if selected:
             if not str(request.get("reason", "")).strip():
                 raise CheckpointError("DR_CHECKPOINT_REASON_REQUIRED")
@@ -342,6 +409,9 @@ def execute(request):
             for proof,entry in chosen:
                 entry.update(store.delete(proof, entry, check))
                 entry["eligible"] = False
-        return {"state": "READY", "planUuid": request["planUuid"], "sets": [e for p,e in pairs],
-                "physicalBytesMeaning": "ALLOCATED_NOT_EXCLUSIVE" if store.file else "UNAVAILABLE",
-                "automaticCleanup": False}
+        result = {"state": "READY", "planUuid": request["planUuid"], "sets": [entry for _, entry in pairs],
+                  "physicalBytesMeaning": "ALLOCATED_NOT_EXCLUSIVE" if store.file else "UNAVAILABLE",
+                  "automaticCleanup": receipt is not None}
+        if receipt is not None:
+            result["automaticReceipt"] = receipt
+        return result
