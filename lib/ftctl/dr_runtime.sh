@@ -8276,6 +8276,7 @@ ftctl_dr_runtime_failback_abort() {
   local plan="${1-}" run="${2-}" session_id="${3-}" phase="${4-commit}"
   local target_power_state="${5-POWERED_ON}" source_power_state="${6-POWERED_OFF}" json="${7-0}"
   local run_path status_path current_session current_rollback_state current_failback_phase now generation
+  local canceled_run=false
   if [[ "${phase}" == "0" || "${phase}" == "1" ]]; then
     json="${phase}"
     phase="commit"
@@ -8285,12 +8286,14 @@ ftctl_dr_runtime_failback_abort() {
   run_path="$(ftctl_dr_runtime_run_path "${plan}" "${run}")"
   status_path="$(ftctl_dr_runtime_status_path "${plan}")"
   current_session="$(ftctl_dr_runtime_state_get_from_path "${run_path}" "failback_session_id")"
-  if [[ -z "${current_session}" &&
-        "$(ftctl_dr_runtime_state_get_from_path "${run_path}" action)" == "dr-cancel" &&
+  if [[ "$(ftctl_dr_runtime_state_get_from_path "${run_path}" action)" == "dr-cancel" &&
         "$(ftctl_dr_runtime_state_get_from_path "${run_path}" control_request_run_uuid)" == "${run}" &&
         "$(ftctl_dr_runtime_state_get_from_path "${run_path}" terminal_authoritative)" == "true" &&
         "$(ftctl_dr_runtime_state_get_from_path "${run_path}" runtime_endpoints_drained)" == "true" &&
         "$(ftctl_dr_runtime_state_get_from_path "${run_path}" transfer_activity_state)" == "CANCELED" ]]; then
+    canceled_run=true
+  fi
+  if [[ -z "${current_session}" && "${canceled_run}" == "true" ]]; then
     # A cancel before the reverse checkpoint can finish before the runtime
     # state gains a session ID. Use this Run's durable operation session.
     current_session="$(jq -er --arg plan "${plan}" --arg run "${run}" '
@@ -8330,6 +8333,14 @@ ftctl_dr_runtime_failback_abort() {
     "cloud_lifecycle_state=ROLLBACK_FENCING" "updated_at=$(ftctl_now_iso8601)" || return 2
   ftctl_dr_runtime_publish_status "${run_path}" "${status_path}" || return 2
   if [[ "${phase}" == "prepare" ]]; then
+    if [[ "${canceled_run}" == "true" ]]; then
+      # The STOP barrier and the exact Run's drained cancel take precedence
+      # over a late transfer failure. Publish the typed fence acknowledgement.
+      ftctl_dr_runtime_path_set "${run_path}" \
+        "state=CANCELED" "step=cancel-completed" "accepted=true" "progress=100" \
+        "error_code=" "error_message=" "failed_component=" || return 2
+      ftctl_dr_runtime_publish_status "${run_path}" "${status_path}" || return 2
+    fi
     ftctl_log_event "dr-runtime" "dr.failback.abort.prepare" "ok" "" "" \
       "plan=${plan} run=${run} session=${session_id} generation=${generation}"
     [[ "${json}" == "1" ]] && ftctl_dr_runtime_emit_state_json \

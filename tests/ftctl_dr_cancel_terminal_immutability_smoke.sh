@@ -80,7 +80,7 @@ run_path="$(ftctl_dr_runtime_run_path "${plan}" "${run}")"
 session_path="$(ftctl_dr_runtime_failback_session_path "${plan}" "${run}")"
 mkdir -p "$(dirname "${session_path}")"
 : > "${run_path}"
-ftctl_dr_runtime_path_set "${run_path}" "plan=${plan}" "run=${run}" "action=dr-cancel" "state=CANCELED" \
+ftctl_dr_runtime_path_set "${run_path}" "plan=${plan}" "run=${run}" "action=dr-cancel" "state=ERROR" "accepted=false" "error_code=DR_FAILBACK_REVERSE_SYNC_FAILED" \
   "control_request_run_uuid=${run}" "terminal_authoritative=true" "runtime_endpoints_drained=true" "transfer_activity_state=CANCELED"
 jq -nc --arg plan "${plan}" --arg run "${run}" '{planUuid:$plan,runUuid:$run,sessionId:($plan + ":" + $run)}' > "${session_path}"
 ftctl_dr_scheduler_request_and_wait() { printf '5\n'; }
@@ -93,5 +93,8 @@ fi
 ftctl_dr_runtime_failback_abort "${plan}" "${run}" "${plan}:${run}" prepare POWERED_ON POWERED_OFF 1
 grep -Fx "failback_session_id=${plan}:${run}" "${run_path}"
 grep -Fx 'rollback_state=FENCED' "${run_path}"
+grep -Fx 'state=CANCELED' "${run_path}"
+grep -Fx 'accepted=true' "${run_path}"
+grep -Fx 'error_code=' "${run_path}"
 
 echo 'ftctl DR cancel terminal immutability smoke: PASS'
