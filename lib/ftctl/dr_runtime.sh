@@ -8512,6 +8512,47 @@ PY
   done
 }
 
+ftctl_dr_runtime_restore_completed_cycle_projection() {
+  local plan="${1-}" run="${2-}" path="${3-}" scheduler_path restore_points_path
+  local sequence token record manifest checkpoint durable_at source_at
+  [[ "$(ftctl_dr_runtime_state_get_from_path "${path}" step)" != "full-resync-completed" ]] || return 0
+
+  scheduler_path="$(ftctl_dr_runtime_plan_dir "${plan}")/scheduler/sequence.state"
+  [[ "$(ftctl_dr_runtime_state_get_from_path "${scheduler_path}" requested_cycle_owner_run)" == "${run}" \
+        && "$(ftctl_dr_runtime_state_get_from_path "${scheduler_path}" requested_cycle_state)" == "COMPLETED" \
+        && "$(ftctl_dr_runtime_state_get_from_path "${scheduler_path}" requested_cycle_mode)" == "FULL_RESEED" ]] || return 0
+  sequence="$(ftctl_dr_runtime_state_get_from_path "${scheduler_path}" requested_cycle_sequence)"
+  [[ "${sequence}" =~ ^[1-9][0-9]*$ ]] || return 0
+  token="${plan}:${sequence}"
+  restore_points_path="$(ftctl_dr_runtime_state_get_from_path "${path}" restore_points_path)"
+  [[ -n "${restore_points_path}" ]] || restore_points_path="$(ftctl_dr_runtime_plan_dir "${plan}")/restore-points.jsonl"
+  record="$(jq -sc --arg plan "${plan}" --arg run "${run}" --argjson seq "${sequence}" \
+    'map(select(.planUuid == $plan and .runUuid == $run and .checkpointSequence == $seq
+        and .state == "TARGET_READY" and (.cycleType == "full-reseed" or .cycleType == "full-seed")))
+      | if length == 1 then .[0] else empty end' "${restore_points_path}" 2>/dev/null)" || return 0
+  [[ -n "${record}" ]] || return 0
+  manifest="$(jq -r '.manifest // empty' <<< "${record}")"
+  checkpoint="$(jq -r '.checkpoint // empty' <<< "${record}")"
+  jq -e --arg plan "${plan}" --arg run "${run}" '.planUuid == $plan and .runUuid == $run' "${manifest}" >/dev/null 2>&1 || return 0
+  jq -e --arg plan "${plan}" --arg run "${run}" --arg token "${token}" --argjson seq "${sequence}" \
+    '.planUuid == $plan and .runUuid == $run and .sequence == $seq and .cycleToken == $token and .state == "TARGET_READY"
+      and .cycleCommitState == "LOCAL_DURABLE" and (.requestedMode == "FULL_RESEED" or .requestedMode == "FULL_SEED")
+      and (.targetDurableAt | type == "string")' "${checkpoint}" >/dev/null 2>&1 || return 0
+  durable_at="$(jq -r '.targetDurableAt' "${checkpoint}")"
+  source_at="$(jq -r '.sourceCheckpointAt // empty' "${checkpoint}")"
+  ftctl_dr_runtime_path_set "${path}" \
+    "state=READY" "step=full-resync-completed" "progress=100" \
+    "control_request_run_uuid=${run}" "requested_cycle_owner_run=${run}" \
+    "requested_cycle_sequence=${sequence}" "requested_cycle_state=COMPLETED" \
+    "checkpoint_sequence=${sequence}" "checkpoint_path=${checkpoint}" "manifest_path=${manifest}" \
+    "latest_completed_checkpoint_sequence=${sequence}" "latest_completed_cycle_token=${token}" \
+    "latest_completed_checkpoint_state=READY" "latest_completed_requested_mode=FULL_RESEED" \
+    "latest_completed_effective_mode=FULL_SEED" "latest_completed_producer_run_uuid=${run}" \
+    "latest_completed_target_durable_at=${durable_at}" "latest_completed_source_checkpoint_at=${source_at}" \
+    "data_commit_state=LOCAL_DURABLE" "target_durable=true" \
+    "cycle_state=IDLE" "worker_state=TERMINAL_PUBLISHED" "worker_exit_code=0" "error_code=" "error_message="
+}
+
 ftctl_dr_runtime_repair_requested_cycle_terminal() {
   local plan="${1-}" run="${2-}" path="${3-}"
   local state step progress owner requested_state mode commit_state durable sequence token expected_token
@@ -8522,6 +8563,10 @@ ftctl_dr_runtime_repair_requested_cycle_terminal() {
   [[ -n "${plan}" && -n "${run}" && -f "${path}" ]] || return 0
   terminal_path="$(ftctl_dr_runtime_run_journal_path "${plan}" "${run}" terminal)"
   terminal_state="$(ftctl_dr_runtime_journal_value "${terminal_path}" terminal_state)"
+  if [[ "${terminal_state}" == "SUCCEEDED" ]]; then
+    ftctl_dr_runtime_restore_completed_cycle_projection "${plan}" "${run}" "${path}"
+    return $?
+  fi
   if [[ -f "${terminal_path}" && "${terminal_state}" != "FAILED" ]]; then
     return 0
   fi
