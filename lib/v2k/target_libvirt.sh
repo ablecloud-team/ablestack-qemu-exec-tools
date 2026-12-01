@@ -201,8 +201,8 @@ v2k_target_generate_libvirt_xml() {
   vm="$(jq -r '.target.libvirt.name' "${manifest}")"
 
   local vcpu mem_mib
-  vcpu="$(jq -r '.source.vm.cpu // 2' "${manifest}")"
-  mem_mib="$(jq -r '.source.vm.memory_mb // 2048' "${manifest}")"
+  vcpu="$(jq -r '.target.compute.cpuNumber // .source.vm.cpu // 2' "${manifest}")"
+  mem_mib="$(jq -r '.target.compute.memoryMiB // .source.vm.memory_mb // 2048' "${manifest}")"
 
   local fw secure_boot tpm
   fw="$(jq -r '.source.vm.firmware // empty' "${manifest}")"

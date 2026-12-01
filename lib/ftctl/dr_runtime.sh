@@ -753,14 +753,28 @@ PY
 }
 
 ftctl_dr_runtime_save_profile() {
-  local plan="${1-}" profile_file="${2-}"
-  local redacted
+  local plan="${1-}" profile_file="${2-}" operation_run="${3-}"
+  local redacted operation_profile manifest_tool
 
   [[ -n "${profile_file}" ]] || return 0
   ftctl_dr_runtime_validate_profile_file "${profile_file}" || return $?
   ftctl_dr_runtime_ensure_plan_dirs "${plan}"
-  ftctl_dr_runtime_save_credentials "${plan}" "${profile_file}" || return $?
   redacted="$(ftctl_dr_runtime_redacted_profile_json "${profile_file}")" || return $?
+  if jq -e '(.request // {}) | has("targetCompute")' <<< "${redacted}" >/dev/null; then
+    if [[ -n "${operation_run}" ]]; then
+      manifest_tool="$(ftctl_guestprep_manifest_tool)" || return 2
+      python3 "${manifest_tool}" validate-compute --profile "${profile_file}" \
+        --plan "${plan}" --run "${operation_run}" || return $?
+      operation_profile="$(ftctl_dr_runtime_run_path "${plan}" "${operation_run}").profile.json"
+      if [[ -f "${operation_profile}" ]]; then
+        jq -e --argjson profile "${redacted}" '.request.targetCompute == $profile.request.targetCompute' \
+          "${operation_profile}" >/dev/null || return 2
+      fi
+      ftctl_state_write_json_file "${operation_profile}" "${redacted}" || return $?
+    fi
+    redacted="$(jq -c 'del(.request.targetCompute)' <<< "${redacted}")" || return $?
+  fi
+  ftctl_dr_runtime_save_credentials "${plan}" "${profile_file}" || return $?
   ftctl_state_write_json_file "$(ftctl_dr_runtime_profile_path "${plan}")" "${redacted}"
 }
 
@@ -6158,7 +6172,7 @@ ftctl_dr_runtime_action() {
   local state_tuple state step progress run_path status_path external_ref rc error_code error_message
   local target_vm_id target_external_ref checkpoint_lease_path test_sequence persisted_artifact_spec="" persisted_authority_spec=""
   local release_authority_side="" release_authority_generation="" release_resource_disposition="RETAIN_OPERATIONAL_VM"
-  local remote_source_transition=0
+  local remote_source_transition=0 operation_run="" operation_profile=""
 
   ftctl_dr_runtime_require_plan "${plan}" || return 2
   ftctl_dr_runtime_require_run "${run}" || return 2
@@ -6185,8 +6199,14 @@ ftctl_dr_runtime_action() {
   if [[ "${authority_sequence_floor}" =~ ^[0-9]+$ ]]; then
     ftctl_dr_scheduler_floor_authority_sequence "${plan}" "${authority_sequence_floor}" >/dev/null || return $?
   fi
+  case "${action}" in
+    dr-failover|dr-test-failover|dr-test-prepare)
+      operation_run="${run}"
+      operation_profile="$(ftctl_dr_runtime_run_path "${plan}" "${run}").profile.json"
+      ;;
+  esac
   if [[ -n "${profile_file}" ]]; then
-    ftctl_dr_runtime_save_profile "${plan}" "${profile_file}" || {
+    ftctl_dr_runtime_save_profile "${plan}" "${profile_file}" "${operation_run}" || {
       [[ "${json}" == "1" ]] && ftctl_dr_runtime_emit_error_json "${action}" "${plan}" "${run}" "profile_invalid" "profile JSON is missing or invalid" 2
       return 2
     }
@@ -6425,6 +6445,9 @@ ftctl_dr_runtime_action() {
         [[ "${json}" == "1" ]] && ftctl_dr_runtime_emit_state_json "${action}" "error" "${plan}" "${run}" "${run_path}" "0"
         return "${rc}"
       fi
+      if [[ -f "${operation_profile}" ]]; then
+        profile_file="${operation_profile}"
+      fi
       ftctl_dr_runtime_prepare_test_session "${plan}" "${run}" "${profile_file}" "${restore_point}" "${run_path}" "${status_path}" \
         "$(ftctl_dr_runtime_artifact_spec_path "${plan}" "${run}")" || rc=$?
       if [[ "${rc}" == "0" ]]; then
@@ -6599,7 +6622,10 @@ ftctl_dr_runtime_action() {
       ;;
     dr-failover)
       rc=0
-      ftctl_dr_runtime_start_failover "${plan}" "${run}" "$(ftctl_dr_runtime_profile_path "${plan}")" \
+      if [[ ! -f "${operation_profile}" ]]; then
+        operation_profile="$(ftctl_dr_runtime_profile_path "${plan}")"
+      fi
+      ftctl_dr_runtime_start_failover "${plan}" "${run}" "${operation_profile}" \
         "${restore_point}" "${mode}" "${run_path}" "${status_path}" "${wait_value}" || rc=$?
       if [[ "${rc}" != "0" ]]; then
         error_code="$(ftctl_dr_runtime_state_get_from_path "${run_path}" "error_code")"

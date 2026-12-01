@@ -7620,8 +7620,11 @@ selftest_case_dr_guestprep_manifest_preserves_vmware_boot_contract() {
 {
   "planUuid": "plan-guestprep",
   "runUuid": "run-guestprep",
-  "request": {"networkMode": "ISOLATED"},
+  "request": {"networkMode": "ISOLATED", "targetCompute": {"serviceOfferingId": "cc000011-f011-4b22-8777-123456789000", "cpuNumber": 2, "cpuSpeed": 2100, "memoryMiB": 4096}},
   "profile": {
+    "planUuid": "plan-guestprep",
+    "runUuid": "run-guestprep",
+    "request": {"targetCompute": {"serviceOfferingId": "cc000011-f011-4b22-8777-123456789000", "cpuNumber": 2, "cpuSpeed": 2100, "memoryMiB": 4096}},
     "mapping": {
       "source": {
         "hardware": {"firmware": "efi", "secureBoot": true, "cpu": 4, "memoryMb": 8192},
@@ -7644,6 +7647,19 @@ JSON
   selftest_assert_eq "$(jq -r '.source.vm.secure_boot' "${manifest}")" "true" "guestprep secure boot"
   selftest_assert_eq "$(jq -r '.source.vm.cpu' "${manifest}")" "4" "guestprep cpu"
   selftest_assert_eq "$(jq -r '.source.vm.memory_mb' "${manifest}")" "8192" "guestprep memory"
+  selftest_assert_eq "$(jq -r '.target.compute.cpuNumber' "${manifest}")" "2" "run-scoped guestprep target CPU"
+  selftest_assert_eq "$(jq -r '.target.compute.memoryMiB' "${manifest}")" "4096" "run-scoped guestprep target memory"
+  local profile="${SELFTEST_ROOT}/request-profile.json"
+  jq '.profile' "${session}" > "${profile}"
+  ftctl_dr_runtime_save_profile "plan-guestprep" "${profile}" "run-guestprep"
+  local saved="$(ftctl_dr_runtime_run_path "plan-guestprep" "run-guestprep").profile.json"
+  jq -e '.request.targetCompute.memoryMiB == 4096' "${saved}" >/dev/null
+  jq -e '.request | has("targetCompute") | not' "$(ftctl_dr_runtime_profile_path "plan-guestprep")" >/dev/null
+  jq '.request.targetCompute.memoryMiB = 1024' "${saved}" > "${profile}"
+  if ftctl_dr_runtime_save_profile "plan-guestprep" "${profile}" "run-guestprep"; then
+    selftest_fail "changed target compute was accepted for an existing run"
+  fi
+  jq -e '.request.targetCompute.memoryMiB == 4096' "${saved}" >/dev/null
   selftest_assert_eq "$(jq -r '.target.storage.type' "${manifest}")" "rbd" "guestprep RBD target"
   selftest_assert_eq "$(jq -r '.disks[0].transfer.target_path' "${manifest}")" "rbd:rbd/plan-guestprep-test" "guestprep target disk"
 }
@@ -7666,6 +7682,7 @@ selftest_case_dr_cutover_manifest_v2_normalizes_runtime_disk_map() {
 {
   "planUuid":"plan-cutover-v2",
   "runUuid":"run-cutover-v2",
+  "request":{"targetCompute":{"serviceOfferingId":"cc000011-f011-4b22-8777-123456789000","cpuNumber":8,"cpuSpeed":2100,"memoryMiB":16384}},
   "direction":"VMWARE_TO_KVM",
   "mapping":{
     "source":{
@@ -7710,7 +7727,9 @@ EOF
     --plan plan-cutover-v2 \
     --run run-cutover-v2 \
     --output "${manifest}" >/dev/null
-  python3 "${tool}" validate --manifest "${manifest}" >/dev/null
+  python3 "${tool}" validate --manifest "${manifest}"
+  selftest_assert_eq "$(jq -r '.target.compute.cpuNumber' "${manifest}")" "8" "cutover target CPU"
+  selftest_assert_eq "$(jq -r '.target.compute.memoryMiB' "${manifest}")" "16384" "cutover target memory" >/dev/null
 
   selftest_assert_eq "$(jq -r '.schemaVersion' "${manifest}")" "FTCTL_GUESTPREP_MANIFEST_V2" "cutover schema"
   selftest_assert_eq "$(jq -r '.source.vm.guestFamily' "${manifest}")" "windows" "cutover guest family"
