@@ -5184,9 +5184,11 @@ ftctl_dr_runtime_emit_state_json() {
   latest_completed_nbd_teardown_error_code="$(ftctl_dr_runtime_state_get_from_path "${authority_state_path}" "latest_completed_nbd_teardown_error_code")"
   latest_completed_nbd_teardown_error_message="$(ftctl_dr_runtime_state_get_from_path "${authority_state_path}" "latest_completed_nbd_teardown_error_message")"
   if [[ -s "${restore_points_path}" ]]; then
-    mapfile -t completed_checkpoint_fields < <(python3 - "${restore_points_path}" "${plan}" <<'PY' 2>/dev/null
+    mapfile -t completed_checkpoint_fields < <(python3 - "${restore_points_path}" "${plan}" \
+      "$(dirname "$(ftctl_dr_checkpoint_pending_path "${plan}")")" <<'PY' 2>/dev/null
 import json
 import sys
+from pathlib import Path
 
 latest = None
 expected_plan = sys.argv[2]
@@ -5202,6 +5204,21 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
             latest = candidate
 if latest:
     sequence = latest.get("checkpointSequence")
+    if latest.get("driver") == "NUTANIX_SNAPSHOT_NFS" and not latest.get("effectiveMode"):
+        # Earlier Nutanix restore journals recorded the immutable candidate path
+        # but omitted its metrics. Restore only the exact Plan and producer.
+        try:
+            candidate_path = Path(latest["checkpoint"]).resolve()
+            relative = candidate_path.relative_to(Path(sys.argv[3]).resolve())
+            if len(relative.parts) != 3 or relative.parts[0] != "candidates" or relative.name != "checkpoint.json":
+                raise ValueError("not a checkpoint candidate path")
+            checkpoint = json.loads(candidate_path.read_text(encoding="utf-8"))
+            if (checkpoint.get("planUuid") == expected_plan
+                    and checkpoint.get("runUuid") == latest.get("producerRunUuid")
+                    and checkpoint.get("sequence") == sequence):
+                latest = dict(checkpoint, **latest)
+        except (OSError, KeyError, ValueError):
+            pass
     expected_token = f"{expected_plan}:{sequence}"
     if latest.get("cycleToken") not in (None, "", expected_token):
         sys.exit(0)

@@ -428,7 +428,11 @@ ftctl_dr_nutanix_replication_cycle() (
     "${requested_mode}" "${effective_mode}" "${verified}" "${changed_bytes}" "${reason}" "${sequence}" 0 0 || return $?
   jq --slurpfile baseline "${work}/baseline.json" --argjson v "${virtual_bytes}" --argjson extents "${extent_count}" \
     'del(.nbdTeardownStartedAtEpochMs,.nbdTeardownCompletedAtEpochMs,.nbdTeardownDurationMs)
-     | . + {nutanixBaseline:$baseline[0],virtualBytes:$v,changedExtentCount:$extents,nbdTeardownState:"NOT_USED"}' \
+     | . + {nutanixBaseline:$baseline[0],virtualBytes:$v,changedExtentCount:$extents,nbdTeardownState:"NOT_USED"}
+     | .cycleMetrics = {planUuid,runUuid,sequence,cycleUuid,cycleToken,requestedMode,effectiveMode,reseedReason,
+         incrementalVerified,metricsEstimated,baselineGeneration,cycleCommitState,virtualBytes,changedBytes,
+         sourceReadBytes,targetWrittenBytes,transferPayloadBytes,changedExtentCount,nbdTeardownState,
+         nbdSourceDeviceCount,nbdTargetDeviceCount,nbdQuarantinedDeviceCount}' \
     "${checkpoint}" > "${checkpoint}.tmp" && mv -- "${checkpoint}.tmp" "${checkpoint}" || return 134
   retain_snapshot=true
   ftctl_log_event dr-runtime dr.nutanix.cycle ok "" "" \
