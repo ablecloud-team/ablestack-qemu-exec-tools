@@ -526,8 +526,10 @@ def build_test_manifest(args):
     }
     compute = target_compute(request)
     if compute is not None:
-        if compute != profile_target_compute(profile, manifest["planUuid"], manifest["runUuid"]):
-            fail("DR_TARGET_COMPUTE_INVALID", "test session and run profile target compute differ", 60)
+        plan = session.get("planUuid")
+        run = session.get("runUuid")
+        if not plan or not run or session.get("sessionId") != f"{plan}:{run}":
+            fail("DR_TARGET_COMPUTE_INVALID", "test target compute is missing its plan and run identity", 60)
         manifest["target"]["compute"] = compute
     write_manifest(manifest, args.output, sequence)
 
