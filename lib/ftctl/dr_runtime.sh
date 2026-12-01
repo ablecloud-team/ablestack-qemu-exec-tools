@@ -5491,6 +5491,9 @@ PY
   ftctl_dr_runtime_json_string_field "plan_uuid" "${plan}"
   ftctl_dr_runtime_json_string_field "status_scope" "${status_scope}"
   [[ -n "${run}" ]] && ftctl_dr_runtime_json_string_field "run_uuid" "${run}"
+  if [[ "${state}" == "RELEASED" ]]; then
+    ftctl_dr_runtime_json_string_field "release_run_uuid" "$(ftctl_dr_runtime_state_get_from_path "${state_path}" "run")"
+  fi
   ftctl_dr_runtime_json_string_field "action" "${action}"
   ftctl_dr_runtime_json_string_field "state" "${state:-PLANNED}"
   ftctl_dr_runtime_json_string_field "step" "${step:-planned}"
@@ -8666,9 +8669,17 @@ ftctl_dr_runtime_status() {
     path="$(ftctl_dr_runtime_status_path "${plan}")"
   fi
 
+  local release_receipt
+  release_receipt="$(ftctl_dr_runtime_release_tombstone_path "${plan}")"
   if [[ ! -f "${path}" && -z "${run}" ]]; then
     ftctl_dr_runtime_restore_release_status "${plan}" || true
     path="$(ftctl_dr_runtime_status_path "${plan}")"
+  elif [[ -n "${run}" && ! -f "$(ftctl_dr_runtime_run_path "${plan}" "${run}")" && -f "${release_receipt}" ]] &&
+       jq -e --arg plan "${plan}" --arg run "${run}" '.plan_uuid == $plan and .run_uuid == $run' \
+         "${release_receipt}" >/dev/null && ftctl_dr_runtime_restore_release_status "${plan}"; then
+    path="$(ftctl_dr_runtime_run_path "${plan}" "${run}")"
+    ftctl_dr_runtime_ensure_plan_dirs "${plan}"
+    cp -f "$(ftctl_dr_runtime_status_path "${plan}")" "${path}" || return $?
   fi
 
   if [[ ! -f "${path}" ]]; then
