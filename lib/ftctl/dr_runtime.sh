@@ -56,9 +56,18 @@ ftctl_dr_runtime_status_path() {
   printf '%s/status.state\n' "$(ftctl_dr_runtime_plan_dir "${plan}")"
 }
 
+ftctl_dr_runtime_persistent_release_path() {
+  printf '%s/%s/release.json\n' "$(ftctl_dr_ablestack_export_persist_root)" "$(ftctl_dr_runtime_key "${1-}")"
+}
+
 ftctl_dr_runtime_release_tombstone_path() {
-  local plan="${1-}"
-  printf '%s/release.json\n' "$(ftctl_dr_runtime_plan_dir "${plan}")"
+  local plan="${1-}" persistent
+  persistent="$(ftctl_dr_runtime_persistent_release_path "${plan}")"
+  if [[ -f "${persistent}" ]]; then
+    printf '%s\n' "${persistent}"
+  else
+    printf '%s/release.json\n' "$(ftctl_dr_runtime_plan_dir "${plan}")"
+  fi
 }
 
 ftctl_dr_runtime_run_dir() {
@@ -1969,6 +1978,7 @@ ftctl_dr_runtime_failover_final_checkpoint() {
     case "${rc}" in
       65) return 65 ;;
       66) return 66 ;;
+      119|120) return "${rc}" ;;
       *) return 67 ;;
     esac
   fi
@@ -2273,7 +2283,7 @@ PY
 
 ftctl_dr_runtime_cleanup_test_session() {
   local plan="${1-}" run="${2-}" run_path="${3-}" status_path="${4-}"
-  local active_path session_path selection_path now rc=0
+  local active_path session_path selection_path now rc=0 profile_path
   local test_session_id test_lease_owner_run test_restore_point_ref test_restore_point_sequence test_manifest_path test_checkpoint_path
   local last_source last_target target_rpo restore_points_path test_artifacts_state test_artifacts_path test_artifact_count
 
@@ -2282,14 +2292,30 @@ ftctl_dr_runtime_cleanup_test_session() {
   session_path="$(ftctl_dr_runtime_test_session_path "${plan}" "${run}")"
   selection_path="$(mktemp -t ftctl.dr.test.cleanup.XXXXXX)"
   now="$(ftctl_now_iso8601)"
-  python3 - "${plan}" "${run}" "${active_path}" "${session_path}" "${selection_path}" "${now}" <<'PY' || rc=$?
+  profile_path="$(ftctl_dr_runtime_profile_path "${plan}")"
+  python3 - "${plan}" "${run}" "${active_path}" "${session_path}" "${selection_path}" "${now}" "${profile_path}" "${FTCTL_LIB_BASE}/ftctl" <<'PY' || rc=$?
 import json
 import os
 import shutil
 import subprocess
 import sys
 
-plan, run, active_path, session_path, selection_path, now = sys.argv[1:7]
+plan, run, active_path, session_path, selection_path, now, profile_path, module_dir = sys.argv[1:9]
+sys.path.insert(0, module_dir)
+from dr_export_ownership import backing_matches, BackingChanged
+
+try:
+    with open(profile_path, encoding="utf-8") as fh:
+        expected_test_run = json.load(fh).get("request", {}).get("testOwnerRunUuid")
+except FileNotFoundError:
+    expected_test_run = None
+
+def failed(code, detail, status):
+    with open(selection_path, "w", encoding="utf-8") as fh:
+        fh.write(f"artifact_error_code={code}\n")
+        fh.write("artifact_error_message=" + " ".join(str(detail).split()) + "\n")
+    raise SystemExit(status)
+
 session = {}
 # Failed preparation has a run session before active.json is published.
 selected_path = session_path if os.path.exists(session_path) else active_path
@@ -2313,9 +2339,27 @@ if os.path.exists(selected_path):
         # A cleanup run may already contain the original test session after a retry.
         if session.get("cleanupRunUuid") != run:
             raise RuntimeError("DR_TEST_CLEANUP_OWNER_MISMATCH: session belongs to another run")
+if expected_test_run and session.get("runUuid") != expected_test_run:
+    failed("DR_TEST_CLEANUP_OWNER_MISMATCH", "Test artifacts belong to a different Run", 119)
+if session.get("state") == "CLEANED" and session.get("cleanupRunUuid") == run:
+    # Resume/replay after the physical cleanup has already completed.
+    session.get("testArtifacts", {})["records"] = []
 restore = session.get("restorePoint") if isinstance(session.get("restorePoint"), dict) else {}
 artifacts = session.get("testArtifacts") if isinstance(session.get("testArtifacts"), dict) else {}
 artifact_path = artifacts.get("path") if isinstance(artifacts, dict) else ""
+try:
+    for record in artifacts.get("records", []):
+        if not record.get("backingIdentity"):
+            continue
+        owned_path = record.get("clone") or record.get("path")
+        backing_matches(owned_path, record["backingIdentity"], missing_ok=True)
+        if record.get("sourceBackingIdentity") and not record.get("retainedCheckpoint"):
+            backing_matches(record["backing"], record["sourceBackingIdentity"])
+except BackingChanged as exc:
+    failed("DR_TARGET_ARTIFACT_CHANGED", exc, 119)
+except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    failed("DR_TEST_ARTIFACT_CLEANUP_PENDING", exc, 121)
+
 test_domain = session.get("testDomain") if isinstance(session.get("testDomain"), dict) else {}
 domain_name = test_domain.get("name") if isinstance(test_domain, dict) else ""
 if domain_name:
@@ -2329,7 +2373,8 @@ for record in artifacts.get("records", []) if isinstance(artifacts, dict) else [
         owned = record.get("ownedByFtctl") is True
         if (owned and path and storage_root and os.path.dirname(path) == storage_root
                 and os.path.basename(path).startswith("ftctl-dr-test-") and os.path.isfile(path)):
-            os.unlink(path)
+            if not record.get("backingIdentity") or backing_matches(path, record["backingIdentity"], missing_ok=True):
+                os.unlink(path)
     if not isinstance(record, dict) or record.get("type") != "rbd-clone":
         continue
     mapped = record.get("mappedDevice")
@@ -2351,14 +2396,32 @@ for record in artifacts.get("records", []) if isinstance(artifacts, dict) else [
             pass
     if clone.startswith("rbd:"):
         owner = "".join(ch if ch.isalnum() else "-" for ch in str(session.get("runUuid") or "")).strip("-")[:36]
+        if record.get("state") != "CREATED" and not record.get("backingIdentity"):
+            # A failed clone command does not establish ownership of its name.
+            continue
         if not owner or clone != backing + "-ftctl-test-" + owner:
             raise RuntimeError("DR_TEST_CLEANUP_OWNER_MISMATCH: unowned RBD clone")
-        removed = subprocess.run(["rbd", "rm", clone[4:]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if removed.returncode != 0:
+        should_remove = True
+        if record.get("backingIdentity"):
+            try:
+                should_remove = backing_matches(clone, record["backingIdentity"], missing_ok=True)
+            except BackingChanged as exc:
+                failed("DR_TARGET_ARTIFACT_CHANGED", exc, 119)
+            except (OSError, subprocess.SubprocessError) as exc:
+                failed("DR_TEST_ARTIFACT_CLEANUP_PENDING", exc, 121)
+        removed = subprocess.run(["rbd", "rm", clone[4:]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) if should_remove else None
+        if removed is not None and removed.returncode != 0:
             probe = subprocess.run(["rbd", "info", clone[4:]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if probe.returncode != 2 or "No such file or directory" not in probe.stderr:
-                raise RuntimeError("DR_TEST_ARTIFACT_CLEANUP_FAILED: RBD clone removal failed: " + clone)
+                failed("DR_TEST_ARTIFACT_CLEANUP_PENDING", "RBD clone removal is pending: " + clone, 121)
     if backing.startswith("rbd:") and snapshot and not record.get("retainedCheckpoint"):
+        if record.get("sourceBackingIdentity"):
+            try:
+                backing_matches(backing, record["sourceBackingIdentity"])
+            except BackingChanged as exc:
+                failed("DR_TARGET_ARTIFACT_CHANGED", exc, 119)
+            except (OSError, subprocess.SubprocessError) as exc:
+                failed("DR_TEST_ARTIFACT_CLEANUP_PENDING", exc, 121)
         snap_ref = backing[4:] + "@" + snapshot
         subprocess.run(["rbd", "snap", "unprotect", snap_ref], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["rbd", "snap", "rm", snap_ref], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -2400,6 +2463,11 @@ with open(selection_path, "w", encoding="utf-8") as fh:
     fh.write(f"test_artifact_count={artifacts.get('count', '') if isinstance(artifacts, dict) else ''}\n")
 PY
   [[ "${rc}" == "0" ]] || {
+    local cleanup_code cleanup_message
+    cleanup_code="$(ftctl_dr_runtime_state_get_from_path "${selection_path}" "artifact_error_code")"
+    cleanup_message="$(ftctl_dr_runtime_state_get_from_path "${selection_path}" "artifact_error_message")"
+    ftctl_dr_runtime_path_set "${run_path}" "error_code=${cleanup_code:-DR_TEST_CLEANUP_FAILED}" \
+      "error_message=${cleanup_message}" || true
     rm -f "${selection_path}" 2>/dev/null || true
     return "${rc}"
   }
@@ -2527,6 +2595,8 @@ import subprocess
 import sys
 
 session_path, artifacts_dir, state_path, now, artifact_spec_path, checkpoint_tool = sys.argv[1:7]
+sys.path.insert(0, os.path.dirname(checkpoint_tool))
+from dr_export_ownership import backing_identity, backing_matches, BackingChanged
 with open(session_path, "r", encoding="utf-8") as fh:
     session = json.load(fh)
 try:
@@ -2566,21 +2636,30 @@ def cleanup_records():
             clone = str(record.get("clone") or "")
             backing = str(record.get("backing") or "")
             snapshot = str(record.get("snapshot") or "")
-            if clone.startswith("rbd:"):
+            if (clone.startswith("rbd:") and record.get("backingIdentity")
+                    and backing_matches(clone, record["backingIdentity"], missing_ok=True)):
                 subprocess.run(["rbd", "rm", clone[4:]], check=False,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if backing.startswith("rbd:") and snapshot and not record.get("retainedCheckpoint"):
+            if (backing.startswith("rbd:") and snapshot and not record.get("retainedCheckpoint")
+                    and record.get("sourceBackingIdentity")
+                    and backing_matches(backing, record["sourceBackingIdentity"], missing_ok=True)):
                 snap_ref = backing[4:] + "@" + snapshot
                 subprocess.run(["rbd", "snap", "unprotect", snap_ref], check=False,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.run(["rbd", "snap", "rm", snap_ref], check=False,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         path = str(record.get("path") or "")
-        if record.get("type") in ("qcow2-overlay", "qcow2-copy", "qcow2-checkpoint-overlay") and path and os.path.isfile(path):
+        if (record.get("type") in ("qcow2-overlay", "qcow2-copy", "qcow2-checkpoint-overlay") and path
+                and record.get("backingIdentity")
+                and backing_matches(path, record["backingIdentity"], missing_ok=True)):
             os.unlink(path)
 
 def fail(code, message):
-    cleanup_records()
+    try:
+        cleanup_records()
+    except (OSError, BackingChanged, subprocess.SubprocessError):
+        # Preserve the journal so the operator can retry without touching a replacement.
+        pass
     structured_code = ""
     if str(message).startswith("DR_") and ":" in str(message):
         structured_code, message = str(message).split(":", 1)
@@ -2688,7 +2767,9 @@ else:
                 error = json.loads((result.stderr or "").strip().splitlines()[-1])
                 fail(46, f"{error.get('errorCode')}: {error.get('errorMessage')}")
             set_result = json.loads(result.stdout)
-            records.extend(set_result.get("records") or [])
+            for record in set_result.get("records", []):
+                record["backingIdentity"] = backing_identity(record["path"])
+                records.append(record)
         except (OSError, ValueError, IndexError) as exc:
             fail(46, f"immutable checkpoint set materialization failed: {exc}")
         disks = []
@@ -2720,8 +2801,7 @@ else:
                 sys.path.insert(0, os.path.dirname(checkpoint_tool))
                 from dr_checkpoint_store import storage_lock
                 with storage_lock({"planUuid": str(session.get("planUuid")), "disks": [{"provider": "RBD", "canonicalLocator": locator}]}):
-                    subprocess.run(["rbd", "info", source_rbd], check=True,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                    source_identity = backing_identity(f"rbd:{source_rbd}")
                     proof_result = subprocess.run(["rbd", "image-meta", "get", source_rbd, snapshot], check=False,
                                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                     reused_seal = proof_result.returncode == 0
@@ -2737,6 +2817,7 @@ else:
                         "state": "CREATING",
                         "type": "rbd-clone",
                         "backing": f"rbd:{source_rbd}",
+                        "sourceBackingIdentity": source_identity,
                         "snapshot": snapshot,
                         "retainedCheckpoint": existing_only or reused_seal,
                         "checkpointRef": checkpoint_ref,
@@ -2747,6 +2828,7 @@ else:
                     if not existing_only and not reused_seal:
                         subprocess.run(["rbd", "snap", "protect", snap_spec], check=True)
                     subprocess.run(["rbd", "clone", snap_spec, clone_spec], check=True)
+                    records[-1]["backingIdentity"] = backing_identity(f"rbd:{clone_spec}")
                     records[-1]["state"] = "CREATED"
             except subprocess.CalledProcessError as exc:
                 stderr = (exc.stderr or "").strip() if isinstance(exc.stderr, str) else ""
@@ -2819,6 +2901,7 @@ else:
             record.update({
                 "device": disk.get("device") or f"disk{index}",
                 "source": target_path,
+                "backingIdentity": backing_identity(record["path"]),
                 "sizeBytes": disk.get("sizeBytes") or disk.get("capacityBytes") or 0,
                 "command": command,
             })
@@ -5823,7 +5906,7 @@ ftctl_dr_runtime_action_state() {
     dr-failover) printf 'RUNNING|failover-accepted|1\n' ;;
     dr-failback) printf 'RUNNING|failback-accepted|1\n' ;;
     dr-reprotect) printf 'RUNNING|reprotect-accepted|1\n' ;;
-    dr-release) printf 'RELEASED|release-completed|100\n' ;;
+    dr-release) printf 'RUNNING|release-draining|40\n' ;;
     *) printf 'RUNNING|accepted|1\n' ;;
   esac
 }
@@ -6062,6 +6145,21 @@ ftctl_dr_runtime_action() {
 
   ftctl_dr_runtime_require_plan "${plan}" || return 2
   ftctl_dr_runtime_require_run "${run}" || return 2
+  local release_receipt
+  release_receipt="$(ftctl_dr_runtime_release_tombstone_path "${plan}")"
+  if [[ -f "${release_receipt}" ]]; then
+    if [[ "${action}" == "dr-release" ]] &&
+       jq -e --arg plan "${plan}" --arg run "${run}" \
+         '.plan_uuid == $plan and .run_uuid == $run and .state == "RELEASED"' "${release_receipt}" >/dev/null &&
+       ftctl_dr_runtime_restore_release_status "${plan}"; then
+      [[ "${json}" != "1" ]] || ftctl_dr_runtime_emit_state_json "${action}" "accepted" "${plan}" "${run}" \
+        "$(ftctl_dr_runtime_status_path "${plan}")" "0"
+      return 0
+    fi
+    [[ "${json}" != "1" ]] || ftctl_dr_runtime_emit_error_json "${action}" "${plan}" "${run}" \
+      "DR_WORKER_LEASE_LOST" "This Plan has a completed release receipt" 120
+    return 120
+  fi
   if [[ -n "${authority_sequence_floor}" && ! "${authority_sequence_floor}" =~ ^[0-9]+$ ]]; then
     [[ "${json}" == "1" ]] && ftctl_dr_runtime_emit_error_json "${action}" "${plan}" "${run}" \
       "authority_sequence_floor_invalid" "authority sequence floor must be a non-negative integer" 2
@@ -6256,10 +6354,23 @@ ftctl_dr_runtime_action() {
           return "${rc}"
         fi
       fi
-      if [[ "${action}" == "dr-release" && "${rc:-0}" == "0" ]]; then
-        ftctl_dr_runtime_write_release_tombstone "${plan}" "${run}" "${run_path}" "${status_path}" \
-          "${release_authority_side:-SOURCE}" "${release_authority_generation}" \
-          "${release_resource_disposition}" || return $?
+      if [[ "${action}" == "dr-release" ]]; then
+        error_code="DR_RELEASE_DRAIN_PENDING"
+        if [[ "${rc:-0}" == "0" ]]; then
+          error_code="DR_RELEASE_RECEIPT_WRITE_FAILED"
+          ftctl_dr_runtime_write_release_tombstone "${plan}" "${run}" "${run_path}" "${status_path}" \
+            "${release_authority_side:-SOURCE}" "${release_authority_generation}" \
+            "${release_resource_disposition}" || rc=$?
+        fi
+        if [[ "${rc:-0}" != "0" ]]; then
+          ftctl_dr_runtime_path_set "${run_path}" "state=ERROR" "step=release-pending" \
+            "progress=100" "accepted=false" "error_code=${error_code}" "retryable=true" || true
+          cp -f "${run_path}" "${status_path}" || true
+          ftctl_dr_runtime_mark_worker_terminal "${run_path}" "${status_path}" "FAILED" "${rc}" "${error_code}" "true" "2"
+          [[ "${json}" != "1" ]] || ftctl_dr_runtime_emit_state_json "${action}" "error" "${plan}" "${run}" "${run_path}" "0"
+          return "${rc}"
+        fi
+        state="RELEASED" step="release-completed"
       fi
       ;;
     dr-test-failover|dr-test-prepare)
@@ -6407,12 +6518,16 @@ ftctl_dr_runtime_action() {
       fi
       ftctl_dr_runtime_cleanup_test_session "${plan}" "${run}" "${run_path}" "${status_path}" || rc=$?
       if [[ "${rc}" != "0" ]]; then
+        error_code="$(ftctl_dr_runtime_state_get_from_path "${run_path}" "error_code")"
+        [[ -n "${error_code}" ]] || error_code="DR_TEST_CLEANUP_FAILED"
         ftctl_dr_runtime_path_set "${run_path}" \
           "state=ERROR" \
           "step=test-cleanup-failed" \
           "progress=100" \
           "accepted=false" \
-          "error_code=DR_TEST_CLEANUP_FAILED" \
+          "error_code=${error_code}" \
+          "cleanup_required=true" \
+          "retryable=$([[ "${rc}" == "121" ]] && printf true || printf false)" \
           "updated_at=$(ftctl_now_iso8601)" || true
         cp -f "${run_path}" "${status_path}" 2>/dev/null || true
         chmod 0644 "${status_path}" 2>/dev/null || true
@@ -6645,28 +6760,17 @@ ftctl_dr_runtime_write_release_tombstone() {
   local resource_disposition="${7-RETAIN_OPERATIONAL_VM}"
   local tombstone_path now
 
-  tombstone_path="$(ftctl_dr_runtime_release_tombstone_path "${plan}")"
+  tombstone_path="$(ftctl_dr_runtime_persistent_release_path "${plan}")"
   now="$(ftctl_now_iso8601)"
-  ftctl_dr_runtime_path_set "${run_path}" \
-    "action=dr-release" "state=RELEASED" "step=release-completed" "progress=100" \
-    "active_side=${authority_side^^}" "cloud_authority_generation=${authority_generation}" \
-    "scheduler_state=STOPPED" "scheduler_desired_state=STOPPED" \
-    "control_state=STOPPED" "cycle_state=IDLE" "worker_state=SUCCEEDED" \
-    "protection_state=UNPROTECTED" "release_state=RELEASED" \
-    "resource_disposition=${resource_disposition}" \
-    "profile_removed=true" "runtime_removed=false" \
-    "vm_mutated=false" "storage_mutated=false" "network_mutated=false" \
-    "released_at=${now}" "accepted=true" "retryable=false" \
-    "error_code=" "error_message=" "updated_at=${now}" || return 2
-  cp -f "${run_path}" "${status_path}" || return 2
-  chmod 0644 "${status_path}" 2>/dev/null || true
   python3 - "${tombstone_path}" "${plan}" "${run}" "${authority_side^^}" \
-    "${authority_generation}" "${now}" "${resource_disposition}" <<'PY' || return 2
-import json
-import os
+    "${authority_generation}" "${now}" "${resource_disposition}" "${FTCTL_LIB_BASE}/ftctl" <<'PY' || return 2
 import sys
 
-path, plan, run, active_side, generation, released_at, resource_disposition = sys.argv[1:8]
+from pathlib import Path
+
+path, plan, run, active_side, generation, released_at, resource_disposition, module_dir = sys.argv[1:9]
+sys.path.insert(0, module_dir)
+from dr_export_ownership import write_receipt
 payload = {
     "schema_version": 1,
     "contract_version": "dr-release-tombstone-v1",
@@ -6687,14 +6791,22 @@ payload = {
     "network_mutated": False,
     "released_at": released_at,
 }
-os.makedirs(os.path.dirname(path), exist_ok=True)
-tmp = path + ".tmp"
-with open(tmp, "w", encoding="utf-8") as fh:
-    json.dump(payload, fh, sort_keys=True, separators=(",", ":"))
-    fh.write("\n")
-os.replace(tmp, path)
+write_receipt(Path(path), payload)
 PY
-  rm -f "$(ftctl_dr_runtime_profile_path "${plan}")"
+  rm -f -- "$(ftctl_dr_runtime_profile_path "${plan}")" || return 2
+  ftctl_dr_runtime_path_set "${run_path}" \
+    "action=dr-release" "state=RELEASED" "step=release-completed" "progress=100" \
+    "active_side=${authority_side^^}" "cloud_authority_generation=${authority_generation}" \
+    "scheduler_state=STOPPED" "scheduler_desired_state=STOPPED" \
+    "control_state=STOPPED" "cycle_state=IDLE" "worker_state=SUCCEEDED" \
+    "protection_state=UNPROTECTED" "release_state=RELEASED" \
+    "resource_disposition=${resource_disposition}" \
+    "profile_removed=true" "runtime_removed=false" \
+    "vm_mutated=false" "storage_mutated=false" "network_mutated=false" \
+    "released_at=${now}" "accepted=true" "retryable=false" \
+    "error_code=" "error_message=" "updated_at=${now}" || return 2
+  cp -f "${run_path}" "${status_path}" || return 2
+  chmod 0644 "${status_path}" 2>/dev/null || true
   ftctl_log_event "dr-runtime" "dr.release.tombstone" "ok" "" "" \
     "plan=${plan} run=${run} active_side=${authority_side^^} generation=${authority_generation:-} resource_disposition=${resource_disposition}"
 }

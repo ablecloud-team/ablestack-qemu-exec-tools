@@ -12,6 +12,7 @@ PLAN_DIR="${TMP}/run/dr-runtime/plans/${PLAN}"
 
 cat > "${CONFIG}" <<EOF
 FTCTL_RUN_DIR="${TMP}/run"
+FTCTL_DR_TARGET_EXPORT_PERSIST_ROOT="${TMP}/persistent"
 FTCTL_LOG_DIR="${TMP}/log"
 FTCTL_EVENTS_LOG="${TMP}/log/events.log"
 FTCTL_STATE_DIR="${TMP}/run/state"
@@ -56,4 +57,24 @@ jq -e '.state == "RELEASED" and .step == "release-completed" and .protection_sta
 [[ -f "${PLAN_DIR}/status.state" ]]
 [[ ! -f "${PLAN_DIR}/profile.json" ]]
 
+LIVE_PLAN="tombstone-live-plan"
+LIVE_RUN="tombstone-live-release"
+LIVE_PATH="${TMP}/run/dr-runtime/plans/${LIVE_PLAN}"
+LIVE_RC=0
+profile="${TMP}/release-profile.json"
+printf '%s\n' '{"source":{"provider":"ABLESTACK"},"target":{"provider":"ABLESTACK"}}' > "${profile}"
+released="$(bash "${ROOT}/bin/ablestack_vm_ftctl.sh" dr-release --config "${CONFIG}" \
+  --plan "${LIVE_PLAN}" --run "${LIVE_RUN}" --profile-json "${profile}" --wait=true --json)" || LIVE_RC=$?
+[[ "${LIVE_RC}" == 0 ]]
+jq -e '.state == "RELEASED" and .profile_exists == false' <<< "${released}" >/dev/null
+[[ -s "${TMP}/persistent/${LIVE_PLAN}/release.json" ]]
+[[ ! -e "${LIVE_PATH}/profile.json" ]]
+mv "${LIVE_PATH}" "${TMP}/old-runtime"
+reopened="$(bash "${ROOT}/bin/ablestack_vm_ftctl.sh" dr-status --config "${CONFIG}" --plan "${LIVE_PLAN}" --json)"
+jq -e '.state == "RELEASED" and .scheduler_state == "STOPPED" and .profile_exists == false' <<< "${reopened}" >/dev/null
+stale_rc=0
+stale="$(bash "${ROOT}/bin/ablestack_vm_ftctl.sh" dr-sync-start --config "${CONFIG}" \
+  --plan "${LIVE_PLAN}" --run "stale-run" --profile-json "${profile}" --wait=true --json)" || stale_rc=$?
+[[ "${stale_rc}" == 120 && ! -e "${LIVE_PATH}/profile.json" ]]
+jq -e '.error_code == "DR_WORKER_LEASE_LOST"' <<< "${stale}" >/dev/null
 echo "ftctl DR release tombstone smoke: PASS"
