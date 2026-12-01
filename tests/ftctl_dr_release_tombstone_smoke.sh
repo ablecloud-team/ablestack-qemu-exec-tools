@@ -80,4 +80,16 @@ stale="$(bash "${ROOT}/bin/ablestack_vm_ftctl.sh" dr-sync-start --config "${CONF
   --plan "${LIVE_PLAN}" --run "stale-run" --profile-json "${profile}" --wait=true --json)" || stale_rc=$?
 [[ "${stale_rc}" == 120 && ! -e "${LIVE_PATH}/profile.json" ]]
 jq -e '.error_code == "DR_WORKER_LEASE_LOST"' <<< "${stale}" >/dev/null
+source "${ROOT}/lib/ftctl/dr_runtime.sh"
+current_role=source
+role_writes="${TMP}/role-writes"
+ftctl_dr_runtime_local_worker_role() { printf '%s\n' "${current_role}"; }
+ftctl_dr_runtime_record_worker_role() { printf '%s\n' "$2" >> "${role_writes}"; }
+ftctl_dr_runtime_record_export_worker_role test-plan target
+current_role=coordinator
+ftctl_dr_runtime_record_export_worker_role test-plan target
+[[ ! -e "${role_writes}" ]]
+current_role=""
+ftctl_dr_runtime_record_export_worker_role test-plan target
+[[ "$(cat "${role_writes}")" == target ]]
 echo "ftctl DR release tombstone smoke: PASS"
