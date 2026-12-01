@@ -2002,7 +2002,7 @@ ftctl_dr_scheduler_worker() {
   local pending_reseed_sequence pending_reseed_cycle_type pending_reseed_run pending_reseed_request_bound
   local pending_reseed_reason pending_reseed_attempt automatic_reseed_guard_generation current_baseline_generation
   local scheduler_code_path scheduler_code_sha256 scheduler_started_at worker_process_pid
-  local dr_write_lease
+  local dr_write_lease checkpoint_floor=0
 
   [[ -n "${plan}" && -n "${run}" && -f "${profile_file}" && -f "${state_path}" ]] || return 2
   if [[ "$(ftctl_dr_runtime_state_get_from_path "${state_path}" step)" == "full-resync-completed" ]]; then
@@ -2043,7 +2043,6 @@ ftctl_dr_scheduler_worker() {
   target_provider="$(ftctl_dr_scheduler_profile_provider "${profile_file}" target)"
   if [[ "${source_provider}" == "NUTANIX" && "${target_provider}" == "ABLESTACK" ]]; then
     # Local scheduler and restore-point files do not follow the Plan to a new host.
-    local checkpoint_floor
     checkpoint_floor="$(ftctl_dr_scheduler_profile_int "${profile_file}" request.checkpointSequenceFloor 0)"
     (( sequence >= checkpoint_floor )) || sequence="${checkpoint_floor}"
   fi
@@ -2228,6 +2227,9 @@ ftctl_dr_scheduler_worker() {
     else
       next_sequence=$((sequence + 1))
     fi
+    if (( next_sequence <= checkpoint_floor )); then
+      next_sequence=$((sequence + 1))
+    fi
     cycle_run="${run}"
     cycle_request_bound="false"
     cycle_request_state="$(ftctl_state_read_kv "${sequence_path}" "requested_cycle_state" 2>/dev/null || true)"
@@ -2259,14 +2261,15 @@ ftctl_dr_scheduler_worker() {
     local checkpoint_pending_path
     checkpoint_pending_path="$(ftctl_dr_checkpoint_pending_path "${plan}")"
     if ftctl_dr_checkpoint_enabled "${profile_file}" && [[ -s "${checkpoint_pending_path}" ]]; then
-      local pending_export_generation current_export_generation
+      local pending_export_generation current_export_generation abandoned_checkpoint_sequence
       pending_export_generation="$(jq -r '.exportGeneration // 0' "${checkpoint_pending_path}")"
       current_export_generation="$(jq -r '.transport.exports[0].exportGeneration // 0' "${profile_file}")"
-      if [[ "${pending_export_generation}" != "${current_export_generation}" ]]; then
-        # Authority changed while ACK was missing. Never relabel current backing
-        # as that old candidate; preserve evidence and restart from a full seed.
-        local abandoned_checkpoint_sequence
-        abandoned_checkpoint_sequence="$(jq -r '.request.checkpointSequence' "${checkpoint_pending_path}")"
+      abandoned_checkpoint_sequence="$(jq -r '.request.checkpointSequence' "${checkpoint_pending_path}")"
+      if [[ "${pending_export_generation}" != "${current_export_generation}" ]] ||
+          { [[ "${abandoned_checkpoint_sequence}" =~ ^[1-9][0-9]*$ ]] &&
+            (( abandoned_checkpoint_sequence <= checkpoint_floor )); }; then
+        # A superseded candidate cannot represent current backing. Keep its evidence
+        # and start a new full copy above the controller's known checkpoint floor.
         if [[ "${abandoned_checkpoint_sequence}" =~ ^[0-9]+$ ]] && (( next_sequence <= abandoned_checkpoint_sequence )); then
           next_sequence=$((abandoned_checkpoint_sequence + 1))
         fi
@@ -2274,6 +2277,9 @@ ftctl_dr_scheduler_worker() {
         cycle_type="full-reseed"
         pending_reseed_sequence="${next_sequence}"
         pending_reseed_reason="TARGET_EXPORT_GENERATION_CHANGED"
+        if [[ "${pending_export_generation}" == "${current_export_generation}" ]]; then
+          pending_reseed_reason="CHECKPOINT_SEQUENCE_SUPERSEDED"
+        fi
       fi
     fi
     if ftctl_dr_checkpoint_enabled "${profile_file}" && [[ -s "${checkpoint_pending_path}" ]]; then
