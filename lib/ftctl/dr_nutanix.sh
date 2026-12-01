@@ -174,7 +174,8 @@ ftctl_dr_nutanix_run_copy() {
 }
 
 ftctl_dr_nutanix_data_plane_available() {
-  [[ -r "${FTCTL_LIB_BASE}/n2k/nutanix_api.sh" && -r "${FTCTL_LIB_BASE}/n2k/source_adapter.sh" ]] &&
+  local library="${FTCTL_LIB_BASE:-${BASH_SOURCE[0]%/*}/..}/n2k"
+  [[ -r "${library}/nutanix_api.sh" && -r "${library}/source_adapter.sh" ]] &&
     command -v qemu-img mount.nfs findmnt jq python3 >/dev/null
 }
 
