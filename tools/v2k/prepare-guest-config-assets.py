@@ -7,11 +7,21 @@ Local qualification may use --tls-index and records that narrower provenance.
 """
 import argparse, gzip, hashlib, json, subprocess, tempfile, urllib.request
 from pathlib import Path
+from urllib.error import URLError
 
 
 def fetch(url):
     with urllib.request.urlopen(url, timeout=90) as reply:
         return reply.read()
+
+
+def fetch_package(base, filename):
+    try:
+        return base + filename, fetch(base + filename)
+    except (URLError, TimeoutError) as error:
+        mirror_url = "https://azure.archive.ubuntu.com/ubuntu/" + filename
+        print(f"Ubuntu archive package fetch failed ({error}); trying {mirror_url}", flush=True)
+        return mirror_url, fetch(mirror_url)
 
 
 def records(data):
@@ -85,7 +95,7 @@ def main():
         raise RuntimeError("Required offline packages missing")
     files = []
     for name, value in selected.items():
-        data = fetch(base + value["Filename"])
+        url, data = fetch_package(base, value["Filename"])
         sha = hashlib.sha256(data).hexdigest()
         if sha != value["SHA256"]:
             raise RuntimeError("Payload digest mismatch")
@@ -97,7 +107,7 @@ def main():
                 "version": value["Version"],
                 "file": file.name,
                 "sha256": sha,
-                "url": base + value["Filename"],
+                "url": url,
             }
         )
     (output / "assets.json").write_text(

@@ -35,9 +35,12 @@ class ProcessArtifactManifestTest(unittest.TestCase):
 
     def test_manifest_identifies_every_iso_and_checksums(self):
         data = write_manifest(self.root, "a" * 40, "123", self.version)
-        self.assertEqual(6, len(data["artifacts"]))
-        self.assertEqual("10.2", data["artifacts"][3]["versions"][0])
-        self.assertEqual(6, len((self.root / "SHA256SUMS").read_text().splitlines()))
+        rocky_versions = [item["versions"][0] for item in data["artifacts"] if item["os"] == "rocky"]
+        self.assertEqual(["9.6", "9.7", "9.8", "9.9", "10.2"], rocky_versions)
+        ubuntu = next(item for item in data["artifacts"] if item["os"] == "ubuntu")
+        self.assertIn("26.04", ubuntu["versions"])
+        self.assertEqual(7, len(data["artifacts"]))
+        self.assertEqual(7, len((self.root / "SHA256SUMS").read_text().splitlines()))
         self.assertIn('"workflowRunId": "123"', (self.root / "manifest.json").read_text())
 
     def test_packages_are_hashed_and_missing_type_fails_closed(self):
