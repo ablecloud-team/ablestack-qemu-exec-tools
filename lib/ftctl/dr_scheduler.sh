@@ -1678,6 +1678,7 @@ ftctl_dr_scheduler_update_state() {
   local state_path="${1-}" status_path="${2-}"
   shift 2
   ftctl_dr_runtime_path_set "${state_path}" "$@" || return $?
+  [[ "${state_path}" != "${status_path}" ]] || return 0
   ftctl_dr_runtime_atomic_copy "${state_path}" "${status_path}" "0644" || return $?
 }
 
@@ -1993,6 +1994,9 @@ ftctl_dr_scheduler_worker() {
   local dr_write_lease
 
   [[ -n "${plan}" && -n "${run}" && -f "${profile_file}" && -f "${state_path}" ]] || return 2
+  if [[ "$(ftctl_dr_runtime_state_get_from_path "${state_path}" step)" == "full-resync-completed" ]]; then
+    state_path="${status_path}"
+  fi
   ftctl_ensure_dir "$(ftctl_dr_scheduler_dir "${plan}")" "0755"
   session="$(ftctl_dr_scheduler_session_uuid "${plan}" "${profile_file}")"
   owner_lock_path="$(ftctl_dr_scheduler_owner_lock_path "${plan}")"
@@ -2994,6 +2998,12 @@ ftctl_dr_scheduler_worker() {
           "updated_at=$(ftctl_now_iso8601)" || true
         break
       fi
+    fi
+
+    if [[ "${cycle_request_bound}" == "true" && "${state_path}" == "$(ftctl_dr_runtime_run_path "${plan}" "${cycle_run}")" ]]; then
+      # A requested full seed may also have launched this scheduler. Later
+      # cycles publish only Plan state after that Run's terminal is committed.
+      state_path="${status_path}"
     fi
 
     if [[ "${max_cycles}" =~ ^[1-9][0-9]*$ && "${sequence}" -ge "${max_cycles}" ]]; then

@@ -52,4 +52,25 @@ grep -q '"terminal_authoritative":true' <<<"${output}"
 cmp -s "${tmp}/before.state" "${run_path}"
 [[ ! -e "${tmp}/scheduler-called" ]]
 
+# A scheduler started by the same Run used to overwrite its terminal with a
+# later incremental. Repair only the durable, correlated full-reseed evidence.
+plan_dir="$(ftctl_dr_runtime_plan_dir "${plan}")"
+mkdir -p "${plan_dir}/scheduler"
+cat > "${plan_dir}/scheduler/sequence.state" <<'EOF'
+requested_cycle_owner_run=run-terminal
+requested_cycle_state=COMPLETED
+requested_cycle_mode=FULL_RESEED
+requested_cycle_sequence=75
+EOF
+printf '%s\n' '{"planUuid":"plan-terminal","runUuid":"run-terminal"}' > "${tmp}/manifest.json"
+printf '%s\n' '{"planUuid":"plan-terminal","runUuid":"run-terminal","sequence":75,"cycleToken":"plan-terminal:75","requestedMode":"FULL_SEED","cycleCommitState":"LOCAL_DURABLE","state":"TARGET_READY","targetDurableAt":"2026-08-26T18:30:00+09:00"}' > "${tmp}/checkpoint.json"
+jq -nc --arg manifest "${tmp}/manifest.json" --arg checkpoint "${tmp}/checkpoint.json" \
+  '{planUuid:"plan-terminal",runUuid:"run-terminal",checkpointSequence:75,cycleType:"full-reseed",state:"TARGET_READY",manifest:$manifest,checkpoint:$checkpoint}' \
+  > "${plan_dir}/restore-points.jsonl"
+ftctl_dr_runtime_path_set "${run_path}" "step=incremental-transfer" "checkpoint_sequence=76"
+ftctl_dr_runtime_restore_completed_cycle_projection "${plan}" different-run "${run_path}"
+grep -qx 'step=incremental-transfer' "${run_path}"
+ftctl_dr_runtime_restore_completed_cycle_projection "${plan}" "${run}" "${run_path}"
+grep -qx 'step=full-resync-completed' "${run_path}"
+grep -qx 'checkpoint_sequence=75' "${run_path}"
 echo 'ftctl DR cancel terminal immutability smoke: PASS'
