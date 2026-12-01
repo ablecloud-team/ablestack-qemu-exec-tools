@@ -3025,12 +3025,18 @@ ftctl_dr_scheduler_worker() {
 
     if [[ "${max_cycles}" =~ ^[1-9][0-9]*$ && "${sequence}" -ge "${max_cycles}" ]]; then
       now="$(ftctl_now_iso8601)"
+      local -a completion_updates=()
+      if [[ "${source_provider}" == "NUTANIX" ]]; then
+        # This provider has a one-cycle policy until incremental support is enabled.
+        # A successful finite run must not be interpreted as a dead scheduler.
+        completion_updates+=("scheduler_desired_state=STOPPED" "replication_activity=IDLE")
+      fi
       ftctl_dr_scheduler_update_state "${state_path}" "${status_path}" \
         "state=READY" \
         "step=scheduler-completed" \
         "progress=100" \
         "scheduler_state=COMPLETED" \
-        "updated_at=${now}" || true
+        "updated_at=${now}" "${completion_updates[@]}" || true
       break
     fi
 
