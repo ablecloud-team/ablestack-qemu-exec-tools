@@ -50,10 +50,12 @@ if not Path(path).exists():
     checkpoint["manifest"] = str(manifest_path)
     atomic_json(manifest_path, manifest)
     atomic_json(checkpoint_path, checkpoint)
-    atomic_json(path, {"request": request, "exportGeneration": generation,
-                      "targetExporterAddress": exporter,
-                      "output": str(manifest_path) + "\t" + str(checkpoint_path),
-                      "schedulerCycleType": cycle_type, "ack": None})
+    pending = {"request": request, "exportGeneration": generation, "targetExporterAddress": exporter,
+               "output": str(manifest_path) + "\t" + str(checkpoint_path),
+               "schedulerCycleType": cycle_type, "ack": None}
+    if checkpoint.get("nutanixBaseline"):
+        pending["nutanixBaseline"] = checkpoint["nutanixBaseline"]
+    atomic_json(path, pending)
 PY
   [[ "$?" == "0" ]] || return 108
   # Do not hold a management request open while a checkpoint is being copied.
@@ -118,7 +120,9 @@ pending = json.loads(Path(path).read_text())
 ack = json.loads(Path(artifact).read_text())
 proof = dict(ack)
 supplied = proof.pop("manifestSha256", None)
-if ack.get("state") != "COMMITTED" or ack.get("contract") != pending["request"] or pending["request"]["planUuid"] != plan or supplied != digest(proof):
+if (ack.get("state") != "COMMITTED" or ack.get("contract") != pending["request"]
+        or ack.get("nutanixBaseline") != pending.get("nutanixBaseline")
+        or pending["request"]["planUuid"] != plan or supplied != digest(proof)):
     raise SystemExit("DR_CHECKPOINT_ACK_IDENTITY_MISMATCH")
 pending["ack"] = ack
 atomic_json(path, pending)
@@ -200,8 +204,10 @@ directory.mkdir(parents=True, exist_ok=True)
 request_file, result_file = directory / "request.json", directory / "result.json"
 with (directory / "job.lock").open("a+") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
-    if request_file.exists() and json.loads(request_file.read_text())["request"] != envelope["request"]:
-        raise SystemExit("DR_CHECKPOINT_IDENTITY_MISMATCH")
+    if request_file.exists():
+        saved = json.loads(request_file.read_text())
+        if saved["request"] != envelope["request"] or saved.get("nutanixBaseline") != envelope.get("nutanixBaseline"):
+            raise SystemExit("DR_CHECKPOINT_IDENTITY_MISMATCH")
     if result_file.exists():
         result = json.loads(result_file.read_text())
         if result.get("state") == "COMMITTED":

@@ -408,7 +408,13 @@ jobs:
           EOF
           dnf clean all
           dnf -y --disablerepo="*" --enablerepo="${REPO_PREFIX}-*" makecache
-          dnf -y --disablerepo="*" --enablerepo="${REPO_PREFIX}-*" install make rpm-build tar git dnf-plugins-core createrepo_c systemd-rpm-macros systemd
+          dnf -y --disablerepo="*" --enablerepo="${REPO_PREFIX}-*" install make rpm-build tar git dnf-plugins-core createrepo_c systemd-rpm-macros systemd jq python3 procps-ng util-linux
+
+      - name: Verify reprotect scheduler cleanup
+        shell: bash
+        env:
+          FTCTL_SELFTEST_CASES: selftest_case_dr_runtime_reprotect_starts_reverse_protection_checkpoint,selftest_case_dr_vmware_missing_mover_is_rejected_before_scheduler
+        run: bash bin/ablestack_vm_ftctl_selftest.sh
 
       - name: Build FTCTL RPM (ablestack_vm_ftctl.spec)
         shell: bash

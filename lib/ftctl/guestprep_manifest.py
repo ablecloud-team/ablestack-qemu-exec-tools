@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sys
+import uuid
 
 
 SCHEMA_VERSION = "FTCTL_GUESTPREP_MANIFEST_V2"
@@ -373,6 +374,31 @@ def write_manifest(manifest, output, checkpoint_sequence=0):
     }, sort_keys=True, separators=(",", ":")))
 
 
+def target_compute(request):
+    if "targetCompute" not in request:
+        return None
+    compute = request["targetCompute"]
+    if not isinstance(compute, dict):
+        fail("DR_TARGET_COMPUTE_INVALID", "targetCompute must be an object", 60)
+    offering = compute.get("serviceOfferingId")
+    try:
+        if not isinstance(offering, str) or str(uuid.UUID(offering)) != offering:
+            raise ValueError
+    except ValueError:
+        fail("DR_TARGET_COMPUTE_INVALID", "target compute offering UUID is invalid", 60)
+    keys = ("cpuNumber", "cpuSpeed", "memoryMiB")
+    if any(type(compute.get(key)) is not int or not 0 < compute[key] <= 2147483647 for key in keys):
+        fail("DR_TARGET_COMPUTE_INVALID", "target CPU count, speed and memory must be positive integers", 60)
+    return {"serviceOfferingId": offering, **{key: compute[key] for key in keys}}
+
+
+def profile_target_compute(profile, plan, run):
+    compute = target_compute(obj(profile.get("request")))
+    if compute is not None and (plan != profile.get("planUuid") or run != profile.get("runUuid")):
+        fail("DR_TARGET_COMPUTE_INVALID", "target compute belongs to another plan or run", 60)
+    return compute
+
+
 def build_manifest(args):
     profile = load_json(args.profile)
     disk_map = load_json(args.disk_map)
@@ -401,6 +427,9 @@ def build_manifest(args):
         },
         "disks": disks,
     }
+    compute = profile_target_compute(profile, plan, run)
+    if compute is not None:
+        manifest["target"]["compute"] = compute
     write_manifest(manifest, args.output, checkpoint.get("sequence", 0))
 
 
@@ -495,6 +524,13 @@ def build_test_manifest(args):
         },
         "disks": disks,
     }
+    compute = target_compute(request)
+    if compute is not None:
+        plan = session.get("planUuid")
+        run = session.get("runUuid")
+        if not plan or not run or session.get("sessionId") != f"{plan}:{run}":
+            fail("DR_TARGET_COMPUTE_INVALID", "test target compute is missing its plan and run identity", 60)
+        manifest["target"]["compute"] = compute
     write_manifest(manifest, args.output, sequence)
 
 
@@ -515,6 +551,9 @@ def inspect_command(args):
 def validate_manifest(manifest):
     if manifest.get("schemaVersion") != SCHEMA_VERSION:
         fail("DR_CUTOVER_MANIFEST_INVALID", "unsupported manifest schema", 60)
+    target = obj(manifest.get("target"))
+    if "compute" in target:
+        target_compute({"targetCompute": target["compute"]})
     source = obj(nested(manifest, "source", "vm"))
     if not first(source.get("guestId"), source.get("guestFamily")):
         fail("DR_GUEST_OS_UNRESOLVED", "guest identity is missing", 61)
@@ -559,6 +598,10 @@ def parser():
     build_test.add_argument("--output", required=True)
     inspect = subparsers.add_parser("inspect")
     inspect.add_argument("--profile", required=True)
+    validate_compute = subparsers.add_parser("validate-compute")
+    validate_compute.add_argument("--profile", required=True)
+    validate_compute.add_argument("--plan", required=True)
+    validate_compute.add_argument("--run", required=True)
     validate = subparsers.add_parser("validate")
     validate.add_argument("--manifest", required=True)
     return result
@@ -573,6 +616,8 @@ def main():
             build_test_manifest(args)
         elif args.command == "inspect":
             inspect_command(args)
+        elif args.command == "validate-compute":
+            profile_target_compute(load_json(args.profile), args.plan, args.run)
         else:
             validate_command(args)
     except ManifestError as exc:

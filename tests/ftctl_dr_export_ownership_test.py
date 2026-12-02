@@ -139,6 +139,30 @@ class OwnershipTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.gate(root, "STOP", self.profile)
 
+    def test_same_plan_forward_stop_reclaims_only_a_drained_reverse_receipt(self):
+        root = self.root / "scoped"
+        self.scoped(3, "START", scope="scoped")
+        request = {"exportGeneration": 4, "forwardExportAuthorityScope": "scoped"}
+        self.profile.write_text(json.dumps({"request": request}))
+        with self.assertRaisesRegex(ValueError, "DR_EXPORT_SCOPE_MISMATCH"):
+            module.gate(root, "STOP", self.profile)
+        self.scoped(4, "STOP", scope="scoped")
+        for generation, scope in ((4, "scoped"), (5, "another-plan")):
+            request.update(exportGeneration=generation, forwardExportAuthorityScope=scope)
+            self.profile.write_text(json.dumps({"request": request}))
+            with self.assertRaisesRegex(ValueError, "DR_EXPORT_SCOPE_MISMATCH"):
+                module.gate(root, "STOP", self.profile)
+        request.update(exportGeneration=5, forwardExportAuthorityScope="scoped")
+        self.profile.write_text(json.dumps({"request": request}))
+        with self.assertRaisesRegex(ValueError, "DR_EXPORT_SCOPE_MISMATCH"):
+            module.gate(root, "START", self.profile)
+        self.assertEqual(5, module.gate(root, "STOP", self.profile))
+        self.assertEqual(1, module.acknowledgment(root)["ownershipProtocol"])
+        self.assertEqual(5, module.gate(root, "STOP", self.profile))
+        with self.assertRaisesRegex(ValueError, "DR_EXPORT_STALE_GENERATION"):
+            self.scoped(4, "START", scope="scoped")
+        self.assertEqual(6, self.gate("scoped", 6, "START"))
+
     def test_corrupt_tombstone_fails_closed(self):
         self.gate("old", 2, "STOP")
         (self.root / "old/ownership.json").write_text("broken")

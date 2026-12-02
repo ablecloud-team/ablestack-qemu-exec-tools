@@ -14,6 +14,7 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -167,7 +168,7 @@ class Backend:
         atomic_json(paths[0].parent / "checkpoint-set.json", manifest)
 
 
-def publish(request, directory, backend=None):
+def publish(request, directory, backend=None, *, nutanix_baseline=None):
     contract = identity(request)
     backend = backend or Backend()
     directory = Path(directory)
@@ -182,6 +183,10 @@ def publish(request, directory, backend=None):
             if store.record(store.gc_key(contract["checkpointRef"])):
                 raise CheckpointError("DR_CHECKPOINT_EXPIRED")
         result = backend.shared_manifest(contract)
+        promote_baseline = False
+        if nutanix_baseline is not None:
+            from dr_nutanix_baseline import confirm_for_publication
+            promote_baseline = confirm_for_publication(store, contract, nutanix_baseline, result)
         if result is not None:
             proof = dict(result)
             supplied = proof.pop("manifestSha256", None)
@@ -193,6 +198,11 @@ def publish(request, directory, backend=None):
                 raise CheckpointError("DR_CHECKPOINT_ARTIFACT_MISSING: incomplete committed set")
             for record in result["records"]:
                 backend.verify(contract, record)
+            if nutanix_baseline is not None and result.get("nutanixBaseline") != nutanix_baseline:
+                raise CheckpointError("DR_NUTANIX_BASELINE_IDENTITY_MISMATCH")
+            if promote_baseline:
+                from dr_nutanix_baseline import commit_baseline
+                commit_baseline(store, nutanix_baseline, result)
             return result
         records = []
         for disk in contract["disks"]:
@@ -201,13 +211,41 @@ def publish(request, directory, backend=None):
             backend.verify(contract, record)
         backend.publish_file_set(contract, records)
         result = {"state": "COMMITTED", "createdEpoch": time.time(), "contract": contract, "contractSha256": digest(contract), "records": records}
+        if nutanix_baseline is not None:
+            result["nutanixBaseline"] = nutanix_baseline
         result["manifestSha256"] = digest(result)
         backend.shared_manifest(contract, result)
+        if promote_baseline:
+            from dr_nutanix_baseline import commit_baseline
+            commit_baseline(store, nutanix_baseline, result)
         atomic_json(manifest, result)
         # ACK loss after either rename is harmless: lookup uses immutable identity,
         # not this convenience pointer. Never use latest alone to authorize boot.
         atomic_json(directory / "latest.json", result)
         return result
+
+
+def restore_file_backing(record):
+    target = Path(record["canonicalLocator"][5:])
+    # The writer fence protects the contents and the open descriptor protects
+    # the backing identity recorded by the managed export.
+    fd = os.open(target, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise CheckpointError("DR_CHECKPOINT_DISK_INVALID: restore target is not a regular file")
+        result = subprocess.run(
+            ["cp", "--reflink=auto", "--sparse=always", "--no-target-directory",
+             "--", record["checkpointPath"], f"/proc/self/fd/{fd}"],
+            pass_fds=(fd,), capture_output=True, text=True, check=False)
+        if result.returncode:
+            raise CheckpointError(result.stderr.strip() or "checkpoint file copy failed")
+        os.fsync(fd)
+        after = target.lstat()
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            raise CheckpointError("DR_CHECKPOINT_IDENTITY_MISMATCH: restore target changed")
+    finally:
+        os.close(fd)
 
 
 def restore(request, directory, backend=None):
@@ -230,6 +268,8 @@ def restore(request, directory, backend=None):
         supplied = proof.pop("manifestSha256", None)
         if supplied != digest(proof):
             raise CheckpointError("DR_CHECKPOINT_MANIFEST_INVALID")
+        if result.get("state") != "COMMITTED" or len(result.get("records", [])) != len(contract["disks"]):
+            raise CheckpointError("DR_CHECKPOINT_COMMITTED_SET_MISSING")
         # Validate the complete set before touching the first mutable target disk.
         for record in result["records"]:
             backend.verify(contract, record)
@@ -239,6 +279,11 @@ def restore(request, directory, backend=None):
                 status = json.loads(command("rbd", "status", record["canonicalLocator"][4:], "--format", "json"))
                 if status.get("watchers"):
                     raise CheckpointError("DR_CHECKPOINT_WRITER_NOT_DRAINED")
+        if request.get("nutanixCutover") is True:
+            if not isinstance(backend, Backend) or not result.get("nutanixBaseline"):
+                raise CheckpointError("DR_NUTANIX_CUTOVER_EVIDENCE_MISSING")
+            from dr_nutanix_baseline import fence_cutover
+            fence_cutover(store, contract)
         journal = directory / "restore-in-progress.json"
         atomic_json(journal, {"checkpointRef": contract["checkpointRef"], "completed": []})
         completed = []
@@ -246,12 +291,7 @@ def restore(request, directory, backend=None):
             if record["provider"] == "RBD":
                 command("rbd", "snap", "rollback", record["snapshot"])
             else:
-                target = Path(record["canonicalLocator"][5:])
-                temporary = target.with_name("." + target.name + ".dr-restore")
-                command("cp", "--reflink=auto", "--sparse=always", "--", record["checkpointPath"], str(temporary))
-                qcow.fsync_path(temporary)
-                os.replace(temporary, target)
-                qcow.fsync_path(target.parent)
+                restore_file_backing(record)
             completed.append(record["device"])
             atomic_json(journal, {"checkpointRef": contract["checkpointRef"], "completed": completed})
         journal.unlink()
@@ -291,9 +331,12 @@ def main():
     args = parser.parse_args()
     try:
         request = json.loads(Path(args.request).read_text())
-        if not args.restore:
-            request = request.get("request", request)
-        print(json.dumps((restore if args.restore else publish)(request, args.directory), separators=(",", ":")))
+        if args.restore:
+            result = restore(request, args.directory)
+        else:
+            result = publish(request.get("request", request), args.directory,
+                             nutanix_baseline=request.get("nutanixBaseline"))
+        print(json.dumps(result, separators=(",", ":")))
     except (CheckpointError, qcow.CheckpointError, OSError, ValueError, KeyError) as exc:
         print(json.dumps({"errorCode": "DR_CHECKPOINT_PUBLICATION_FAILED", "errorMessage": str(exc)}))
         raise SystemExit(1)

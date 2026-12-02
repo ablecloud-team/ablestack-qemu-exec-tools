@@ -172,6 +172,7 @@ ftctl_load_libs() {
     failover.sh
     events.sh
     dr_ablestack.sh
+    dr_nutanix.sh
     dr_vmware.sh
     dr_kvm_vmware.sh
     dr_scheduler.sh
@@ -220,6 +221,7 @@ ftctl_load_libs() {
   source "${FTCTL_LIB_BASE}/ftctl/events.sh"
   # shellcheck source=/dev/null
   source "${FTCTL_LIB_BASE}/ftctl/dr_ablestack.sh"
+  source "${FTCTL_LIB_BASE}/ftctl/dr_nutanix.sh"
   # shellcheck source=/dev/null
   source "${FTCTL_LIB_BASE}/ftctl/dr_vmware.sh"
   # shellcheck source=/dev/null

@@ -88,6 +88,7 @@ source "${LIB_BASE}/ftctl/failover.sh"
 source "${LIB_BASE}/ftctl/events.sh"
 # shellcheck source=/dev/null
 source "${LIB_BASE}/ftctl/dr_ablestack.sh"
+source "${LIB_BASE}/ftctl/dr_nutanix.sh"
 # shellcheck source=/dev/null
 source "${LIB_BASE}/ftctl/dr_vmware.sh"
 # shellcheck source=/dev/null
@@ -334,6 +335,7 @@ selftest_run_lint() {
     "lib/ftctl/failover.sh"
     "lib/ftctl/events.sh"
     "lib/ftctl/dr_ablestack.sh"
+    "lib/ftctl/dr_nutanix.sh"
     "lib/ftctl/dr_kvm_vmware.sh"
     "lib/ftctl/dr_kvm_vmware_mover.sh"
     "lib/ftctl/dr_vmware.sh"
@@ -7620,7 +7622,8 @@ selftest_case_dr_guestprep_manifest_preserves_vmware_boot_contract() {
 {
   "planUuid": "plan-guestprep",
   "runUuid": "run-guestprep",
-  "request": {"networkMode": "ISOLATED"},
+  "sessionId": "plan-guestprep:run-guestprep",
+  "request": {"networkMode": "ISOLATED", "targetCompute": {"serviceOfferingId": "cc000011-f011-4b22-8777-123456789000", "cpuNumber": 2, "cpuSpeed": 2100, "memoryMiB": 4096}},
   "profile": {
     "mapping": {
       "source": {
@@ -7644,6 +7647,20 @@ JSON
   selftest_assert_eq "$(jq -r '.source.vm.secure_boot' "${manifest}")" "true" "guestprep secure boot"
   selftest_assert_eq "$(jq -r '.source.vm.cpu' "${manifest}")" "4" "guestprep cpu"
   selftest_assert_eq "$(jq -r '.source.vm.memory_mb' "${manifest}")" "8192" "guestprep memory"
+  selftest_assert_eq "$(jq -r '.target.compute.cpuNumber' "${manifest}")" "2" "run-scoped guestprep target CPU"
+  selftest_assert_eq "$(jq -r '.target.compute.memoryMiB' "${manifest}")" "4096" "run-scoped guestprep target memory"
+  local profile="${SELFTEST_ROOT}/request-profile.json"
+  jq '. as $session | .profile + {planUuid:$session.planUuid,runUuid:$session.runUuid,request:$session.request}' \
+    "${session}" > "${profile}"
+  ftctl_dr_runtime_save_profile "plan-guestprep" "${profile}" "run-guestprep"
+  local saved="$(ftctl_dr_runtime_run_path "plan-guestprep" "run-guestprep").profile.json"
+  jq -e '.request.targetCompute.memoryMiB == 4096' "${saved}" >/dev/null
+  jq -e '.request | has("targetCompute") | not' "$(ftctl_dr_runtime_profile_path "plan-guestprep")" >/dev/null
+  jq '.request.targetCompute.memoryMiB = 1024' "${saved}" > "${profile}"
+  if ftctl_dr_runtime_save_profile "plan-guestprep" "${profile}" "run-guestprep"; then
+    selftest_fail "changed target compute was accepted for an existing run"
+  fi
+  jq -e '.request.targetCompute.memoryMiB == 4096' "${saved}" >/dev/null
   selftest_assert_eq "$(jq -r '.target.storage.type' "${manifest}")" "rbd" "guestprep RBD target"
   selftest_assert_eq "$(jq -r '.disks[0].transfer.target_path' "${manifest}")" "rbd:rbd/plan-guestprep-test" "guestprep target disk"
 }
@@ -7666,6 +7683,7 @@ selftest_case_dr_cutover_manifest_v2_normalizes_runtime_disk_map() {
 {
   "planUuid":"plan-cutover-v2",
   "runUuid":"run-cutover-v2",
+  "request":{"targetCompute":{"serviceOfferingId":"cc000011-f011-4b22-8777-123456789000","cpuNumber":8,"cpuSpeed":2100,"memoryMiB":16384}},
   "direction":"VMWARE_TO_KVM",
   "mapping":{
     "source":{
@@ -7710,7 +7728,9 @@ EOF
     --plan plan-cutover-v2 \
     --run run-cutover-v2 \
     --output "${manifest}" >/dev/null
-  python3 "${tool}" validate --manifest "${manifest}" >/dev/null
+  python3 "${tool}" validate --manifest "${manifest}"
+  selftest_assert_eq "$(jq -r '.target.compute.cpuNumber' "${manifest}")" "8" "cutover target CPU"
+  selftest_assert_eq "$(jq -r '.target.compute.memoryMiB' "${manifest}")" "16384" "cutover target memory" >/dev/null
 
   selftest_assert_eq "$(jq -r '.schemaVersion' "${manifest}")" "FTCTL_GUESTPREP_MANIFEST_V2" "cutover schema"
   selftest_assert_eq "$(jq -r '.source.vm.guestFamily' "${manifest}")" "windows" "cutover guest family"
@@ -8868,11 +8888,48 @@ selftest_case_dr_scheduler_wait_is_interrupted_by_new_generation() {
   (( elapsed < 5 )) || selftest_fail "new control generation did not interrupt scheduler wait"
 }
 
-selftest_case_dr_runtime_reprotect_starts_reverse_protection_checkpoint() {
+selftest_case_dr_runtime_reprotect_starts_reverse_protection_checkpoint() (
+  local plan="plan-reprotect"
+  local case_root
+  case_root="$(mktemp -d "${TMPDIR:-/tmp}/ftctl-reprotect.XXXXXX")"
+  SELFTEST_ROOT="${case_root}/fixture"
+  SELFTEST_CONFIG="${SELFTEST_ROOT}/ftctl-test.conf"
+
+  selftest_reprotect_cleanup() {
+    local status="$1" owner pid start_ticks deadline
+
+    if [[ -d "${SELFTEST_ROOT}/run/dr-runtime/plans/${plan}/scheduler" ]] &&
+      ftctl_dr_scheduler_has_live_worker "${plan}"; then
+      owner="$(ftctl_dr_scheduler_active_value "${plan}" worker_run_uuid)"
+      owner="${owner:-run-reprotect}"
+      pid="$(ftctl_dr_scheduler_active_value "${plan}" pid)"
+      start_ticks="$(ftctl_dr_scheduler_active_value "${plan}" start_ticks)"
+      if ! FTCTL_DR_CONTROL_ACK_TIMEOUT_SEC=30 ftctl_dr_scheduler_request_and_wait \
+        "${plan}" stop STOPPED selftest-reprotect-cleanup "${owner}" false >/dev/null; then
+        selftest_fail "reprotect scheduler did not acknowledge STOP; fixture retained at ${case_root}"
+      fi
+
+      deadline=$((SECONDS + 15))
+      while ftctl_dr_scheduler_has_live_worker "${plan}" ||
+        [[ -n "${start_ticks}" &&
+          "$(ftctl_dr_scheduler_process_start_ticks "${pid}" 2>/dev/null || true)" == "${start_ticks}" &&
+          "$(ps -o stat= -p "${pid}" 2>/dev/null || true)" != Z* ]]; do
+        (( SECONDS < deadline )) ||
+          selftest_fail "reprotect scheduler did not exit; fixture retained at ${case_root}"
+        sleep 0.1
+      done
+    fi
+
+    rm -rf -- "${case_root}" || selftest_fail "cannot remove reprotect fixture ${case_root}"
+    return "${status}"
+  }
+
+  trap 'selftest_reprotect_cleanup "$?"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   selftest_reset_env
   selftest_info "FTCTL_DR reprotect starts reverse protection while target remains active"
 
-  local plan="plan-reprotect"
   local profile="${SELFTEST_ROOT}/dr-reprotect-profile.json"
   local plan_dir="${SELFTEST_ROOT}/run/dr-runtime/plans/${plan}"
   local status_path="${plan_dir}/status.state"
@@ -8884,6 +8941,13 @@ selftest_case_dr_runtime_reprotect_starts_reverse_protection_checkpoint() {
   local out="" session_path="" active_path="" reverse_profile="" reverse_points=""
 
   mkdir -p "${plan_dir}" "${failover_dir}" "${fakebin}" "${SELFTEST_ROOT}/source" "${SELFTEST_ROOT}/target"
+  # The packaged selftest must keep its worker inside the fixture even on a
+  # host where the installed systemd DR template is available.
+  cat > "${fakebin}/systemctl" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+  chmod +x "${fakebin}/systemctl"
   cat > "${fakebin}/qemu-img" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "${call_log}"
@@ -9041,7 +9105,7 @@ EOF
     --json)"
   selftest_assert_contains "${out}" '"state":"READY"' "reprotect status ready"
   selftest_assert_contains "${out}" '"active_side":"TARGET"' "reprotect status target active"
-}
+)
 
 selftest_case_dr_vmware_missing_mover_is_rejected_before_scheduler() {
   selftest_reset_env
