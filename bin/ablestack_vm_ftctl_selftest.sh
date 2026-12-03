@@ -2647,6 +2647,31 @@ selftest_case_xcolo_storage_qcow2_to_librbd_allowed() (
   selftest_assert_contains "$(ftctl_state_get "${vm}" "xcolo_storage_compatibility_reason")" "sda:mixed_file_qcow2_to_librbd_rbd" "qcow2 to librbd compatibility reason"
 )
 
+selftest_case_xcolo_storage_librbd_to_qcow2_allowed() (
+  selftest_reset_env
+  selftest_info "x-colo allows a native RBD primary and a qcow2 file secondary"
+  local vm="ft-rbd-to-qcow2" target_format="" compat=""
+  local plan="sda|/dev/rbd/rbd/root|raw|block|/mnt/gfs/standby-volume"
+  FTCTL_XCOLO_RBD_COMMANDLINE_BACKEND="librbd"
+  ftctl_xcolo_record_storage_symmetry "${vm}" "${plan}"
+  ftctl_xcolo_require_storage_symmetry "${vm}"
+  selftest_assert_eq "$(ftctl_state_get "${vm}" xcolo_storage_compatibility)" \
+    mixed_librbd_rbd_to_file_qcow2 "native RBD to file compatibility"
+  ftctl_blockcopy_remote_nbd_target_format /mnt/gfs/standby-volume raw target_format
+  selftest_assert_eq "${target_format}" "qcow2" "seed conversion keeps the file destination format"
+
+  if ftctl_xcolo_storage_layout_compatible block/raw file/qcow2 /mnt/gfs/standby-volume compat /dev/sdb; then
+    selftest_fail "generic raw block disk was admitted as RBD"
+  fi
+  if ftctl_xcolo_storage_layout_compatible block/raw file/qcow2 /mnt/gfs/standby.raw compat /dev/rbd/rbd/root; then
+    selftest_fail "a raw file target was admitted as qcow2"
+  fi
+  FTCTL_XCOLO_RBD_COMMANDLINE_BACKEND="krbd"
+  if ftctl_xcolo_storage_layout_compatible block/raw file/qcow2 /mnt/gfs/standby-volume compat /dev/rbd/rbd/root; then
+    selftest_fail "legacy krbd was admitted in the native RBD mixed path"
+  fi
+)
+
 selftest_case_xcolo_machine_contract_gate() (
   selftest_reset_env
   selftest_info "x-colo rejects q35 and accepts pc-i440fx machine contracts"
@@ -11089,6 +11114,7 @@ selftest_main() {
   selftest_case_xcolo_virtio_vnet_hdr_support
   selftest_case_xcolo_storage_mismatch_gate
   selftest_case_xcolo_storage_qcow2_to_librbd_allowed
+  selftest_case_xcolo_storage_librbd_to_qcow2_allowed
   selftest_case_xcolo_machine_contract_gate
   selftest_case_xcolo_filter_qom_hard_gate
   selftest_case_xcolo_primary_filter_qmp_order_matches_qemu_doc

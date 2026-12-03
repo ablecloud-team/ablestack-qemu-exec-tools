@@ -9367,7 +9367,7 @@ ftctl_xcolo_record_storage_symmetry() {
       "xcolo_disk_${suffix}_primary_source=${primary_source}" \
       "xcolo_disk_${suffix}_secondary_dest=${secondary_dest}"
     if [[ "${primary_layout}" != "${secondary_layout}" ]]; then
-      if ftctl_xcolo_storage_layout_compatible "${primary_layout}" "${secondary_layout}" "${secondary_dest}" compatible_reason; then
+      if ftctl_xcolo_storage_layout_compatible "${primary_layout}" "${secondary_layout}" "${secondary_dest}" compatible_reason "${primary_source}"; then
         compatibility="${compatible_reason}"
         compatibility_reason="${compatibility_reason}${compatibility_reason:+,}${target}:${compatible_reason}"
       else
@@ -9395,6 +9395,7 @@ ftctl_xcolo_storage_layout_compatible() {
   local secondary_layout="${2-}"
   local secondary_dest="${3-}"
   local out_var="${4-}"
+  local primary_source="${5-}"
   local reason=""
 
   if [[ "${primary_layout}" == "${secondary_layout}" ]]; then
@@ -9404,6 +9405,12 @@ ftctl_xcolo_storage_layout_compatible() {
           "${secondary_dest}" == /dev/rbd/* &&
           "$(ftctl_xcolo_rbd_commandline_backend)" == "librbd" ]]; then
     reason="mixed_file_qcow2_to_librbd_rbd"
+  elif [[ "${primary_layout}" == "block/raw" &&
+          "${primary_source}" == /dev/rbd/*/* &&
+          "${secondary_layout}" == "file/qcow2" &&
+          "${secondary_dest}" == /* && "${secondary_dest}" != /dev/* && "${secondary_dest}" != *.raw &&
+          "$(ftctl_xcolo_rbd_commandline_backend)" == "librbd" ]]; then
+    reason="mixed_librbd_rbd_to_file_qcow2"
   else
     return 1
   fi
