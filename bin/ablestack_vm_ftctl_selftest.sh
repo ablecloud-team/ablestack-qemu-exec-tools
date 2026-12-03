@@ -1607,6 +1607,47 @@ EOF
   selftest_assert_not_contains "${secondary_args}" "filename=/dev/rbd/rbd/secondary-root" "secondary default must not expose KRBD path"
 )
 
+selftest_case_xcolo_startup_disk_graph_preserves_custom_emulator_cache() (
+  selftest_reset_env
+  selftest_info "x-colo preserves QEMU guest cache and device properties from the configured emulator"
+
+  local xml_path="${SELFTEST_ROOT}/xcolo-custom-emulator.xml"
+  local log_path="${SELFTEST_ROOT}/xcolo-custom-emulator.log"
+  local args=""
+  cat > "${xml_path}" <<'EOF'
+<domain type='kvm'>
+  <devices>
+    <emulator>/usr/local/bin/qemu-system-x86_64</emulator>
+    <controller type='scsi' index='0' model='virtio-scsi'>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x05' function='0x0'/>
+    </controller>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2' cache='none'/>
+      <target dev='sda' bus='scsi'/>
+      <address type='drive' controller='0' bus='0' target='0' unit='0'/>
+    </disk>
+  </devices>
+</domain>
+EOF
+  cat > "${log_path}" <<'EOF'
+LC_ALL=C \
+/usr/local/bin/qemu-system-x86_64 \
+-device '{"driver":"virtio-scsi-pci","id":"scsi0","num_queues":4}' \
+-device '{"driver":"scsi-hd","id":"scsi0-0-0-0","write-cache":"on","serial":"ft-root","bootindex":3}' \
+-msg timestamp=on
+LC_ALL=C \
+/usr/libexec/qemu-kvm \
+-device '{"driver":"scsi-hd","id":"scsi0-0-0-0","write-cache":"off"}' \
+-msg timestamp=on
+EOF
+  ftctl_xcolo_build_startup_disk_args "${xml_path}" primary \
+    'sda|/tmp/root.qcow2|qcow2|/tmp/first-active.qcow2|/tmp/standby.qcow2|/tmp/hidden.qcow2|/tmp/active.qcow2' \
+    args "${log_path}"
+  selftest_assert_contains "${args}" "num_queues=4" "configured emulator controller parameters"
+  selftest_assert_contains "${args}" "serial=ft-root,device_id=ft-root,bootindex=3,write-cache=on" "configured emulator guest properties"
+  ftctl_xcolo_validate_startup_disk_args test-vm "${args}" primary
+)
+
 selftest_case_xcolo_startup_disk_graph_allows_explicit_krbd_backend() (
   selftest_reset_env
   selftest_info "x-colo startup disk graph allows explicit KRBD commandline backend"
@@ -10809,6 +10850,7 @@ selftest_main() {
   selftest_case_xcolo_primary_filter_qmp_order_matches_qemu_doc
   selftest_case_xcolo_primary_netdev_vhost_guard
   selftest_case_xcolo_startup_disk_graph_uses_native_rbd_backend_by_default
+  selftest_case_xcolo_startup_disk_graph_preserves_custom_emulator_cache
   selftest_case_xcolo_startup_disk_graph_allows_explicit_krbd_backend
   selftest_case_xcolo_startup_disk_graph_allows_explicit_librbd_backend
   selftest_case_xcolo_baseline_seed_uses_primary_nbd_before_runtime_graph

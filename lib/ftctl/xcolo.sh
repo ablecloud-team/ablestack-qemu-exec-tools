@@ -7641,7 +7641,7 @@ def text_of(elem, default=""):
         return default
     return elem.text.strip()
 
-def parse_qemu_log_device_references(path):
+def parse_qemu_log_device_references(path, emulator):
     refs = {}
     controllers = {}
     if not path or not os.path.exists(path):
@@ -7689,7 +7689,12 @@ def parse_qemu_log_device_references(path):
 
     for block in reversed(blocks):
         text = "".join(block)
-        if "/usr/libexec/qemu-kvm" not in text:
+        try:
+            command = shlex.split(text.replace("\\\n", " "))
+        except ValueError:
+            continue
+        binary = next((arg for arg in command if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", arg)), "")
+        if binary != emulator:
             continue
         if "ftctl-colo-" in text or "colo-compare" in text or "filter-mirror" in text:
             continue
@@ -7714,8 +7719,6 @@ def parse_qemu_log_device_references(path):
         if block_refs:
             return block_refs, block_controllers
     return refs, controllers
-
-reference_disks, reference_controllers = parse_qemu_log_device_references(reference_qemu_log)
 
 def disk_topology(target, disk, disk_index):
     target_elem = disk.find("target")
@@ -7828,6 +7831,8 @@ devices = root.find("devices")
 if devices is None:
     raise SystemExit("missing <devices> in xml")
 
+emulator = text_of(devices.find("emulator")) or "/usr/libexec/qemu-kvm"
+reference_disks, reference_controllers = parse_qemu_log_device_references(reference_qemu_log, emulator)
 disk_by_target = {}
 for index, disk in enumerate(devices.findall("disk")):
     if disk.get("device") != "disk":
