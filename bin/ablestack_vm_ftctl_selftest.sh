@@ -1623,20 +1623,18 @@ FTCTL_PROFILE_SECONDARY_URI=qemu+ssh://peer/system
 FTCTL_PROFILE_SECONDARY_VM_NAME=i-2-121-VM
 EOF
   ftctl_virsh() {
-    local _fixture_state="${fixture_peer}"
-    [[ "$9" == "${vm}" ]] && _fixture_state="${fixture_primary}"
+    local _fixture_state="${fixture_peer}" _fixture_vm="${peer}"
+    if [[ "$7" == "qemu:///system" ]]; then
+      _fixture_state="${fixture_primary}"
+      _fixture_vm="${vm}"
+    fi
     printf -v "$2" '%s' ''
     printf -v "$3" '%s' ''
     printf -v "$4" '%s' '0'
-    case "${_fixture_state}" in
-      missing)
-        printf -v "$3" '%s' "error: failed to get domain '$9'"
-        printf -v "$4" '%s' '1'
-        ;;
-      unreachable)
-        printf -v "$3" '%s' "error: failed to connect to the hypervisor"
-        printf -v "$4" '%s' '1'
-        ;;
+    case "$8:${_fixture_state}" in
+      *:unreachable|domstate:missing|domstate:unknown) printf -v "$4" '%s' '1' ;;
+      list:missing) printf -v "$2" '%s' "${_fixture_vm}-other" ;;
+      list:*) printf -v "$2" '%s' "${_fixture_vm}" ;;
       *) printf -v "$2" '%s' "${_fixture_state}" ;;
     esac
   }
@@ -1673,6 +1671,9 @@ EOF
   ftctl_orchestrator_reconcile "${vm}" 1 >"${SELFTEST_ROOT}/recovery.status"
   selftest_assert_eq "$(jq -r .xcolo_observed_secondary_domain_state "${SELFTEST_ROOT}/recovery.status")" "unreachable" "peer connection failure distinguished from absence"
   selftest_assert_eq "$(jq -r .xcolo_observed_primary_role "${SELFTEST_ROOT}/recovery.status")" "none" "plain source restart is observable"
+  fixture_primary="unknown"
+  payload="$(ftctl_state_print_one "${vm}" 1)"
+  selftest_assert_eq "$(jq -r .xcolo_observed_primary_domain_state <<<"${payload}")" "unknown" "present domain with a failed state probe"
   ftctl_state_set "${vm}" "xcolo_runtime_recovery_required=false" "protection_state=colo_running" "active_side=primary"
   payload="$(ftctl_state_print_one "${vm}" 1)"
   selftest_assert_eq "$(jq -r .protection_state <<<"${payload}")" "colo_running" "current protected state is preserved"

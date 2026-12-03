@@ -694,8 +694,16 @@ ftctl_state_recover_cloud_ft() (
           ftctl_xcolo_query_migrate_status "${uri}" "${domain}" migration || true
           ;;
       esac
-    elif [[ "${err}" == *"failed to get domain"* || "${err}" == *"Domain not found"* ]]; then
-      domain_state="not-found"
+    elif [[ -n "${uri}" ]]; then
+      rc=0
+      ftctl_virsh 5 out err rc -- -c "${uri}" list --all --name || true
+      if [[ "${rc}" == "0" ]]; then
+        if grep -Fxq -- "${domain}" <<< "${out}"; then
+          domain_state="unknown"
+        else
+          domain_state="not-found"
+        fi
+      fi
     fi
     fields+=("xcolo_observed_${prefix}_domain_state=${domain_state}"
       "xcolo_observed_${prefix}_role=${role:-unknown}"
