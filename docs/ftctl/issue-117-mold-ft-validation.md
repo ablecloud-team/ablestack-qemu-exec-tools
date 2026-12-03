@@ -25,3 +25,11 @@ Windows Server 2022와 Windows 11은 설치 미디어 확보 후 후보에 추�
 3. 수동 전환에서 원본 펜싱 이후 보조 QMP의 승격, `failed_over/colo_failover/secondary`, 게스트 응답과 데이터 일치를 확인한다. FT 페일백은 FT 전용 `failback` 명령으로 원본 복귀와 재보호까지 확인한다.
 4. 기존 워크로드가 없는 전용 호스트에서 QEMU 프로세스 종료, 호스트 링크 단절, 호스트 전원 상실을 따로 실시한다. 자동 승격 여부와 소요 시간, 펜싱, 중복 활성 여부, 마지막으로 유지된 데이터 쓰기를 기록한다. 기존 워크로드가 실행 중인 호스트 환경에서는 전체 호스트 장애 시험을 보류한다.
 5. 정상 보호 해제 후 남은 X-COLO 도메인, NBD 프로세스·리스너, RBD 매핑, FTCTL 프로필·상태, 볼륨을 확인한다.
+
+## #119 실행 기준선
+
+- 대상은 KVM gpu2·gpu3, libvirt 10.10.0, Machine 타입 pc-i440fx-9.2 및 FTCTL 0.10.0입니다. 실제 에뮬레이터 경로는 도메인 XML과 실행 중 프로세스로 확인합니다.
+- QEMU 10.1.0에서 원본이 COLO primary에 들어가지 않는 문제를 분리 재현했습니다. [QEMU의 precopy COLO 상태 전이 수정](https://www.mail-archive.com/qemu-devel%40nongnu.org/msg1151390.html)이 포함된 QEMU 10.1.5를 두 호스트의 검증 기준으로 사용합니다.
+- 시험용 QEMU RPM은 qemu-ablestack-10.1.5-1.ft2104.el9_8.x86_64이며 SHA-256은 0d8a9e23721d307f594f07d71c7c17db6388cb8af31f5b6afcbc705e90ebf510입니다. 소스 서명을 검증한 QEMU 10.1.5를 ABLESTACK RPM 사양과 Rocky 9.8 빌드 환경으로 패키징했습니다.
+- 호스트 단위 배포는 기존 FTCTL 런타임과 설정의 백업, 대상 리소스의 SHA-256 비교, 설치 후 CLI와 타이머 상태 확인 순으로 진행합니다.
+- RBD의 기본 보호 런타임은 librbd입니다. 호스트 접근 가능 여부와 RBD를 사용한 FT 수명주기 시험 결과를 각각 기록합니다.

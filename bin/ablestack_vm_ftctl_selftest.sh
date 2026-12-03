@@ -3091,7 +3091,7 @@ selftest_case_xcolo_librbd_contract_does_not_map_primary_krbd() (
     printf 'REMOTE:%s:%s:%s\n' "$1" "$2" "$3" >> "${call_log}"
   }
   # shellcheck disable=SC2317
-  ftctl_xcolo_verify_qemu_rbd_backend_remote() {
+  ftctl_xcolo_verify_qemu_librbd_backend_remote() {
     printf 'REMOTE_BACKEND:%s:%s:%s\n' "$1" "$2" "$3" >> "${call_log}"
   }
 
@@ -3104,6 +3104,7 @@ selftest_case_xcolo_librbd_contract_does_not_map_primary_krbd() (
   selftest_assert_eq "$(ftctl_state_get "primary-vm" "xcolo_before_primary_create_rbd_primary_backend_sda")" \
     "ok:rbd" "primary native RBD backend state"
   selftest_assert_file_contains "${call_log}" "LOCAL_LIBRBD:/dev/rbd/rbd/root"
+  selftest_assert_file_contains "${call_log}" "REMOTE_BACKEND:10.0.0.2:root:/dev/rbd/rbd/secondary-root"
   selftest_assert_file_not_contains "${call_log}" "LOCAL_MAP:/dev/rbd/rbd/root"
 )
 
