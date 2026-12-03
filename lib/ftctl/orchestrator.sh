@@ -398,6 +398,11 @@ ftctl_orchestrator_reconcile_one() {
   local admin mode transport refresh_rc peer_host_id peer_mgmt_ip peer_reach active_side
   local protection_state fencing_state failover_ready
   local inventory_probe local_rc peer_rc inventory_result _peer_domain_expected _standby_domain_state
+  if ftctl_state_needs_cloud_ft_recovery "${vm}"; then
+    if ftctl_state_exists "${vm}" || ftctl_state_recover_cloud_ft "${vm}" "0" "1" >/dev/null; then
+      return 0
+    fi
+  fi
   admin="$(ftctl_state_get "${vm}" "admin_state" 2>/dev/null || echo "active")"
   [[ "${admin}" == "paused" ]] && {
     ftctl_log_event "rearm" "reconcile.skip" "skip" "${vm}" "" "reason=admin_paused"
@@ -594,7 +599,7 @@ ftctl_orchestrator_reconcile() {
     fi
 
     check_rc=0
-    if ftctl_profile_load_vm "${vm}" 2>/dev/null; then
+    if ! ftctl_state_needs_cloud_ft_recovery "${vm}" && ftctl_profile_load_vm "${vm}" 2>/dev/null; then
       set +e
       ftctl_orchestrator_check_vm "${vm}" "1" >/dev/null
       check_rc=$?
@@ -612,6 +617,17 @@ ftctl_orchestrator_reconcile() {
 
   ftctl_local_health "1" "${vm}" >/dev/null || true
   shopt -s nullglob
+  for profile_path in "${FTCTL_PROFILE_DIR}"/*.conf; do
+    name="$(basename "${profile_path}" .conf)"
+    ftctl_state_exists "${name}" && continue
+    [[ -f "$(ftctl_standby_generated_xml_path "${name}")" ]] || continue
+    lock_file="$(ftctl_lock_path_for_command "reconcile" "${name}")"
+    CLI_COMMAND="reconcile" CLI_VM="${name}" ftctl_lock_acquire "${lock_file}" || continue
+    if ! ftctl_state_exists "${name}"; then
+      ftctl_state_recover_cloud_ft "${name}" "0" "1" >/dev/null || true
+    fi
+    ftctl_lock_release
+  done
   for f in "${FTCTL_STATE_DIR}"/*.state; do
     name="$(basename "${f}" .state)"
     profile_path="$(ftctl_profile_path "${name}")"
@@ -641,7 +657,7 @@ ftctl_orchestrator_reconcile() {
     fi
 
     check_rc=0
-    if ftctl_profile_load_vm "${name}" 2>/dev/null; then
+    if ! ftctl_state_needs_cloud_ft_recovery "${name}" && ftctl_profile_load_vm "${name}" 2>/dev/null; then
       set +e
       ftctl_orchestrator_check_vm "${name}" "1" >/dev/null
       check_rc=$?
@@ -653,9 +669,9 @@ ftctl_orchestrator_reconcile() {
     fi
     ftctl_lock_release
     if [[ "${json}" == "1" ]]; then
-      ftctl_state_emit_json "${name}"
+      ftctl_state_emit_json_one "${name}" "ok"
     else
-      ftctl_state_print_one "${name}" "0"
+      ftctl_state_print_one "${name}" "0" "0"
     fi
   done
   shopt -u nullglob

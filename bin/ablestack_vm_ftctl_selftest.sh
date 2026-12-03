@@ -1607,6 +1607,77 @@ EOF
   selftest_assert_not_contains "${secondary_args}" "filename=/dev/rbd/rbd/secondary-root" "secondary default must not expose KRBD path"
 )
 
+selftest_case_cloud_ft_recovers_observations_after_state_loss() (
+  selftest_reset_env
+  selftest_info "cloud-managed FT reports boot recovery separately from active COLO authority"
+  local vm="i-2-120-VM" peer="i-2-121-VM" fixture_primary="missing" fixture_peer="running"
+  local path xml backup_generation="protect-i-2-120-VM-20261204070000-a09bcde0" payload
+  path="$(ftctl_profile_path "${vm}")"
+  xml="$(ftctl_standby_generated_xml_path "${vm}")"
+  mkdir -p "$(dirname "${path}")" "$(dirname "${xml}")"
+  cat >"${path}" <<'EOF'
+FTCTL_PROFILE_MODE=ft
+FTCTL_PROFILE_PROVISIONING_BACKEND=cloud-managed
+FTCTL_PROFILE_PRIMARY_URI=qemu:///system
+FTCTL_PROFILE_SECONDARY_URI=qemu+ssh://peer/system
+FTCTL_PROFILE_SECONDARY_VM_NAME=i-2-121-VM
+EOF
+  ftctl_virsh() {
+    local _fixture_state="${fixture_peer}"
+    [[ "$9" == "${vm}" ]] && _fixture_state="${fixture_primary}"
+    printf -v "$2" '%s' ''
+    printf -v "$3" '%s' ''
+    printf -v "$4" '%s' '0'
+    case "${_fixture_state}" in
+      missing)
+        printf -v "$3" '%s' "error: failed to get domain '$9'"
+        printf -v "$4" '%s' '1'
+        ;;
+      unreachable)
+        printf -v "$3" '%s' "error: failed to connect to the hypervisor"
+        printf -v "$4" '%s' '1'
+        ;;
+      *) printf -v "$2" '%s' "${_fixture_state}" ;;
+    esac
+  }
+  ftctl_xcolo_query_colo_mode() {
+    [[ "$2" == "${peer}" ]] && printf -v "$3" '%s' 'secondary' || printf -v "$3" '%s' 'none'
+  }
+  ftctl_xcolo_query_migrate_status() {
+    [[ "$2" == "${peer}" ]] && printf -v "$3" '%s' 'colo' || printf -v "$3" '%s' ''
+  }
+  ftctl_local_health() { return 0; }
+  ftctl_orchestrator_check_vm() { selftest_fail "recovery should bypass ordinary runtime mutation"; }
+
+  payload="$(ftctl_state_print_one "${vm}" 1 || true)"
+  selftest_assert_eq "$(jq -r .result <<<"${payload}")" "not_found" "fresh profile has no previous runtime evidence"
+  printf '<domain><name>old-peer</name></domain>\n' >"${xml}"
+  payload="$(ftctl_state_print_one "${vm}" 1 || true)"
+  selftest_assert_eq "$(jq -r .result <<<"${payload}")" "not_found" "generated domain belongs to a previous peer"
+  printf '<domain>\n<name>%s</name>\n<arg value="file=/vm/xcolo/%s/secondary-active-sda.qcow2"/>\n</domain>\n' "${peer}" "${backup_generation}" >"${xml}"
+  payload="$(ftctl_state_print_one "${vm}" 1)"
+  selftest_assert_eq "$(jq -r .result <<<"${payload}")" "ok" "old FT profile can report current observations"
+  selftest_assert_eq "$(jq -r .protection_state <<<"${payload}")" "error" "previous protection cannot be inferred"
+  selftest_assert_eq "$(jq -r .active_side <<<"${payload}")" "unknown" "no authority inferred from QMP roles"
+  selftest_assert_eq "$(jq -r .xcolo_observed_primary_domain_state <<<"${payload}")" "not-found" "source domain missing"
+  selftest_assert_eq "$(jq -r .xcolo_observed_secondary_role <<<"${payload}")" "secondary" "peer still holds secondary role"
+  selftest_assert_eq "$(jq -r .xcolo_observed_secondary_migration <<<"${payload}")" "colo" "current peer migration"
+  selftest_assert_eq "$(jq -r .xcolo_previous_overlay_generation <<<"${payload}")" "${backup_generation}" "previous overlay only as evidence"
+  selftest_assert_eq "$(jq -r '.xcolo_observed_at | length > 0' <<<"${payload}")" "true" "observation timestamp"
+  if ftctl_state_exists "${vm}"; then selftest_fail "status wrote a recovery file"; fi
+
+  ftctl_orchestrator_reconcile "" 1 >/dev/null
+  selftest_assert_eq "$(ftctl_state_get "${vm}" xcolo_runtime_recovery_required)" "true" "timer records guarded recovery"
+  fixture_peer="unreachable"
+  fixture_primary="running"
+  ftctl_orchestrator_reconcile "${vm}" 1 >"${SELFTEST_ROOT}/recovery.status"
+  selftest_assert_eq "$(jq -r .xcolo_observed_secondary_domain_state "${SELFTEST_ROOT}/recovery.status")" "unreachable" "peer connection failure distinguished from absence"
+  selftest_assert_eq "$(jq -r .xcolo_observed_primary_role "${SELFTEST_ROOT}/recovery.status")" "none" "plain source restart is observable"
+  ftctl_state_set "${vm}" "xcolo_runtime_recovery_required=false" "protection_state=colo_running" "active_side=primary"
+  payload="$(ftctl_state_print_one "${vm}" 1)"
+  selftest_assert_eq "$(jq -r .protection_state <<<"${payload}")" "colo_running" "current protected state is preserved"
+)
+
 selftest_case_xcolo_fresh_protection_uses_separate_overlays() (
   selftest_reset_env
   selftest_info "x-colo uses separate overlay paths for new protection jobs"
@@ -10929,6 +11000,7 @@ selftest_main() {
   selftest_case_xcolo_primary_filter_qmp_order_matches_qemu_doc
   selftest_case_xcolo_primary_netdev_vhost_guard
   selftest_case_xcolo_startup_disk_graph_uses_native_rbd_backend_by_default
+  selftest_case_cloud_ft_recovers_observations_after_state_loss
   selftest_case_xcolo_fresh_protection_uses_separate_overlays
   selftest_case_xcolo_capabilities_retries_unknown_reply
   selftest_case_xcolo_pci_capture_retries_empty_reply

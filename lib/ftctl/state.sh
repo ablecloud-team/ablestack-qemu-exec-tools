@@ -637,11 +637,95 @@ ftctl_state_print_snapshot() {
   shopt -u nullglob
 }
 
+ftctl_state_needs_cloud_ft_recovery() {
+  local vm="${1-}"
+  ! ftctl_state_exists "${vm}" || [[ "$(ftctl_state_get "${vm}" xcolo_runtime_recovery_required 2>/dev/null || true)" == "true" ]]
+}
+
+ftctl_state_recover_cloud_ft() (
+  local vm="${1-}" json="${2-0}" persist="${3-0}"
+  local peer standby_xml previous_generation prefix uri domain rc out err domain_state role migration item
+  local -a fields=()
+  [[ -f "$(ftctl_profile_path "${vm}")" ]] || return 1
+  ftctl_profile_load_vm "${vm}" || return 1
+  [[ "${FTCTL_PROFILE_MODE}" == "ft" && "${FTCTL_PROFILE_PROVISIONING_BACKEND}" == "cloud-managed" ]] || return 1
+
+  peer="${FTCTL_PROFILE_SECONDARY_VM_NAME}"
+  standby_xml="$(ftctl_standby_generated_xml_path "${vm}")"
+  # A newly saved profile can precede the first protection job. An older
+  # generated XML for a different standby can also remain after re-registration.
+  [[ -n "${peer}" && -f "${standby_xml}" ]] || return 1
+  grep -Fq -- "<name>${peer}</name>" "${standby_xml}" || return 1
+  previous_generation="$(grep -m1 -oE '/xcolo/protect-[[:alnum:]_.-]+/' "${standby_xml}" |
+    sed -n '1s#^/xcolo/\([^/]*\)/$#\1#p' || true)"
+  fields=(
+    "vm=${vm}" "mode=ft" "profile=${FTCTL_PROFILE_NAME}"
+    "provisioning_backend=cloud-managed" "provisioning_state=${FTCTL_PROFILE_PROVISIONING_STATE}"
+    "primary_uri=${FTCTL_PROFILE_PRIMARY_URI}" "secondary_uri=${FTCTL_PROFILE_SECONDARY_URI}"
+    "secondary_vm_name=${peer}" "protection_state=error" "transport_state=unknown"
+    "active_side=unknown" "admin_state=active" "fencing_state=unknown"
+    "last_error=xcolo_runtime_recovery_required" "xcolo_runtime_recovery_required=true"
+    "xcolo_previous_overlay_generation=${previous_generation:-unknown}"
+  )
+
+  # A live QMP role cannot authorize resuming a previous boot's protection.
+  for prefix in primary secondary; do
+    if [[ "${prefix}" == "primary" ]]; then
+      uri="${FTCTL_PROFILE_PRIMARY_URI}"
+      domain="${vm}"
+    else
+      uri="${FTCTL_PROFILE_SECONDARY_URI}"
+      domain="${peer}"
+    fi
+    out=""
+    err=""
+    rc=0
+    domain_state="unreachable"
+    role=""
+    migration=""
+    if [[ -n "${uri}" ]]; then
+      ftctl_virsh 5 out err rc -- -c "${uri}" domstate "${domain}" || true
+    fi
+    if [[ "${rc}" == "0" && -n "${out}" ]]; then
+      domain_state="${out%%$'\n'*}"
+      case "${domain_state}" in
+        running|paused)
+          ftctl_xcolo_query_colo_mode "${uri}" "${domain}" role || true
+          ftctl_xcolo_query_migrate_status "${uri}" "${domain}" migration || true
+          ;;
+      esac
+    elif [[ "${err}" == *"failed to get domain"* || "${err}" == *"Domain not found"* ]]; then
+      domain_state="not-found"
+    fi
+    fields+=("xcolo_observed_${prefix}_domain_state=${domain_state}"
+      "xcolo_observed_${prefix}_role=${role:-unknown}"
+      "xcolo_observed_${prefix}_migration=${migration:-unknown}")
+  done
+  fields+=("xcolo_observed_at=$(ftctl_now_iso8601)")
+
+  if [[ "${persist}" == "1" ]]; then
+    ftctl_state_write_kv_all "$(ftctl_state_path "${vm}")" "${fields[@]}" || return 1
+    ftctl_log_event "colo" "xcolo.recovery_required" "warn" "${vm}" "" "reason=missing_boot_runtime_state"
+  fi
+  if [[ "${json}" == "1" ]]; then
+    printf '{"command":"status","result":"ok"'
+    for item in "${fields[@]}"; do
+      printf ',"%s":"%s"' "${item%%=*}" "$(ftctl__json_escape "${item#*=}")"
+    done
+    printf '}\n'
+  else
+    printf '%s mode=ft state=error transport=unknown active=unknown last_error=xcolo_runtime_recovery_required\n' "${vm}"
+  fi
+)
+
 ftctl_state_print_one() {
   local vm="${1-}"
   local json="${2-0}"
-  local path
+  local refresh_recovery="${3-1}" path
   path="$(ftctl_state_path "${vm}")"
+  if [[ "${refresh_recovery}" == "1" ]] && ftctl_state_needs_cloud_ft_recovery "${vm}" && ftctl_state_recover_cloud_ft "${vm}" "${json}"; then
+    return 0
+  fi
   [[ -f "${path}" ]] || {
     if [[ "${json}" == "1" ]]; then
       ftctl_state_emit_json_one "${vm}" "not_found"
