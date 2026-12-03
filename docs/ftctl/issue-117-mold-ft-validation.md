@@ -45,7 +45,7 @@ Windows Server 2022와 Windows 11은 설치 미디어 확보 후 후보에 추�
 
 Cloud는 원본 호스트의 관리망 단절과 펜싱 증거를 구분합니다. 원본 호스트에 대한 인증된 Out-of-Band 확인이 전원 Off를 보고할 때 해당 호스트와 보호 세대에 묶은 요청을 보조 호스트에 전달합니다. FTCTL은 보조 호스트의 로컬 libvirt/QMP만 제어합니다.
 
-보조 호스트의 권한 있는 에이전트는 root 소유 권한 0600의 JSON을 만들고 ablestack_vm_ftctl promote-secondary --vm 보조이름 --promotion-request 파일 --json을 호출합니다. 필요한 속성은 source_vm, secondary_vm, secondary_uuid, source_host_uuid, generation, operation_id 및 fence의 state, method, source_host_uuid, observed_at입니다. method는 out_of_band, state는 confirmed_off이며 observed_at은 Unix 초 단위입니다.
+보조 호스트의 권한 있는 에이전트는 root 소유 권한 0600의 JSON을 만들고 ablestack_vm_ftctl promote-secondary --vm 보조이름 --promotion-request 파일 --json을 호출합니다. 필요한 속성은 source_vm, secondary_vm, secondary_uuid, source_host_uuid, generation, operation_id 및 fence의 state, method, source_host_uuid, observed_at입니다. method는 out_of_band, state는 confirmed_off이며 observed_at은 Unix 초 단위입니다. secondary_uuid에는 보조 libvirt 도메인의 런타임 UUID를 사용합니다. Mold가 생성한 COLO 보조 도메인은 원본의 런타임 UUID를 유지합니다.
 
 이 명령은 보조 UUID, COLO secondary 역할과 전송 상태, 활성 디스크의 현재 오버레이 세대를 확인합니다. 확인한 원본 펜싱 결과는 180초 동안 승격 요청에 사용할 수 있습니다. 현재 보호 세대에 대한 첫 작업을 먼저 기록하고 QMP 전환은 한 번만 요청합니다. 재호출은 실제 QMP 승격 여부를 재확인해 ok, pending 또는 fail과 구체 사유를 반환합니다.
 
