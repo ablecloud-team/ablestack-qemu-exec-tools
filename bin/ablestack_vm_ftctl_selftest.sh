@@ -80,6 +80,7 @@ source "${LIB_BASE}/ftctl/dr_key.sh"
 source "${LIB_BASE}/ftctl/standby.sh"
 # shellcheck source=/dev/null
 source "${LIB_BASE}/ftctl/xcolo.sh"
+source "${LIB_BASE}/ftctl/xcolo_promotion.sh"
 # shellcheck source=/dev/null
 source "${LIB_BASE}/ftctl/fencing.sh"
 # shellcheck source=/dev/null
@@ -1605,6 +1606,80 @@ EOF
   selftest_assert_not_contains "${primary_args}" "driver=nbd,node-name=ftctl-primary-parent-sda-nbd" "primary default must not use local NBD parent adapter"
   selftest_assert_not_contains "${primary_args}" "filename=/dev/rbd/rbd/root" "primary default must not expose KRBD path"
   selftest_assert_not_contains "${secondary_args}" "filename=/dev/rbd/rbd/secondary-root" "secondary default must not expose KRBD path"
+)
+
+selftest_case_ft_secondary_promotion_uses_single_verified_generation() (
+  selftest_reset_env
+  selftest_info "local secondary promotion requires current readiness, generation and a verified distinct source fence"
+  FTCTL_DRY_RUN="0"
+  local source="i-2-120-VM" standby="i-2-121-VM" data actual_role="secondary" reason
+  local uuid="a3ba1fa9-4ff0-4ef2-9e20-b272a589bd2f" source_host="c1268940-7e6f-4de1-b967-6355bdca9594"
+  local operation="e6424066-c7c2-409f-8de3-7c839722227b" operation2="39fa4b09-2ced-4b1b-9987-9fefd3548a43"
+  local generation="protect-i-2-120-VM-20261204070000-a09bcde0" request="${SELFTEST_ROOT}/target-promotion.json"
+  local observed_generation="${generation}" sent="${SELFTEST_ROOT}/target-promotion.sent" now
+  FTCTL_XML_BACKUP_DIR="${SELFTEST_ROOT}/xml"
+  now="$(date +%s)"
+  ftctl_xcolo_promotion_trusted_request() { [[ "$1" == "${request}" ]]; }
+  ftctl_virsh() {
+    [[ "$7" == "qemu:///system" && "$8" == "domuuid" && "$9" == "${standby}" ]] || selftest_fail "unexpected target hypervisor operation"
+    printf -v "$2" '%s' "${uuid}"
+    printf -v "$3" '%s' ''
+    printf -v "$4" '%s' 0
+  }
+  ftctl_xcolo_qmp() {
+    [[ "$1" == "qemu:///system" && "$2" == "${standby}" ]] || selftest_fail "remote source QMP contacted"
+    local reply='{"return":{}}' cmd
+    cmd="$(jq -r .execute <<<"$3")"
+    case "${cmd}" in
+      query-colo-status)
+        if [[ -f "${sent}" ]]; then
+          reply='{"return":{"mode":"none","last-mode":"secondary","reason":"request"}}'
+        else
+          reply="$(jq -cn --arg role "${actual_role}" '{return:{mode:$role}}')"
+        fi
+        ;;
+      query-migrate) reply='{"return":{"status":"colo"}}' ;;
+      query-named-block-nodes)
+        reply="$(jq -cn --arg file "/var/lib/ft/xcolo/${observed_generation}/secondary-active-sda.qcow2" \
+          '{return:[{"node-name":"ftctl-active-sda",file:$file}]}')"
+        ;;
+      nbd-server-stop) ;;
+      x-colo-lost-heartbeat) printf '%s\n' accepted >>"${sent}" ;;
+      query-status) reply='{"return":{"status":"running"}}' ;;
+      *) selftest_fail "unexpected target QMP command ${cmd}" ;;
+    esac
+    printf -v "$4" '%s' "${reply}"
+    printf -v "$5" '%s' 0
+  }
+  write_request() {
+    jq -cn --arg source "${source}" --arg standby "${standby}" --arg uuid "${uuid}" \
+       --arg host "${source_host}" --arg generation "${generation}" --arg operation "$1" --arg state "$2" --argjson at "$3" \
+       '{source_vm:$source,secondary_vm:$standby,secondary_uuid:$uuid,source_host_uuid:$host,generation:$generation,
+         operation_id:$operation, fence:{state:$state,method:"out_of_band",source_host_uuid:$host,observed_at:$at}}' >"${request}"
+  }
+  check_reply() {
+    data="$(ftctl_xcolo_promote_secondary "${standby}" "${request}" || true)"
+    reason="$(jq -r .reason <<<"${data}")"
+    selftest_assert_eq "${reason}" "$1" 'target promotion outcome'
+  }
+
+  write_request "${operation}" "unknown" "${now}"
+  check_reply unconfirmed_source_fence
+  write_request "${operation}" "confirmed_off" "$((now-181))"
+  check_reply stale_source_fence
+  write_request "${operation}" "confirmed_off" "${now}"
+  observed_generation="protect-${source}-previous"
+  check_reply secondary_generation_mismatch
+  observed_generation="${generation}"
+  actual_role="none"
+  check_reply secondary_not_ready
+  if [[ -e "${sent}" ]]; then selftest_fail "a rejected request issued QMP promotion"; fi
+  actual_role="secondary"
+  check_reply promoted
+  check_reply already_promoted
+  write_request "${operation2}" "confirmed_off" "${now}"
+  check_reply generation_already_claimed
+  selftest_assert_eq "$(wc -l <"${sent}" | tr -d ' ')" 1 'one QMP promotion for this generation'
 )
 
 selftest_case_cloud_ft_recovers_observations_after_state_loss() (
@@ -11001,6 +11076,7 @@ selftest_main() {
   selftest_case_xcolo_primary_filter_qmp_order_matches_qemu_doc
   selftest_case_xcolo_primary_netdev_vhost_guard
   selftest_case_xcolo_startup_disk_graph_uses_native_rbd_backend_by_default
+  selftest_case_ft_secondary_promotion_uses_single_verified_generation
   selftest_case_cloud_ft_recovers_observations_after_state_loss
   selftest_case_xcolo_fresh_protection_uses_separate_overlays
   selftest_case_xcolo_capabilities_retries_unknown_reply

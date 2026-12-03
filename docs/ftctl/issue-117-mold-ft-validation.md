@@ -40,3 +40,13 @@ Windows Server 2022와 Windows 11은 설치 미디어 확보 후 후보에 추�
 - 상태 파일이 사라진 Cloud 관리형 FT는 보존된 보조 XML의 도메인 이름을 현재 보호 프로필과 대조합니다. 등록을 시작하기 전 프로필과 다른 보조 VM의 이전 XML은 기존 보호가 있었다는 증거로 사용하지 않습니다.
 - 이전 보호 근거가 남아 있으면 status 결과는 error, unknown 전송·활성 측 및 xcolo_runtime_recovery_required를 반환합니다. 두 호스트의 도메인 상태, QMP 역할·전송 상태 및 확인 시각은 xcolo_observed 필드로 조회합니다. 확인된 이전 오버레이 이름은 과거 증거입니다.
 - 타이머는 기존 잠금으로 복구 필요 상태를 한 번 기록합니다. 이후 상태 조회는 현재 도메인을 확인합니다. 해당 상태에는 자동 재보호 또는 활성 측 전환을 실행할 권한이 없습니다.
+
+## #121 보조 호스트 승격 계약
+
+Cloud는 원본 호스트의 관리망 단절과 펜싱 증거를 구분합니다. 원본 호스트에 대한 인증된 Out-of-Band 확인이 전원 Off를 보고할 때 해당 호스트와 보호 세대에 묶은 요청을 보조 호스트에 전달합니다. FTCTL은 보조 호스트의 로컬 libvirt/QMP만 제어합니다.
+
+보조 호스트의 권한 있는 에이전트는 root 소유 권한 0600의 JSON을 만들고 ablestack_vm_ftctl promote-secondary --vm 보조이름 --promotion-request 파일 --json을 호출합니다. 필요한 속성은 source_vm, secondary_vm, secondary_uuid, source_host_uuid, generation, operation_id 및 fence의 state, method, source_host_uuid, observed_at입니다. method는 out_of_band, state는 confirmed_off이며 observed_at은 Unix 초 단위입니다.
+
+이 명령은 보조 UUID, COLO secondary 역할과 전송 상태, 활성 디스크의 현재 오버레이 세대를 확인합니다. 확인한 원본 펜싱 결과는 180초 동안 승격 요청에 사용할 수 있습니다. 현재 보호 세대에 대한 첫 작업을 먼저 기록하고 QMP 전환은 한 번만 요청합니다. 재호출은 실제 QMP 승격 여부를 재확인해 ok, pending 또는 fail과 구체 사유를 반환합니다.
+
+승격 완료는 실제 QMP 역할 전이와 도메인 running 상태를 확인한 결과입니다. 원본이 돌아왔을 때의 보호 상태는 호스트 복구 명령과 Cloud의 펜싱·활성 권한 정책으로 판단합니다.
