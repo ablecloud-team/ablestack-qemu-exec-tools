@@ -1607,6 +1607,23 @@ EOF
   selftest_assert_not_contains "${secondary_args}" "filename=/dev/rbd/rbd/secondary-root" "secondary default must not expose KRBD path"
 )
 
+selftest_case_xcolo_proc_capture_returns_argv_and_status() (
+  selftest_reset_env
+  selftest_info "x-colo process capture returns the argv and status to its callers"
+
+  ftctl_cmd_run() {
+    printf -v "$2" '%s' '{"args":["/usr/local/bin/qemu-system-x86_64","-device","scsi-hd"],"selected_pid":23}'
+    printf -v "$3" '%s' ''
+    printf -v "$4" '%s' '0'
+  }
+
+  local out="" meta="" rc=1
+  ftctl_xcolo_capture_qemu_proc_args_local sample-vm out meta rc
+  selftest_assert_contains "${out}" '-device' 'caller receives process argv'
+  selftest_assert_contains "${meta}" '"selected_pid": 23' 'caller receives process metadata'
+  selftest_assert_eq "${rc}" '0' 'caller receives process exit status'
+)
+
 selftest_case_xcolo_startup_disk_graph_preserves_custom_emulator_cache() (
   selftest_reset_env
   selftest_info "x-colo preserves QEMU guest cache and device properties from the configured emulator"
@@ -10850,6 +10867,7 @@ selftest_main() {
   selftest_case_xcolo_primary_filter_qmp_order_matches_qemu_doc
   selftest_case_xcolo_primary_netdev_vhost_guard
   selftest_case_xcolo_startup_disk_graph_uses_native_rbd_backend_by_default
+  selftest_case_xcolo_proc_capture_returns_argv_and_status
   selftest_case_xcolo_startup_disk_graph_preserves_custom_emulator_cache
   selftest_case_xcolo_startup_disk_graph_allows_explicit_krbd_backend
   selftest_case_xcolo_startup_disk_graph_allows_explicit_librbd_backend

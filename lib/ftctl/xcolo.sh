@@ -2623,9 +2623,9 @@ ftctl_xcolo_capture_qemu_proc_args_local() {
   local out_var="${2}"
   local meta_var="${3}"
   local rc_var="${4}"
-  local out="" err="" rc=0 payload args meta
+  local proc_out="" proc_err="" proc_rc=0 payload args proc_meta
 
-  ftctl_cmd_run "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC:-15}" out err rc -- \
+  ftctl_cmd_run "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC:-15}" proc_out proc_err proc_rc -- \
     python3 - "${domain}" <<'PY' || true
 import json
 import os
@@ -2703,7 +2703,7 @@ payload = {
 print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
 raise SystemExit(0 if selected else 1)
 PY
-  payload="${out}"
+  payload="${proc_out}"
   args="$(python3 - <<'PY' "${payload}"
 import json
 import sys
@@ -2714,7 +2714,7 @@ except Exception:
 print("\n".join(data.get("args") or []))
 PY
 )"
-  meta="$(python3 - <<'PY' "${payload}" "${err}"
+  proc_meta="$(python3 - <<'PY' "${payload}" "${proc_err}"
 import json
 import sys
 try:
@@ -2728,8 +2728,8 @@ print(json.dumps(data, indent=2, sort_keys=True))
 PY
 )"
   printf -v "${out_var}" '%s' "${args}"
-  printf -v "${meta_var}" '%s' "${meta}"
-  printf -v "${rc_var}" '%s' "${rc}"
+  printf -v "${meta_var}" '%s' "${proc_meta}"
+  printf -v "${rc_var}" '%s' "${proc_rc}"
 }
 
 ftctl_xcolo_capture_qemu_log_args_local() {
@@ -2754,7 +2754,13 @@ except Exception as exc:
     print(json.dumps({"domain": domain, "path": path, "error": str(exc), "args": []}, sort_keys=True))
     raise SystemExit(1)
 
-starts = [idx for idx, line in enumerate(lines) if line.startswith("/usr/libexec/qemu-kvm") or line.startswith("/usr/bin/qemu-system")]
+starts = []
+for idx, line in enumerate(lines):
+    if not line.startswith("/"):
+        continue
+    binary = os.path.basename(line.split(None, 1)[0])
+    if binary in {"qemu-kvm", "ablestack-qemu"} or binary.startswith("qemu-system-"):
+        starts.append(idx)
 if not starts:
     print(json.dumps({"domain": domain, "path": path, "error": "qemu_command_not_found", "args": []}, sort_keys=True))
     raise SystemExit(1)
@@ -2979,6 +2985,7 @@ PY
       remote_cmd="domain=${q_secondary}
 python3 - \"\${domain}\" \"/var/log/libvirt/qemu/\${domain}.log\" <<'PY'
 import json
+import os
 import shlex
 import sys
 
@@ -2990,7 +2997,13 @@ except Exception as exc:
     print(json.dumps({\"domain\": domain, \"path\": path, \"error\": str(exc), \"args\": []}, sort_keys=True))
     raise SystemExit(1)
 
-starts = [idx for idx, line in enumerate(lines) if line.startswith(\"/usr/libexec/qemu-kvm\") or line.startswith(\"/usr/bin/qemu-system\")]
+starts = []
+for idx, line in enumerate(lines):
+    if not line.startswith(\"/\"):
+        continue
+    binary = os.path.basename(line.split(None, 1)[0])
+    if binary in {\"qemu-kvm\", \"ablestack-qemu\"} or binary.startswith(\"qemu-system-\"):
+        starts.append(idx)
 if not starts:
     print(json.dumps({\"domain\": domain, \"path\": path, \"error\": \"qemu_command_not_found\", \"args\": []}, sort_keys=True))
     raise SystemExit(1)
