@@ -1,0 +1,27 @@
+# Mold FT 호스트 검증 계획
+
+[Mold Epic #2104](https://github.com/ablecloud-team/ablestack-cloud/issues/2104) · [QEMU Tools Epic #117](https://github.com/ablecloud-team/ablestack-qemu-exec-tools/issues/117)
+
+## 배포 사전 확인
+
+2026-12-03 테스트 호스트 3대의 libvirt 10.10.0은 기본 QEMU 9.1.0을 실행한다. 모두 Mold가 지정하는 `pc-i440fx-9.2`의 도메인 기능 조회를 거부했다. 별도 장치나 디스크 없이 실행한 QMP의 `query-commands`에도 COLO 명령이 없었다. 설치된 FTCTL은 `0.9.5-1`이고 `protect-start`가 CLI 도움말에 없었으며, FTCTL 타이머는 비활성 상태였다.
+
+`main`의 FTCTL `0.10.0-1` 패키지는 `make ftctl-rpm`으로 빌드했다. 이 패키지는 FTCTL 사용자 공간과 systemd 단위를 제공한다. X-COLO 기능을 제공하는 QEMU 패키지는 배포 전에 별도로 확인한다. 원본·보조 양쪽의 실제 libvirt 에뮬레이터 경로, machine type, `query-colo-status`, `x-colo-lost-heartbeat`, X-COLO 마이그레이션 기능, FTCTL CLI와 타이머를 기록한다.
+
+## 스토리지와 게스트
+
+| 경로 | 검증할 형식 | 우선 게스트 |
+| --- | --- | --- |
+| 호스트 로컬 → 다른 호스트 로컬 | qcow2 → qcow2 | Rocky Linux, Ubuntu 24.04, Windows 10 |
+| 호스트 로컬 → 공유 파일시스템 | qcow2 → 공유 qcow2 | Rocky Linux, Ubuntu 24.04, Windows 10 |
+| 호스트 로컬 → 공유 RBD | qcow2 → RBD/raw | Rocky Linux 선행 후 동일 게스트 확대 |
+
+Windows Server 2022와 Windows 11은 설치 미디어 확보 후 후보에 추가한다. Windows 11은 부팅·펌웨어·TPM 조합과 COLO 호환성을 별도로 확인한다. 공유 RBD는 FTCTL의 librbd 대상 조건, 실제 이미지 경로와 롤백·정리까지 확인한다.
+
+## 실행과 판정
+
+1. 시험 VM의 루트·데이터 디스크에 식별 가능한 검증 데이터를 만들고 게스트 heartbeat와 지속 쓰기를 기록한다.
+2. UI 보호 등록에 대응하는 FTCTL 이벤트와 상태를 수집한다. 최초 전환 중 정지 시간, 볼륨별 초기 복제, X-COLO 양측 역할, 활성 측과 단일 게스트 응답을 확인한다.
+3. 수동 전환에서 원본 펜싱 이후 보조 QMP의 승격, `failed_over/colo_failover/secondary`, 게스트 응답과 데이터 일치를 확인한다. FT 페일백은 FT 전용 `failback` 명령으로 원본 복귀와 재보호까지 확인한다.
+4. 기존 워크로드가 없는 전용 호스트에서 QEMU 프로세스 종료, 호스트 링크 단절, 호스트 전원 상실을 따로 실시한다. 자동 승격 여부와 소요 시간, 펜싱, 중복 활성 여부, 마지막으로 유지된 데이터 쓰기를 기록한다. 기존 워크로드가 실행 중인 호스트 환경에서는 전체 호스트 장애 시험을 보류한다.
+5. 정상 보호 해제 후 남은 X-COLO 도메인, NBD 프로세스·리스너, RBD 매핑, FTCTL 프로필·상태, 볼륨을 확인한다.
