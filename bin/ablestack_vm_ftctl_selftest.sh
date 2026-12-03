@@ -1668,6 +1668,13 @@ selftest_case_ft_secondary_promotion_uses_single_verified_generation() (
   write_request "${operation}" "confirmed_off" "$((now-181))"
   check_reply stale_source_fence
   write_request "${operation}" "confirmed_off" "${now}"
+  if ftctl_command_requires_lock "promote-secondary" ""; then
+    selftest_fail "the CLI would lock a target promotion before the action owns its lock"
+  fi
+  (
+    ftctl_lock_acquire() { printf '{"result":"locked"}\n'; return 20; }
+    check_reply promotion_locked
+  )
   observed_generation="protect-${source}-previous"
   check_reply secondary_generation_mismatch
   observed_generation="${generation}"

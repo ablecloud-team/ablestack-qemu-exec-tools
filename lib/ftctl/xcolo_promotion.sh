@@ -75,7 +75,7 @@ ftctl_xcolo_promote_secondary() (
   fi
 
   lock="$(ftctl_lock_path_for_command "failover" "${standby}")"
-  CLI_COMMAND="failover" CLI_VM="${standby}" ftctl_lock_acquire "${lock}" || {
+  CLI_COMMAND="failover" CLI_VM="${standby}" ftctl_lock_acquire "${lock}" >/dev/null || {
     ftctl_xcolo_promotion_reply fail promotion_locked "${standby}" "${operation}"
     return 1
   }
