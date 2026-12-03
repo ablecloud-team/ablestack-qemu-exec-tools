@@ -641,14 +641,20 @@ ftctl_xcolo_set_and_verify_migrate_capabilities() {
   local vm="${3-}"
   local role="${4-}"
   local stage_prefix="${5-}"
-  local cap_xcolo="unknown" cap_return_path="unknown"
+  local cap_xcolo="unknown" cap_return_path="unknown" attempt
 
   ftctl_xcolo_qmp_require_ok "${uri}" "${domain}" \
     '{"execute":"migrate-set-capabilities","arguments":{"capabilities":[{"capability":"return-path","state":false},{"capability":"x-colo","state":true}]}}' \
     "colo" "${stage_prefix}.migrate_set_capabilities" || return 1
 
-  ftctl_xcolo_query_migrate_capability_state "${uri}" "${domain}" "x-colo" cap_xcolo || true
-  ftctl_xcolo_query_migrate_capability_state "${uri}" "${domain}" "return-path" cap_return_path || true
+  for attempt in 1 2 3; do
+    ftctl_xcolo_query_migrate_capability_state "${uri}" "${domain}" "x-colo" cap_xcolo || true
+    ftctl_xcolo_query_migrate_capability_state "${uri}" "${domain}" "return-path" cap_return_path || true
+    if [[ "${cap_xcolo}" != "unknown" && "${cap_return_path}" != "unknown" ]]; then
+      break
+    fi
+    (( attempt < 3 )) && sleep 1
+  done
   ftctl_state_set "${vm}" \
     "xcolo_${role}_capability_x_colo=${cap_xcolo}" \
     "xcolo_${role}_capability_return_path=${cap_return_path}"
@@ -8993,7 +8999,13 @@ ftctl_xcolo_prepare_block_generated_xmls() {
 
 ftctl_xcolo_block_runtime_dir() {
   local vm="${1-}"
-  printf '%s\n' "${FTCTL_BLOCKCOPY_TARGET_BASE_DIR}/$(ftctl_state_vm_key "${vm}")/xcolo"
+  local overlay_generation="" path
+  path="${FTCTL_BLOCKCOPY_TARGET_BASE_DIR}/$(ftctl_state_vm_key "${vm}")/xcolo"
+  overlay_generation="$(ftctl_state_get "${vm}" "xcolo_overlay_generation" 2>/dev/null || true)"
+  if [[ "${overlay_generation}" =~ ^protect-[a-zA-Z0-9_.-]+$ ]]; then
+    path+="/${overlay_generation}"
+  fi
+  printf '%s\n' "${path}"
 }
 
 ftctl_xcolo_disk_suffix() {

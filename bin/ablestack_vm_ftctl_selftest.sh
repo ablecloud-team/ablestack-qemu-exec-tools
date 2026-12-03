@@ -1607,6 +1607,45 @@ EOF
   selftest_assert_not_contains "${secondary_args}" "filename=/dev/rbd/rbd/secondary-root" "secondary default must not expose KRBD path"
 )
 
+selftest_case_xcolo_fresh_protection_uses_separate_overlays() (
+  selftest_reset_env
+  selftest_info "x-colo uses separate overlay paths for new protection jobs"
+
+  local vm=test-vm legacy first second
+  legacy="$(ftctl_xcolo_primary_active_overlay_path "${vm}" sda)"
+  selftest_assert_contains "${legacy}" "/xcolo/primary-active-sda.qcow2" "existing protection keeps the original overlay path"
+  ftctl_state_set "${vm}" "xcolo_overlay_generation=protect-test-vm-first"
+  first="$(ftctl_xcolo_primary_active_overlay_path "${vm}" sda)"
+  ftctl_state_set "${vm}" "xcolo_overlay_generation=protect-test-vm-second"
+  second="$(ftctl_xcolo_primary_active_overlay_path "${vm}" sda)"
+  selftest_assert_contains "${first}" "/xcolo/protect-test-vm-first/primary-active-sda.qcow2" "first job has its own overlay"
+  selftest_assert_contains "${second}" "/xcolo/protect-test-vm-second/primary-active-sda.qcow2" "second job has its own overlay"
+  selftest_assert_contains "$(ftctl_xcolo_secondary_active_overlay_path "${vm}" sda)" "/xcolo/protect-test-vm-second/secondary-active-sda.qcow2" "secondary shares the new generation"
+)
+
+selftest_case_xcolo_capabilities_retries_unknown_reply() (
+  selftest_reset_env
+  selftest_info "x-colo retries an unavailable migration capability query"
+  local xcolo_attempts=0 vm=test-vm
+  ftctl_xcolo_qmp_require_ok() { return 0; }
+  ftctl_xcolo_query_migrate_capability_state() {
+    if [[ "$3" == "x-colo" ]]; then
+      ((xcolo_attempts+=1))
+      if (( xcolo_attempts == 1 )); then
+        printf -v "$4" '%s' unknown
+        return 1
+      fi
+      printf -v "$4" '%s' yes
+    else
+      printf -v "$4" '%s' no
+    fi
+  }
+  sleep() { :; }
+  ftctl_xcolo_set_and_verify_migrate_capabilities qemu:///system "${vm}" "${vm}" primary primary
+  selftest_assert_eq "${xcolo_attempts}" 2 "capability gets another query"
+  selftest_assert_eq "$(ftctl_state_get "${vm}" xcolo_primary_capability_x_colo)" yes "x-colo is verified"
+)
+
 selftest_case_xcolo_pci_capture_retries_empty_reply() (
   selftest_reset_env
   selftest_info "x-colo retries an unavailable PCI topology query"
@@ -10889,6 +10928,8 @@ selftest_main() {
   selftest_case_xcolo_primary_filter_qmp_order_matches_qemu_doc
   selftest_case_xcolo_primary_netdev_vhost_guard
   selftest_case_xcolo_startup_disk_graph_uses_native_rbd_backend_by_default
+  selftest_case_xcolo_fresh_protection_uses_separate_overlays
+  selftest_case_xcolo_capabilities_retries_unknown_reply
   selftest_case_xcolo_pci_capture_retries_empty_reply
   selftest_case_xcolo_proc_capture_returns_argv_and_status
   selftest_case_xcolo_startup_disk_graph_preserves_custom_emulator_cache

@@ -186,6 +186,9 @@ ftctl_orchestrator_protect() {
   fi
 
   if [[ "${FTCTL_PROFILE_MODE}" == "ft" ]]; then
+    if [[ -n "${job_id}" ]]; then
+      ftctl_state_set "${vm}" "xcolo_overlay_generation=${job_id}"
+    fi
     ftctl_xcolo_plan_protect "${vm}" || rc=$?
   else
     ftctl_blockcopy_plan_protect "${vm}" || rc=$?
