@@ -1607,6 +1607,28 @@ EOF
   selftest_assert_not_contains "${secondary_args}" "filename=/dev/rbd/rbd/secondary-root" "secondary default must not expose KRBD path"
 )
 
+selftest_case_xcolo_pci_capture_retries_empty_reply() (
+  selftest_reset_env
+  selftest_info "x-colo retries an unavailable PCI topology query"
+
+  local attempts=0
+  ftctl_xcolo_hmp() {
+    ((attempts+=1))
+    if (( attempts == 1 )); then
+      printf -v "$4" '%s' '{"error":{"class":"GenericError","desc":"temporarily unavailable"}}'
+      printf -v "$5" '%s' '1'
+    else
+      printf -v "$4" '%s' '{"return":"Bus  0, device   5, function 0:"}'
+      printf -v "$5" '%s' '0'
+    fi
+  }
+  sleep() { :; }
+
+  local pci
+  pci="$(ftctl_xcolo_read_pci_hmp qemu:///system sample-vm)"
+  selftest_assert_contains "${pci}" 'device   5' 'retry captures the guest PCI identity'
+)
+
 selftest_case_xcolo_proc_capture_returns_argv_and_status() (
   selftest_reset_env
   selftest_info "x-colo process capture returns the argv and status to its callers"
@@ -10867,6 +10889,7 @@ selftest_main() {
   selftest_case_xcolo_primary_filter_qmp_order_matches_qemu_doc
   selftest_case_xcolo_primary_netdev_vhost_guard
   selftest_case_xcolo_startup_disk_graph_uses_native_rbd_backend_by_default
+  selftest_case_xcolo_pci_capture_retries_empty_reply
   selftest_case_xcolo_proc_capture_returns_argv_and_status
   selftest_case_xcolo_startup_disk_graph_preserves_custom_emulator_cache
   selftest_case_xcolo_startup_disk_graph_allows_explicit_krbd_backend

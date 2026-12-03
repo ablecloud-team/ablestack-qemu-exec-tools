@@ -3128,6 +3128,23 @@ else:
 PY
 }
 
+ftctl_xcolo_read_pci_hmp() {
+  local uri="${1-}"
+  local domain="${2-}"
+  local reply="" status=0 text="" attempt
+
+  for attempt in 1 2 3; do
+    ftctl_xcolo_hmp "${uri}" "${domain}" "info pci" reply status || true
+    text="$(ftctl_xcolo_extract_hmp_return "${reply}")"
+    if [[ "${status}" == "0" && -n "${text}" && "${text}" != "null" ]]; then
+      printf '%s\n' "${text}"
+      return 0
+    fi
+    (( attempt < 3 )) && sleep 1
+  done
+  return 1
+}
+
 ftctl_xcolo_capture_live_runtime_topology_one() {
   local vm="${1-}"
   local uri="${2-}"
@@ -3150,8 +3167,7 @@ ftctl_xcolo_capture_live_runtime_topology_one() {
   ftctl_xcolo_qmp "${uri}" "${domain}" '{"execute":"query-named-block-nodes"}' out rc
   ftctl_xcolo_write_debug_file "${vm}" "${prefix}-live-query-named-block-nodes-${phase}.json" "${out}" || true
 
-  ftctl_xcolo_hmp "${uri}" "${domain}" "info pci" out rc
-  text="$(ftctl_xcolo_extract_hmp_return "${out}")"
+  text="$(ftctl_xcolo_read_pci_hmp "${uri}" "${domain}")" || true
   ftctl_xcolo_write_debug_file "${vm}" "${prefix}-info-pci-${phase}.txt" "${text}" || true
   ftctl_xcolo_hmp "${uri}" "${domain}" "info qtree" out rc
   text="$(ftctl_xcolo_extract_hmp_return "${out}")"
