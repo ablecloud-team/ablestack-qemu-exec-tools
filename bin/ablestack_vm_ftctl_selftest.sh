@@ -1616,7 +1616,7 @@ selftest_case_ft_secondary_promotion_uses_single_verified_generation() (
   local uuid="a3ba1fa9-4ff0-4ef2-9e20-b272a589bd2f" source_host="c1268940-7e6f-4de1-b967-6355bdca9594"
   local operation="e6424066-c7c2-409f-8de3-7c839722227b" operation2="39fa4b09-2ced-4b1b-9987-9fefd3548a43"
   local generation="protect-i-2-120-VM-20261204070000-a09bcde0" request="${SELFTEST_ROOT}/target-promotion.json"
-  local observed_generation="${generation}" sent="${SELFTEST_ROOT}/target-promotion.sent" now
+  local empty_node_reply=0 observed_generation="${generation}" sent="${SELFTEST_ROOT}/target-promotion.sent" now
   FTCTL_XML_BACKUP_DIR="${SELFTEST_ROOT}/xml"
   now="$(date +%s)"
   ftctl_xcolo_promotion_trusted_request() { [[ "$1" == "${request}" ]]; }
@@ -1626,10 +1626,13 @@ selftest_case_ft_secondary_promotion_uses_single_verified_generation() (
     printf -v "$3" '%s' ''
     printf -v "$4" '%s' 0
   }
-  ftctl_xcolo_qmp() {
-    [[ "$1" == "qemu:///system" && "$2" == "${standby}" ]] || selftest_fail "remote source QMP contacted"
+  ftctl_cmd_run() {
+    local output_name="$2" error_name="$3" exit_name="$4"
+    shift 5
+    [[ "$1" == "virsh" && "$3" == "qemu:///system" && "$5" == "${standby}" ]] ||
+      selftest_fail "remote source QMP contacted"
     local reply='{"return":{}}' cmd
-    cmd="$(jq -r .execute <<<"$3")"
+    cmd="$(jq -r .execute <<<"$7")"
     case "${cmd}" in
       query-colo-status)
         if [[ -f "${sent}" ]]; then
@@ -1640,16 +1643,21 @@ selftest_case_ft_secondary_promotion_uses_single_verified_generation() (
         ;;
       query-migrate) reply='{"return":{"status":"colo"}}' ;;
       query-named-block-nodes)
-        reply="$(jq -cn --arg file "/var/lib/ft/xcolo/${observed_generation}/secondary-active-sda.qcow2" \
-          '{return:[{"node-name":"ftctl-active-sda",file:$file}]}')"
+        if [[ "${empty_node_reply}" == "1" ]]; then
+          reply=""
+        else
+          reply="$(jq -cn --arg file "/var/lib/ft/xcolo/${observed_generation}/secondary-active-sda.qcow2" \
+            '{return:[{"node-name":"ftctl-active-sda",file:$file}]}')"
+        fi
         ;;
       nbd-server-stop) ;;
       x-colo-lost-heartbeat) printf '%s\n' accepted >>"${sent}" ;;
       query-status) reply='{"return":{"status":"running"}}' ;;
       *) selftest_fail "unexpected target QMP command ${cmd}" ;;
     esac
-    printf -v "$4" '%s' "${reply}"
-    printf -v "$5" '%s' 0
+    printf -v "${output_name}" '%s' "${reply}"
+    printf -v "${error_name}" '%s' ''
+    printf -v "${exit_name}" '%s' 0
   }
   write_request() {
     jq -cn --arg source "${source}" --arg standby "${standby}" --arg uuid "${uuid}" \
@@ -1675,6 +1683,9 @@ selftest_case_ft_secondary_promotion_uses_single_verified_generation() (
     ftctl_lock_acquire() { printf '{"result":"locked"}\n'; return 20; }
     check_reply promotion_locked
   )
+  empty_node_reply=1
+  check_reply secondary_generation_mismatch
+  empty_node_reply=0
   observed_generation="protect-${source}-previous"
   check_reply secondary_generation_mismatch
   observed_generation="${generation}"

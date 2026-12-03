@@ -26,11 +26,11 @@ ftctl_xcolo_promotion_reply() {
 }
 
 ftctl_xcolo_promotion_completed() {
-  local standby="${1}" payload="" rc=0 status=""
-  ftctl_xcolo_qmp "qemu:///system" "${standby}" '{"execute":"query-colo-status"}' payload rc
-  [[ "${rc}" == "0" ]] || return 1
+  local standby="${1}" qmp_reply="" rc=0 status=""
+  ftctl_xcolo_qmp "qemu:///system" "${standby}" '{"execute":"query-colo-status"}' qmp_reply rc
+  [[ "${rc}" == "0" && -n "${qmp_reply}" ]] || return 1
   jq -e '.return.mode == "none" and .return["last-mode"] == "secondary" and .return.reason == "request"' \
-    <<< "${payload}" >/dev/null 2>&1 || return 1
+    <<< "${qmp_reply}" >/dev/null 2>&1 || return 1
   ftctl_xcolo_query_status_name "qemu:///system" "${standby}" status && [[ "${status}" == "running" ]]
 }
 
@@ -43,7 +43,7 @@ ftctl_xcolo_promotion_trusted_request() {
 
 ftctl_xcolo_promote_secondary() (
   local standby="${1-}" request="${2-}" manifest source target uuid source_host generation operation fenced_at
-  local now lock receipt_dir receipt existing payload="" rc=0 role="" migration="" temp path_uuid="" _lookup_error=""
+  local now lock receipt_dir receipt existing qmp_reply="" rc=0 role="" migration="" temp path_uuid="" _lookup_error=""
   local field uuid_pattern='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
   if ! ftctl_xcolo_promotion_trusted_request "${request}"; then
     ftctl_xcolo_promotion_reply fail untrusted_request "${standby}"
@@ -119,11 +119,11 @@ ftctl_xcolo_promote_secondary() (
     ftctl_xcolo_promotion_reply fail secondary_not_ready "${standby}" "${operation}" "${role:-unknown}"
     return 1
   fi
-  ftctl_xcolo_qmp "qemu:///system" "${standby}" '{"execute":"query-named-block-nodes"}' payload rc
-  if [[ "${rc}" != "0" ]] || ! jq -e --arg generation "/xcolo/${generation}/" '
+  ftctl_xcolo_qmp "qemu:///system" "${standby}" '{"execute":"query-named-block-nodes"}' qmp_reply rc
+  if [[ "${rc}" != "0" || -z "${qmp_reply}" ]] || ! jq -e --arg generation "/xcolo/${generation}/" '
       [.return[] | select((."node-name" // "") | test("^ftctl-active-[^-]+$"))]
       | length > 0 and all((.file // "") | contains($generation))
-    ' <<< "${payload}" >/dev/null 2>&1; then
+    ' <<< "${qmp_reply}" >/dev/null 2>&1; then
     ftctl_xcolo_promotion_reply fail secondary_generation_mismatch "${standby}" "${operation}" "${role}"
     return 1
   fi
