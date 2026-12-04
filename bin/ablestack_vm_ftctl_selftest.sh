@@ -1708,6 +1708,8 @@ selftest_case_xcolo_failback_recovers_target_receipt_after_source_reboot() (
   FTCTL_PROFILE_SECONDARY_VM_NAME="standby"
   FTCTL_PROFILE_PROVISIONING_BACKEND="cloud-managed"
   selftest_assert_eq "$(ftctl_xcolo_failback_policy source)" "block-ft-cold-cutback" "Mold failback uses the current disk graph without volatile state"
+  ftctl_state_set source "active_side=secondary" "transport_state=ft_reverse_syncing" "xcolo_failback_policy=file-ft-runtime-cutback"
+  ftctl_verify_xcolo_failback_ready source || selftest_fail "Mold failback must retry an interrupted reverse copy"
   FTCTL_PROFILE_DISK_MAP="sda=/peer/root;sdb=/dev/rbd/rbd/target-data"
   mkdir -p "${bundle}"
   cat > "${bundle}/primary.xml" <<EOF
