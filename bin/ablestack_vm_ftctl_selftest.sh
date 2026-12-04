@@ -5118,6 +5118,20 @@ selftest_case_cloud_ft_unprotect_preserves_unverified_runtime() (
   [[ -z "${blocker}" ]] || selftest_fail "clean graph and confirmed standby absence were rejected"
 )
 
+selftest_case_cloud_ft_unprotect_replays_receipt() (
+  selftest_reset_env
+  selftest_info "Cloud FT unprotect repeats the confirmed result after state removal"
+  local vm=ft-closed-unprotect receipt result
+  FTCTL_DRY_RUN=0
+  receipt="$(ftctl_state_cloud_ft_release_receipt "${vm}")"
+  ftctl_state_write_cloud_ft_release_receipt "${vm}" "${receipt}" true true
+  ftctl_state_cancel_block_jobs() { selftest_fail "confirmed FT release ran cleanup again"; }
+  result="$(ftctl_state_unprotect_vm "${vm}" 1)"
+  selftest_assert_contains "${result}" '"runtime_release_confirmed":true' "persisted FT result"
+  selftest_assert_contains "${result}" '"remote_nbd_required":true' "persisted FT export requirement"
+  selftest_assert_contains "${result}" '"remote_nbd_released":true' "persisted FT export result"
+)
+
 selftest_case_unprotect_releases_blockcopy_targets() (
   selftest_reset_env
   selftest_info "unprotect releases blockcopy targets"
@@ -11386,6 +11400,7 @@ selftest_main() {
   selftest_case_reconcile_defers_manual_fence_pending
   selftest_case_global_reconcile_skips_missing_profile_state
   selftest_case_cloud_ft_unprotect_preserves_unverified_runtime
+  selftest_case_cloud_ft_unprotect_replays_receipt
   selftest_case_unprotect_releases_blockcopy_targets
   selftest_case_unprotect_releases_remote_nbd_exports
   selftest_case_unprotect_fails_when_remote_nbd_release_fails

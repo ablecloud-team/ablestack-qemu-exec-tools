@@ -479,7 +479,10 @@ ftctl_state_release_cloud_ft_runtime() {
 
   secondary="$(ftctl_profile_secondary_vm_name_resolved "${vm}")"
   [[ "${secondary}" == "$(ftctl_state_get "${vm}" secondary_vm_name)" ]] || return 1
-  secondary_xml="$(ftctl_state_get "${vm}" standby_xml_seed)"
+  secondary_xml="$(ftctl_state_get "${vm}" standby_xml_generated 2>/dev/null || true)"
+  if [[ ! -f "${secondary_xml}" ]]; then
+    secondary_xml="$(ftctl_inventory_xml_backup_path "${vm}")/standby.generated.xml"
+  fi
   secondary_uuid="$(python3 -c 'import sys, xml.etree.ElementTree as ET
 root = ET.parse(sys.argv[1]).getroot()
 if root.findtext("name") != sys.argv[2]:
@@ -513,14 +516,44 @@ print(root.findtext("uuid") or "")' "${secondary_xml}" "${secondary}")" || retur
   }
 }
 
+ftctl_state_cloud_ft_release_receipt() {
+  printf '%s/.release/%s.json\n' "${FTCTL_XML_BACKUP_DIR}" "$(ftctl_state_vm_key "$1")"
+}
+
+ftctl_state_write_cloud_ft_release_receipt() {
+  local vm="$1" receipt="$2" required="$3" released="$4" tmp
+  ftctl_ensure_dir "$(dirname "${receipt}")" "0700" || return 1
+  tmp="$(mktemp "${receipt}.XXXXXXXX")" || return 1
+  if jq -cn --arg vm "${vm}" --argjson required "${required}" --argjson released "${released}" \
+      '{command:"unprotect",result:"ok",vm:$vm,forced:false,runtime_release_confirmed:true,
+        remote_nbd_required:$required,remote_nbd_released:$released,warnings:[]}' > "${tmp}" &&
+      mv -fT -- "${tmp}" "${receipt}"; then
+    return 0
+  fi
+  rm -f -- "${tmp}"
+  return 1
+}
+
 ftctl_state_unprotect_vm() {
   local vm="${1-}"
   local json="${2-0}"
   local force_cleanup="${3-0}"
   local canceled unmapped remote_nbd_required remote_nbd_released result warnings rc forced_json warnings_json
-  local blocker="" release_error="" runtime_release_confirmed="false"
+  local blocker="" release_error="" runtime_release_confirmed="false" receipt
 
   warnings=""
+  if [[ "${force_cleanup}" != "1" && "${FTCTL_DRY_RUN:-0}" != "1" && -n "${FTCTL_XML_BACKUP_DIR:-}" ]]; then
+    receipt="$(ftctl_state_cloud_ft_release_receipt "${vm}")"
+    if [[ ! -f "$(ftctl_profile_path "${vm}")" ]] && ! ftctl_state_exists "${vm}" &&
+        jq -e --arg vm "${vm}" '.vm == $vm and .runtime_release_confirmed == true'           "${receipt}" >/dev/null 2>&1; then
+      if [[ "${json}" == "1" ]]; then
+        cat -- "${receipt}"
+      else
+        printf '%s: protection runtime already removed\n' "${vm}"
+      fi
+      return 0
+    fi
+  fi
   if [[ "${force_cleanup}" != "1" && "${FTCTL_PROFILE_MODE:-}" == "ft" &&
         "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == "cloud-managed" &&
         "${FTCTL_DRY_RUN:-0}" != "1" ]]; then
@@ -589,6 +622,10 @@ ftctl_state_unprotect_vm() {
     else
       return "${rc}"
     fi
+  fi
+  if [[ "${runtime_release_confirmed}" == "true" ]]; then
+    ftctl_state_write_cloud_ft_release_receipt "${vm}" "${receipt}" \
+      "${remote_nbd_required}" "${remote_nbd_released}" || return 1
   fi
   ftctl_state_remove_runtime_files "${vm}"
   result="ok"
