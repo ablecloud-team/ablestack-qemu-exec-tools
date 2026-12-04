@@ -422,9 +422,14 @@ ftctl_orchestrator_reconcile_one() {
         return 0
         ;;
       operator)
-        if [[ "$(ftctl_state_get "${vm}" xcolo_failback_stage 2>/dev/null || true)" == "primary-stop-unconfirmed" ]]; then
-          ftctl_xcolo_reconcile_cutback_secondary "${vm}" || true
-        fi
+        case "$(ftctl_state_get "${vm}" xcolo_failback_stage 2>/dev/null || true)" in
+          primary-stop-unconfirmed)
+            ftctl_xcolo_reconcile_cutback_secondary "${vm}" || true
+            ;;
+          reprotect-failed)
+            ftctl_xcolo_reconcile_reprotect_retry "${vm}" || true
+            ;;
+        esac
         return 0
         ;;
     esac

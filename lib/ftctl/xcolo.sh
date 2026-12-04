@@ -15745,6 +15745,24 @@ ftctl_xcolo_cutback_primary_can_reprotect() {
     [[ "${status}" == "inmigrate" ]]
 }
 
+ftctl_xcolo_reconcile_reprotect_retry() {
+  local vm="${1}" secondary="" generation="" from_generation=""
+  [[ "$(ftctl_state_get "${vm}" active_side 2>/dev/null || true)" == "primary" &&
+     "$(ftctl_state_get "${vm}" transport_state 2>/dev/null || true)" == "ft_reprotect_required" ]] || return 1
+
+  generation="$(ftctl_state_get "${vm}" xcolo_overlay_generation 2>/dev/null || true)"
+  from_generation="$(ftctl_state_get "${vm}" xcolo_failback_from_generation 2>/dev/null || true)"
+  [[ "${generation}" == "protect-${vm}-"* && "${from_generation}" == "protect-${vm}-"* &&
+     "${generation}" != "${from_generation}" ]] || return 1
+
+  ftctl_profile_load_vm "${vm}" || return 1
+  secondary="$(ftctl_state_get "${vm}" secondary_vm_name 2>/dev/null || true)"
+  [[ -n "${secondary}" ]] || return 1
+  ftctl_xcolo_cutback_primary_can_reprotect "${vm}" "${secondary}" || return 1
+  ftctl_state_set "${vm}" "xcolo_failback_retry=reprotect" || return 1
+  ftctl_log_event failback reprotect.retry_available ok "${vm}" "" "generation=${generation}"
+}
+
 ftctl_xcolo_reprotect_after_cutback() {
   local vm="${1}" secondary="${2}" policy="block-ft-cold-cutback"
   local previous generation retry="operator"

@@ -1884,6 +1884,39 @@ selftest_case_xcolo_failback_retries_reprotection_only() (
   selftest_assert_eq "$(ftctl_state_get source fencing_state)" clear "verified reprotection clears the old fence"
 )
 
+selftest_case_xcolo_reconcile_reprotect_retry_after_guest_ready() (
+  selftest_reset_env
+  selftest_info "reconciliation permits only reprotection once the restored original can safely serve"
+  local source_qga=down standby_status=running
+  ftctl_state_set source mode=ft active_side=primary admin_state=active protection_state=error \
+    transport_state=ft_reprotect_required secondary_vm_name=standby fencing_state=ipmi-fenced \
+    xcolo_failback_stage=reprotect-failed xcolo_failback_retry=operator \
+    xcolo_failback_from_generation=protect-source-before xcolo_overlay_generation=protect-source-after \
+    last_error=xcolo_block_failback_reprotect_failed
+  ftctl_state_needs_cloud_ft_recovery() { return 1; }
+  ftctl_profile_load_vm() { return 0; }
+  ftctl_xcolo_query_colo_mode() { printf -v "$3" '%s' none; }
+  ftctl_xcolo_query_guest_ping() { [[ "${source_qga}" == up ]]; }
+  ftctl_virsh() {
+    printf -v "$2" '%s' standby
+    printf -v "$4" '%s' 0
+  }
+  ftctl_xcolo_query_status_name() { printf -v "$3" '%s' "${standby_status}"; }
+  ftctl_xcolo_plan_protect_block_cold_conversion() { selftest_fail "reconciliation unexpectedly started reprotection"; }
+
+  ftctl_orchestrator_reconcile_one source
+  selftest_assert_eq "$(ftctl_state_get source xcolo_failback_retry)" operator "original health cannot be assumed"
+  source_qga=up
+  ftctl_orchestrator_reconcile_one source
+  selftest_assert_eq "$(ftctl_state_get source xcolo_failback_retry)" operator "active peer prevents a retry"
+  standby_status=inmigrate
+  ftctl_orchestrator_reconcile_one source
+  selftest_assert_eq "$(ftctl_state_get source xcolo_failback_retry)" reprotect "the waiting standby allows a reprotection-only retry"
+  selftest_assert_eq "$(ftctl_state_get source active_side)" primary "existing original authority is preserved"
+  selftest_assert_eq "$(ftctl_state_get source fencing_state)" ipmi-fenced "the successful reprotection clears the fence"
+  selftest_assert_eq "$(ftctl_state_get source last_error)" xcolo_block_failback_reprotect_failed "failure details remain available"
+)
+
 selftest_case_xcolo_primary_create_paused_before_replication() (
   selftest_reset_env
   selftest_info "generated x-colo primary stays paused until its replication disks attach"
@@ -11570,6 +11603,7 @@ selftest_main() {
   selftest_case_xcolo_failback_boot_definition_drops_old_backing
   selftest_case_xcolo_failback_reprotects_with_fresh_overlays
   selftest_case_xcolo_failback_retries_reprotection_only
+  selftest_case_xcolo_reconcile_reprotect_retry_after_guest_ready
   selftest_case_xcolo_failback_retry_is_preserved_by_reconcile
   selftest_case_xcolo_reconcile_cutback_waits_for_inactive_original
   selftest_case_xcolo_primary_create_paused_before_replication
