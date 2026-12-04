@@ -90,6 +90,16 @@ def active_colo_primary(domain):
     raise ReleaseError("primary COLO authority is unconfirmed")
 
 
+def primary_checkpoint_complete(domain):
+    status = domain.qmp("query-status").get("status")
+    if status == "running":
+        return True
+    if status == "colo":
+        active_colo_primary(domain)
+        return False
+    raise ReleaseError("primary is not running")
+
+
 def passive_peer(domain, expected_uuids, disks):
     if not domain.active():
         return False
@@ -275,19 +285,19 @@ def release(primary, peer, peer_uuid, disks, timeout):
         inserted.add(storage["node-name"])
     if roots != inserted:
         raise ReleaseError("release disk plan does not cover all live writable disks")
-    if primary.qmp("query-status").get("status") != "running":
-        raise ReleaseError("primary is not running")
+    wait_for(lambda: primary_checkpoint_complete(primary), "primary COLO checkpoint is still active", 10)
     passive_peer(peer, expected_uuids, disks)
     if active_colo_primary(primary):
         primary.qmp("x-colo-lost-heartbeat")
-        wait_for(lambda: not active_colo_primary(primary), "primary COLO exit is pending", 20)
+        wait_for(lambda: not active_colo_primary(primary) and primary_checkpoint_complete(primary),
+                 "primary COLO exit is pending", 20)
     passive_peer(peer, expected_uuids, disks)
 
     if any(disk.base not in graph.roots for disk in disks):
         pid = int(Path(f"/run/libvirt/qemu/{primary.name}.pid").read_text().strip())
         owner = Path(f"/proc/{pid}").stat().st_uid
+        primary.pause()
         try:
-            primary.pause()
             for disk in disks:
                 disk.point_to_authoritative_overlay(primary, primary.graph(), named_nodes(primary), owner)
                 if disk.colo in named_nodes(primary):

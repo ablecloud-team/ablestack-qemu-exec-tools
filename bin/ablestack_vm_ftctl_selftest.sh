@@ -1917,6 +1917,68 @@ selftest_case_xcolo_reconcile_reprotect_retry_after_guest_ready() (
   selftest_assert_eq "$(ftctl_state_get source last_error)" xcolo_block_failback_reprotect_failed "failure details remain available"
 )
 
+selftest_case_xcolo_release_waits_for_primary_checkpoint() (
+  selftest_info "normal FT release waits for a COLO checkpoint without resuming an unrelated pause"
+  PYTHONDONTWRITEBYTECODE=1 python3 - "${LIB_BASE}/ftctl/xcolo_release.py" <<'PYTHON'
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("xcolo_release", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.time.sleep = lambda _: None
+
+
+class Primary:
+    uri = "qemu:///system"
+    name = "primary"
+
+    def __init__(self, statuses):
+        self.statuses = iter(statuses)
+        self.exits = 0
+
+    def uuid(self):
+        return "primary-uuid"
+
+    def graph(self):
+        return module.BlockGraph({"nodes": [], "edges": []})
+
+    def virsh(self, action, *args):
+        assert action == "dumpxml" and args == (self.name,)
+        return "<domain/>"
+
+    def qmp(self, execute, **kwargs):
+        if execute == "query-status":
+            return {"status": next(self.statuses)}
+        if execute == "query-colo-status":
+            return {"mode": "none" if self.exits else "primary", "last-mode": "primary"}
+        if execute == "x-colo-lost-heartbeat":
+            self.exits += 1
+            return {}
+        assert execute in {"query-named-block-nodes", "query-block", "qom-list", "query-chardev"}
+        return []
+
+
+class AbsentPeer:
+    def active(self):
+        return False
+
+
+primary = Primary(["colo", "running", "colo", "running", "running"])
+module.release(primary, AbsentPeer(), "peer-uuid", [], 10)
+assert primary.exits == 1
+
+paused = Primary(["paused"])
+try:
+    module.release(paused, AbsentPeer(), "peer-uuid", [], 10)
+except module.ReleaseError as exc:
+    assert str(exc) == "primary is not running"
+else:
+    raise AssertionError("release accepted an unrelated paused guest")
+assert paused.exits == 0
+PYTHON
+)
+
 selftest_case_xcolo_primary_create_paused_before_replication() (
   selftest_reset_env
   selftest_info "generated x-colo primary stays paused until its replication disks attach"
@@ -11604,6 +11666,7 @@ selftest_main() {
   selftest_case_xcolo_failback_reprotects_with_fresh_overlays
   selftest_case_xcolo_failback_retries_reprotection_only
   selftest_case_xcolo_reconcile_reprotect_retry_after_guest_ready
+  selftest_case_xcolo_release_waits_for_primary_checkpoint
   selftest_case_xcolo_failback_retry_is_preserved_by_reconcile
   selftest_case_xcolo_reconcile_cutback_waits_for_inactive_original
   selftest_case_xcolo_primary_create_paused_before_replication
