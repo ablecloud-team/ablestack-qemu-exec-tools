@@ -2066,6 +2066,7 @@ EOF
   ftctl_state_set "${vm}" "xcolo_runtime_recovery_required=false" "protection_state=colo_running" "active_side=primary"
   payload="$(ftctl_state_print_one "${vm}" 1)"
   selftest_assert_eq "$(jq -r .protection_state <<<"${payload}")" "colo_running" "current protected state is preserved"
+  selftest_assert_eq "$(jq -r 'has("xcolo_observed_at")' <<<"${payload}")" "false" "old recovery observations cannot override steady protection"
 )
 
 selftest_case_xcolo_fresh_protection_uses_separate_overlays() (

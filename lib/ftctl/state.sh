@@ -662,9 +662,10 @@ ftctl_state_get_elapsed_key_sec() {
 
 ftctl_state_emit_json_fields() {
   local vm="${1-}"
-  local path line first="1" key value fallback_error protection_state conversion_state transport_state
+  local path line first="1" key value fallback_error protection_state conversion_state transport_state recovery_required
   path="$(ftctl_state_path "${vm}")"
   fallback_error=""
+  recovery_required="$(ftctl_state_get "${vm}" xcolo_runtime_recovery_required 2>/dev/null || true)"
   protection_state="$(grep -E '^protection_state=' "${path}" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
   conversion_state="$(grep -E '^conversion_state=' "${path}" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
   transport_state="$(grep -E '^transport_state=' "${path}" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
@@ -677,6 +678,9 @@ ftctl_state_emit_json_fields() {
     [[ -n "${line}" ]] || continue
     key="${line%%=*}"
     value="${line#*=}"
+    if [[ "${recovery_required}" == "false" && "${key}" == xcolo_observed_* ]]; then
+      continue
+    fi
     if [[ "${key}" == "last_error" && -z "${value}" && -n "${fallback_error}" ]]; then
       value="${fallback_error}"
     fi
