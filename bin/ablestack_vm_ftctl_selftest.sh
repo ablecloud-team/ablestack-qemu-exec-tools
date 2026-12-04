@@ -2902,7 +2902,7 @@ selftest_case_xcolo_baseline_seed_uses_primary_nbd_before_runtime_graph() (
   selftest_reset_env
   selftest_info "x-colo block cold conversion seeds secondary baseline over primary read-only NBD"
 
-  local call_log="${SELFTEST_ROOT}/xcolo-baseline-seed.log"
+  local call_log="${SELFTEST_ROOT}/xcolo-baseline-seed.log" compare_failed=no
   FTCTL_PROFILE_SECONDARY_URI="qemu+ssh://peer/system"
   FTCTL_PROFILE_FENCING_SSH_USER="root"
   FTCTL_PROFILE_XCOLO_NBD_ENDPOINT="tcp:10.0.0.2:10809"
@@ -2945,6 +2945,12 @@ selftest_case_xcolo_baseline_seed_uses_primary_nbd_before_runtime_graph() (
   ftctl_blockcopy_remote_exec() {
     local out_var="$3" err_var="$4" rc_var="$5" remote_cmd="$6"
     printf 'REMOTE:%s\n' "${remote_cmd}" >> "${call_log}"
+    if [[ "${compare_failed}" == "yes" ]]; then
+      printf -v "${out_var}" '%s' ""
+      printf -v "${err_var}" '%s' "baseline_content_compare_failed:sda:Images differ"
+      printf -v "${rc_var}" '%s' "100"
+      return 0
+    fi
     printf -v "${out_var}" '%s' "format=qcow2 virtual=12345 actual=4096"
     printf -v "${err_var}" '%s' ""
     printf -v "${rc_var}" '%s' "0"
@@ -2959,11 +2965,23 @@ selftest_case_xcolo_baseline_seed_uses_primary_nbd_before_runtime_graph() (
   selftest_assert_file_contains "${call_log}" "qemu-img info --force-share --output=json /dev/rbd/rbd/root"
   selftest_assert_file_contains "${call_log}" "--export-name ftctl-xcolo-seed-primary-vm-sda"
   selftest_assert_file_contains "${call_log}" "qemu-img convert -p"
+  selftest_assert_file_contains "${call_log}" "verify_content=yes"
+  selftest_assert_file_contains "${call_log}" "qemu-img compare -q"
+  selftest_assert_file_contains "${call_log}" 'verify_seed "${tmp}"'
+
   selftest_assert_file_contains "${call_log}" "nbd://10.0.0.1:"
   selftest_assert_file_contains "${call_log}" "ftctl-xcolo-seed-primary-vm-sda"
   selftest_assert_file_contains "${call_log}" "mv -f --"
   selftest_assert_eq "$(ftctl_state_get "primary-vm" "xcolo_disk_sda_baseline_seeded")" "true" \
     "baseline seed state"
+
+  compare_failed=yes
+  if ftctl_xcolo_seed_secondary_baseline_disk \
+    "mismatched-vm" "sda" "/dev/rbd/rbd/root" "raw" "/var/lib/libvirt/images/bad.qcow2" "12345"; then
+    selftest_fail "a mismatched seed was accepted"
+  fi
+  selftest_assert_eq "$(ftctl_state_get "mismatched-vm" "last_error")" "xcolo_baseline_seed_content_compare_failed:sda" \
+    "compare failure remains attributable to the seeded disk"
 )
 
 selftest_case_xcolo_libvirt_qemu_identity_avoids_local_name_collision() (
@@ -3346,7 +3364,7 @@ selftest_case_xcolo_baseline_seed_retries_ssh_transport_failure() (
   # shellcheck disable=SC2317
   ftctl_blockcopy_remote_exec() {
     local out_var="$3" err_var="$4" rc_var="$5" remote_cmd="$6"
-    if grep -q 'rm -f --' <<<"${remote_cmd}"; then
+    if ! grep -Fq 'qemu-img convert -p' <<<"${remote_cmd}"; then
       printf 'REMOTE:CLEANUP\n' >> "${call_log}"
       printf -v "${out_var}" '%s' ""
       printf -v "${err_var}" '%s' ""

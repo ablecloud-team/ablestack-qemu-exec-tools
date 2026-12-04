@@ -9647,7 +9647,7 @@ ftctl_xcolo_seed_secondary_baseline_disk() {
   local q_target q_cloud_managed
   local timeout_sec saved_timeout firewall_added="0" bind_host
   local attempts attempt detail retry_delay last_failure_class
-  local seed_info seed_format seed_virtual seed_actual seed_graph_format
+  local seed_info seed_format seed_virtual seed_actual seed_graph_format verify_content=no
 
   [[ -n "${vm}" && -n "${target}" && -n "${source}" && -n "${secondary_dest}" ]] || return 1
   [[ -n "${source_format}" ]] || source_format="raw"
@@ -9660,6 +9660,9 @@ ftctl_xcolo_seed_secondary_baseline_disk() {
   pid_file="${FTCTL_RUN_DIR}/xcolo-seed-${vm}-${suffix}.pid"
   src_uri="$(ftctl_blockcopy_remote_nbd_uri "${primary_host}" "${port}" "${export_name}")"
   ftctl_blockcopy_remote_nbd_target_format "${secondary_dest}" "${source_format}" target_format
+  if [[ "${source_format}" != "${target_format}" ]]; then
+    verify_content=yes
+  fi
   ftctl_blockcopy_remote_target_host_user remote_host remote_user || return 1
 
   ftctl_log_event "colo" "block_conversion.baseline_seed.start" "ok" "${vm}" "" \
@@ -9714,6 +9717,15 @@ target_format=${q_target_format}
 source_format=${q_source_format}
 expected_size=${q_expected_size}
 provisioning_backend=${q_cloud_managed}
+verify_content=${verify_content}
+verify_seed() {
+  local compare_error
+  [[ "\${verify_content}" == "yes" ]] || return 0
+  compare_error="\$(qemu-img compare -q -f "\${source_format}" -F "\${target_format}" "\${src_uri}" "\$1" 2>&1)" || {
+    printf 'baseline_content_compare_failed:%s:%s\n' "\${target}" "\${compare_error}" >&2
+    return 100
+  }
+}
 seed_dest="\${dest}"
 mapped_device=""
 mapped_by_ftctl=0
@@ -9762,6 +9774,7 @@ elif [[ ! -e "\${dest}" ]]; then
 fi
 if [[ "\${dest}" == /dev/* ]]; then
   qemu-img convert -p -f "\${source_format}" -O "\${target_format}" "\${src_uri}" "\${seed_dest}"
+  verify_seed "\${seed_dest}"
   info="\$(qemu-img info --force-share --output=json "\${seed_dest}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("format=%s virtual=%s actual=%s" % (d.get("format",""), d.get("virtual-size",""), d.get("actual-size","")))' )"
   if [[ "\${mapped_by_ftctl}" == "1" && -n "\${mapped_device}" ]]; then
     trap - EXIT
@@ -9785,6 +9798,10 @@ else
       exit 96
     fi
   fi
+  verify_seed "\${tmp}" || {
+    rm -f -- "\${tmp}"
+    exit 100
+  }
   mv -f -- "\${tmp}" "\${dest}"
   qemu-img info --force-share --output=json "\${dest}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("format=%s virtual=%s actual=%s" % (d.get("format",""), d.get("virtual-size",""), d.get("actual-size","")))'
 fi
@@ -9817,6 +9834,10 @@ EOF
       break
     fi
     case "${detail}" in
+      baseline_content_compare_failed:*)
+        last_failure_class="content_compare"
+        break
+        ;;
       baseline_rbd_map_failed:*)
         last_failure_class="rbd_map"
         break
@@ -9866,6 +9887,9 @@ EOF
       size_mismatch)
         ftctl_state_set "${vm}" "last_error=xcolo_baseline_seed_size_mismatch:${target}"
         ;;
+      content_compare)
+        ftctl_state_set "${vm}" "last_error=xcolo_baseline_seed_content_compare_failed:${target}"
+        ;;
       rbd_map)
         ftctl_state_set "${vm}" "last_error=xcolo_baseline_seed_rbd_map_failed:${target}"
         ;;
@@ -9913,7 +9937,7 @@ EOF
     "xcolo_disk_${suffix}_secondary_baseline_actual_size=${seed_actual}" \
     "xcolo_disk_${suffix}_secondary_baseline_target_format=${target_format}"
   ftctl_log_event "colo" "block_conversion.baseline_seed.copy" "ok" "${vm}" "" \
-    "target=${target} secondary_dest=${secondary_dest} attempt=${attempt}/${attempts} format=${seed_format} graph_format=${seed_graph_format} virtual=${seed_virtual} actual=${seed_actual}"
+    "target=${target} secondary_dest=${secondary_dest} attempt=${attempt}/${attempts} format=${seed_format} graph_format=${seed_graph_format} virtual=${seed_virtual} actual=${seed_actual} content_verified=${verify_content}"
 }
 
 ftctl_xcolo_collect_disk_binding_on_uri() {
