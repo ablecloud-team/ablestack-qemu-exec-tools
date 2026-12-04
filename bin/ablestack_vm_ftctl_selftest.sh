@@ -1826,6 +1826,16 @@ selftest_case_xcolo_failback_reprotects_with_fresh_overlays() (
   selftest_assert_eq "$(ftctl_state_get source xcolo_overlay_generation)" "${completed_generation}" "duplicate successful failback is idempotent"
 )
 
+selftest_case_xcolo_failback_retry_is_preserved_by_reconcile() (
+  selftest_reset_env
+  selftest_info "periodic reconcile preserves failed cutback and the original error"
+  ftctl_state_set source "mode=ft" "protection_state=failed_over" "transport_state=colo_failover" \
+    "active_side=secondary" "xcolo_failback_retry=cutback" "last_error=xcolo_block_failback_copy_failed:sda"
+  ftctl_orchestrator_reconcile_one source
+  selftest_assert_eq "$(ftctl_state_get source last_error)" xcolo_block_failback_copy_failed:sda "operator needs the last job error"
+  selftest_assert_eq "$(ftctl_state_get source xcolo_failback_retry)" cutback "valid original retry remains available"
+)
+
 selftest_case_xcolo_failback_retries_reprotection_only() (
   selftest_reset_env
   selftest_info "retrying a failed reprotection does not restore the original image again"
@@ -11534,6 +11544,7 @@ selftest_main() {
   selftest_case_xcolo_failback_boot_definition_drops_old_backing
   selftest_case_xcolo_failback_reprotects_with_fresh_overlays
   selftest_case_xcolo_failback_retries_reprotection_only
+  selftest_case_xcolo_failback_retry_is_preserved_by_reconcile
   selftest_case_xcolo_primary_create_paused_before_replication
   selftest_case_ft_secondary_promotion_uses_single_verified_generation
   selftest_case_cloud_ft_recovers_observations_after_state_loss
