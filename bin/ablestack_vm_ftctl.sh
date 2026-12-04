@@ -169,6 +169,7 @@ ftctl_load_libs() {
     dr_key.sh
     standby.sh
     xcolo.sh
+    xcolo_release.py
     xcolo_promotion.sh
     fencing.sh
     failover.sh

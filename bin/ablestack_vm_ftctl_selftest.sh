@@ -5073,6 +5073,51 @@ EOF
   selftest_assert_file_contains "${FTCTL_EVENTS_LOG}" 'missing_profile'
 )
 
+selftest_case_cloud_ft_unprotect_preserves_unverified_runtime() (
+  selftest_reset_env
+  selftest_info "Cloud FT unprotect preserves runtime until both hosts confirm release"
+  local vm=ft-unprotect-qmp blocker rc
+  FTCTL_PROFILE_MODE=ft
+  FTCTL_PROFILE_PROVISIONING_BACKEND=cloud-managed
+  FTCTL_PROFILE_SECONDARY_VM_NAME=replica
+  FTCTL_PROFILE_SECONDARY_URI=qemu+ssh://peer/system
+  FTCTL_PROFILE_PRIMARY_URI=qemu:///system
+  FTCTL_DRY_RUN=0
+  ftctl_state_set "${vm}" active_side=secondary secondary_vm_name=replica
+  ftctl_virsh() {
+    printf -v "$2" '%s' "${fixture_domains}"
+    printf -v "$3" '%s' ""
+    printf -v "$4" '%s' "${fixture_peer_rc}"
+  }
+  ftctl_xcolo_query_status_name() { printf -v "$3" '%s' running; }
+  ftctl_xcolo_qmp() {
+    printf -v "$4" '%s' "${fixture_nodes}"
+    printf -v "$5" '%s' 0
+  }
+  ftctl_state_cancel_block_jobs() { selftest_fail "unverified FT cleanup canceled jobs"; }
+  local fixture_domains="" fixture_peer_rc=0 fixture_nodes='{"return":[]}'
+  blocker="$(ftctl_state_cloud_ft_unprotect_blocker "${vm}")"
+  [[ "${blocker}" == active_side_not_primary ]] || selftest_fail "secondary authority was not rejected"
+  ftctl_state_set "${vm}" active_side=primary
+  fixture_peer_rc=1
+  blocker="$(ftctl_state_cloud_ft_unprotect_blocker "${vm}")"
+  [[ "${blocker}" == secondary_unreachable ]] || selftest_fail "unreachable peer was not rejected"
+  fixture_peer_rc=0
+  fixture_domains=replica
+  blocker="$(ftctl_state_cloud_ft_unprotect_blocker "${vm}")"
+  [[ "${blocker}" == secondary_runtime_present ]] || selftest_fail "running replica was not rejected"
+  fixture_domains=""
+  fixture_nodes='{"return":[{"node-name":"ftctl-colo-sda"}]}'
+  rc=0
+  blocker="$(ftctl_state_unprotect_vm "${vm}" 1)" || rc=$?
+  [[ "${rc}" == 1 ]] || selftest_fail "live FT disk graph returned successful release"
+  selftest_assert_contains "${blocker}" '"reason":"primary_ft_disk_graph_present"' "FT cleanup blocker"
+  [[ -f "$(ftctl_state_path "${vm}")" ]] || selftest_fail "unverified FT cleanup removed state"
+  fixture_nodes='{"return":[]}'
+  blocker="$(ftctl_state_cloud_ft_unprotect_blocker "${vm}")"
+  [[ -z "${blocker}" ]] || selftest_fail "clean graph and confirmed standby absence were rejected"
+)
+
 selftest_case_unprotect_releases_blockcopy_targets() (
   selftest_reset_env
   selftest_info "unprotect releases blockcopy targets"
@@ -11340,6 +11385,7 @@ selftest_main() {
   selftest_case_reconcile_cloud_managed_reports_failover_candidate
   selftest_case_reconcile_defers_manual_fence_pending
   selftest_case_global_reconcile_skips_missing_profile_state
+  selftest_case_cloud_ft_unprotect_preserves_unverified_runtime
   selftest_case_unprotect_releases_blockcopy_targets
   selftest_case_unprotect_releases_remote_nbd_exports
   selftest_case_unprotect_fails_when_remote_nbd_release_fails
