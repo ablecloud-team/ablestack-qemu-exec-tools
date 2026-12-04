@@ -1826,6 +1826,28 @@ selftest_case_xcolo_failback_reprotects_with_fresh_overlays() (
   selftest_assert_eq "$(ftctl_state_get source xcolo_overlay_generation)" "${completed_generation}" "duplicate successful failback is idempotent"
 )
 
+selftest_case_xcolo_reconcile_cutback_waits_for_inactive_original() (
+  selftest_reset_env
+  selftest_info "a late successful stop check allows retry without discarding the promoted secondary"
+  local ready=no resumed=no
+  ftctl_state_set source "active_side=secondary" "xcolo_overlay_generation=protect-source-current" \
+    "xcolo_failback_from_generation=protect-source-current" "xcolo_failback_retry=operator" \
+    "secondary_vm_name=standby" "xcolo_disk_plan=verified"
+  ftctl_profile_load_vm() { return 0; }
+  ftctl_xcolo_failback_original_is_inactive() { [[ "${ready}" == yes ]]; }
+  ftctl_xcolo_resolve_promoted_disk_plan() { [[ "$2" == standby && "$3" == verified ]]; }
+  ftctl_xcolo_failback_resume_secondary() { resumed=yes; }
+  ftctl_xcolo_query_status_name() { printf -v "$3" '%s' running; }
+  if ftctl_xcolo_reconcile_cutback_secondary source; then
+    selftest_fail "an unverified stop restored the secondary"
+  fi
+  selftest_assert_eq "${resumed}" no "no service started while authority is ambiguous"
+  ready=yes
+  ftctl_xcolo_reconcile_cutback_secondary source
+  selftest_assert_eq "${resumed}" yes "the known promoted secondary resumed"
+  selftest_assert_eq "$(ftctl_state_get source xcolo_failback_retry)" cutback "the safe retry is offered"
+)
+
 selftest_case_xcolo_failback_retry_is_preserved_by_reconcile() (
   selftest_reset_env
   selftest_info "periodic reconcile preserves failed cutback and the original error"
@@ -11545,6 +11567,7 @@ selftest_main() {
   selftest_case_xcolo_failback_reprotects_with_fresh_overlays
   selftest_case_xcolo_failback_retries_reprotection_only
   selftest_case_xcolo_failback_retry_is_preserved_by_reconcile
+  selftest_case_xcolo_reconcile_cutback_waits_for_inactive_original
   selftest_case_xcolo_primary_create_paused_before_replication
   selftest_case_ft_secondary_promotion_uses_single_verified_generation
   selftest_case_cloud_ft_recovers_observations_after_state_loss

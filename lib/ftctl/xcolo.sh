@@ -15771,11 +15771,36 @@ ftctl_xcolo_reprotect_after_cutback() {
   return 1
 }
 
+ftctl_xcolo_failback_original_is_inactive() {
+  local vm="${1}" running="" err="" rc=0
+  ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" running err rc -- \
+    -c "${FTCTL_PROFILE_PRIMARY_URI}" list --name || true
+  [[ "${rc}" == "0" ]] && ! grep -Fxq "${vm}" <<< "${running}"
+}
+
+ftctl_xcolo_reconcile_cutback_secondary() {
+  local vm="${1}" secondary="" plan="" status="" generation="" from_generation=""
+  [[ "$(ftctl_state_get "${vm}" active_side 2>/dev/null || true)" == "secondary" ]] || return 1
+  generation="$(ftctl_state_get "${vm}" xcolo_overlay_generation 2>/dev/null || true)"
+  from_generation="$(ftctl_state_get "${vm}" xcolo_failback_from_generation 2>/dev/null || true)"
+  [[ -n "${generation}" && "${generation}" == "${from_generation}" ]] || return 1
+  ftctl_profile_load_vm "${vm}" || return 1
+  secondary="$(ftctl_state_get "${vm}" secondary_vm_name 2>/dev/null || true)"
+  plan="$(ftctl_state_get "${vm}" xcolo_disk_plan 2>/dev/null || true)"
+  ftctl_xcolo_failback_original_is_inactive "${vm}" &&
+    ftctl_xcolo_resolve_promoted_disk_plan "${vm}" "${secondary}" "${plan}" >/dev/null &&
+    ftctl_xcolo_failback_resume_secondary "${vm}" "${secondary}" &&
+    ftctl_xcolo_query_status_name "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary}" status &&
+    [[ "${status}" == "running" ]] || return 1
+  ftctl_xcolo_failback_record_state "${vm}" block-ft-cold-cutback primary-stop-confirmed \
+    colo_failover xcolo_failback_original_inactive_confirmed cutback
+}
+
 ftctl_xcolo_failback_block() (
   local vm="${1-}" policy="block-ft-cold-cutback"
   local secondary="" disk_plan="" verified_plan="" workdir="" recovery_id=""
   local disk="" primary="" primary_format="" replica="" replica_format="" virtual_size=""
-  local confirmation="" err="" rc=0 boot_check="" attempt secondary_status="" resume_secondary=no
+  local err="" rc=0 ignored="" boot_check="" attempt secondary_status="" resume_secondary=no
   local stage failure generation
   local -a disk_records=()
 
@@ -15800,9 +15825,7 @@ ftctl_xcolo_failback_block() (
       ft_failback_blocked xcolo_failback_secondary_graph_unconfirmed operator
     return 1
   fi
-  ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" confirmation err rc -- \
-    -c "${FTCTL_PROFILE_PRIMARY_URI}" list --name || true
-  if [[ "${rc}" != "0" ]] || grep -Fxq "${vm}" <<< "${confirmation}"; then
+  if ! ftctl_xcolo_failback_original_is_inactive "${vm}"; then
     ftctl_xcolo_failback_record_state "${vm}" "${policy}" "primary-not-inactive" \
       ft_failback_blocked xcolo_failback_primary_not_inactive operator
     return 1
@@ -15817,9 +15840,7 @@ ftctl_xcolo_failback_block() (
     if [[ "${resume_secondary}" == "yes" ]]; then
       stage="$(ftctl_state_get "${vm}" xcolo_failback_stage 2>/dev/null || true)"
       failure="$(ftctl_state_get "${vm}" last_error 2>/dev/null || true)"
-      ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" confirmation err rc -- \
-        -c "${FTCTL_PROFILE_PRIMARY_URI}" list --name || true
-      if [[ "${rc}" != "0" ]] || grep -Fxq "${vm}" <<< "${confirmation}"; then
+      if ! ftctl_xcolo_failback_original_is_inactive "${vm}"; then
         ftctl_xcolo_failback_record_state "${vm}" "${policy}" primary-stop-unconfirmed \
           ft_failback_blocked xcolo_block_failback_primary_stop_unconfirmed operator
       elif ftctl_xcolo_failback_resume_secondary "${vm}" "${secondary}" &&
@@ -15899,11 +15920,11 @@ ftctl_xcolo_failback_block() (
     done
   fi
   if [[ "${boot_check}" != "ready" ]]; then
-    ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" confirmation err rc -- \
-      -c "${FTCTL_PROFILE_PRIMARY_URI}" destroy "${vm}" || true
-    ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" confirmation err rc -- \
-      -c "${FTCTL_PROFILE_PRIMARY_URI}" list --name || true
-    if [[ "${rc}" == "0" ]] && ! grep -Fxq "${vm}" <<< "${confirmation}"; then
+    if ! ftctl_xcolo_failback_original_is_inactive "${vm}"; then
+      ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" ignored err rc -- \
+        -c "${FTCTL_PROFILE_PRIMARY_URI}" destroy "${vm}" || true
+    fi
+    if ftctl_xcolo_failback_original_is_inactive "${vm}"; then
       ftctl_xcolo_failback_record_state "${vm}" "${policy}" primary-activate-failed \
         colo_failover xcolo_block_failback_primary_activate_failed
     else

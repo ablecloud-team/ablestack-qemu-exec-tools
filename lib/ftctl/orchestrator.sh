@@ -417,8 +417,14 @@ ftctl_orchestrator_reconcile_one() {
 
   if [[ "${mode}" == "ft" ]]; then
     case "$(ftctl_state_get "${vm}" xcolo_failback_retry 2>/dev/null || true)" in
-      cutback|reprotect|operator)
+      cutback|reprotect)
         # The last failback verified which side can serve. Preserve its recovery decision and failure evidence.
+        return 0
+        ;;
+      operator)
+        if [[ "$(ftctl_state_get "${vm}" xcolo_failback_stage 2>/dev/null || true)" == "primary-stop-unconfirmed" ]]; then
+          ftctl_xcolo_reconcile_cutback_secondary "${vm}" || true
+        fi
         return 0
         ;;
     esac
