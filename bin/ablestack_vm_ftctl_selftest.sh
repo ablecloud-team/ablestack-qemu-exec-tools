@@ -1728,6 +1728,8 @@ selftest_case_xcolo_failback_keeps_secondary_on_partial_copy_failure() (
     "secondary resumed without any original disk writes"
   selftest_assert_eq "$(ftctl_state_get source active_side)" secondary "authority is retained on the promoted side"
   selftest_assert_eq "$(ftctl_state_get source last_error)" xcolo_block_failback_copy_failed:sdb "failed disk is identified"
+  selftest_assert_eq "$(ftctl_state_get source protection_state)" failed_over "reverse copy failure is retryable"
+  selftest_assert_eq "$(ftctl_state_get source xcolo_failback_retry)" cutback "retry from authoritative peer"
 )
 
 selftest_case_xcolo_failback_boot_definition_drops_old_backing() (
@@ -1797,6 +1799,11 @@ selftest_case_xcolo_failback_reprotects_with_fresh_overlays() (
   ftctl_primary_activate_from_backup() { return 0; }
   ftctl_xcolo_query_guest_ping() { return 0; }
   ftctl_standby_deactivate() { return 0; }
+  ftctl_xcolo_query_colo_mode() {
+    local reported_role=primary
+    [[ "$2" != standby ]] || reported_role=secondary
+    printf -v "$3" '%s' "${reported_role}"
+  }
   ftctl_xcolo_plan_protect_block_cold_conversion() {
     local standby_active standby_hidden
     new_overlay="$(ftctl_xcolo_primary_active_overlay_path source sda)"
@@ -1812,6 +1819,33 @@ selftest_case_xcolo_failback_reprotects_with_fresh_overlays() (
   [[ "$(ftctl_state_get source xcolo_overlay_generation)" != "${initial}" ]] ||
     selftest_fail "source protection generation stayed unchanged"
   selftest_assert_eq "$(ftctl_state_get source protection_state)" colo_running "reprotected source"
+  selftest_assert_eq "$(ftctl_state_get source fencing_state)" clear "successful failback clears fencing"
+  selftest_assert_eq "$(ftctl_state_get source xcolo_failback_stage)" complete "terminal failback phase"
+  local completed_generation="$(ftctl_state_get source xcolo_overlay_generation)"
+  ftctl_xcolo_failback source
+  selftest_assert_eq "$(ftctl_state_get source xcolo_overlay_generation)" "${completed_generation}" "duplicate successful failback is idempotent"
+)
+
+selftest_case_xcolo_failback_retries_reprotection_only() (
+  selftest_reset_env
+  selftest_info "retrying a failed reprotection does not restore the original image again"
+  local trace="${SELFTEST_ROOT}/reprotect.trace" converged=no
+  ftctl_state_set source "active_side=primary" "secondary_vm_name=standby" \
+    "xcolo_failback_stage=reprotect-failed" "xcolo_failback_retry=reprotect" \
+    "xcolo_overlay_generation=protect-source-prior" "fencing_state=ipmi-fenced"
+  ftctl_xcolo_cutback_primary_can_reprotect() { return 0; }
+  ftctl_xcolo_plan_protect_block_cold_conversion() { printf 'protect\n' >>"${trace}"; }
+  ftctl_xcolo_failback_pair_is_mirroring() { [[ "${converged}" == yes ]]; }
+  ftctl_xcolo_failback_block() { selftest_fail "retry copied the disk again"; }
+  if ftctl_xcolo_failback source; then
+    selftest_fail "protection without confirmed QMP roles succeeded"
+  fi
+  selftest_assert_eq "$(ftctl_state_get source xcolo_failback_retry)" reprotect "original remains authoritative"
+  converged=yes
+  ftctl_xcolo_failback source
+  ftctl_xcolo_failback source
+  selftest_assert_eq "$(cat "${trace}")" $'protect\nprotect' "duplicate did not start another reprotection"
+  selftest_assert_eq "$(ftctl_state_get source fencing_state)" clear "verified reprotection clears the old fence"
 )
 
 selftest_case_xcolo_primary_create_paused_before_replication() (
@@ -11499,6 +11533,7 @@ selftest_main() {
   selftest_case_xcolo_failback_recovers_target_receipt_after_source_reboot
   selftest_case_xcolo_failback_boot_definition_drops_old_backing
   selftest_case_xcolo_failback_reprotects_with_fresh_overlays
+  selftest_case_xcolo_failback_retries_reprotection_only
   selftest_case_xcolo_primary_create_paused_before_replication
   selftest_case_ft_secondary_promotion_uses_single_verified_generation
   selftest_case_cloud_ft_recovers_observations_after_state_loss

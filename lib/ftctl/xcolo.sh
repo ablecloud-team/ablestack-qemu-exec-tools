@@ -15004,6 +15004,7 @@ ftctl_xcolo_failover() {
     ftctl_state_set "${vm}" \
       "protection_state=failed_over" \
       "active_side=secondary" \
+    "xcolo_failback_stage=" "xcolo_failback_retry=" "xcolo_failback_from_generation=" \
       "transport_state=colo_failover_dry_run"
     ftctl_log_event "failover" "xcolo.failover" "skip" "${vm}" "" "reason=dry_run"
     return 0
@@ -15017,6 +15018,7 @@ ftctl_xcolo_failover() {
   ftctl_state_set "${vm}" \
     "protection_state=failed_over" \
     "active_side=secondary" \
+    "xcolo_failback_stage=" "xcolo_failback_retry=" "xcolo_failback_from_generation=" \
     "transport_state=colo_failover"
   ftctl_log_event "failover" "xcolo.failover" "ok" "${vm}" "" "active_side=secondary"
 }
@@ -15053,16 +15055,23 @@ ftctl_xcolo_failback_record_state() {
   local stage="${3-}"
   local transport="${4-}"
   local reason="${5-}"
-  local prev_transport
+  local retry="${6-}" state=failing_back prev_transport
 
+  case "${retry}" in
+    cutback) state=failed_over ;;
+    reprotect|operator) state=error ;;
+  esac
   prev_transport="$(ftctl_state_get "${vm}" "transport_state" 2>/dev/null || echo "unknown")"
   ftctl_state_set "${vm}" \
-    "protection_state=failing_back" \
+    "protection_state=${state}" \
     "transport_state=${transport}" \
     "last_error=${reason}" \
     "xcolo_failback_policy=${policy}" \
     "xcolo_failback_stage=${stage}" \
+    "xcolo_failback_retry=${retry}" \
     "xcolo_failback_prev_transport=${prev_transport}"
+  ftctl_log_event failback xcolo.failback.phase "$([[ -z "${reason}" ]] && echo ok || echo fail)" "${vm}" "" \
+    "stage=${stage} retry=${retry:-none} reason=${reason:-none} generation=$(ftctl_state_get "${vm}" xcolo_overlay_generation 2>/dev/null || true)"
 }
 
 ftctl_xcolo_collect_disks_on_uri() {
@@ -15713,16 +15722,68 @@ PYTHON
 }
 
 
+ftctl_xcolo_failback_pair_is_mirroring() {
+  local vm="${1}" secondary="${2}" primary_role="" secondary_role=""
+  ftctl_xcolo_query_colo_mode "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" primary_role &&
+    ftctl_xcolo_query_colo_mode "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary}" secondary_role &&
+    [[ "${primary_role}" == "primary" && "${secondary_role}" == "secondary" ]]
+}
+
+ftctl_xcolo_cutback_primary_can_reprotect() {
+  local vm="${1}" secondary="${2}" role="" status="" active="" err="" rc=0
+  ftctl_xcolo_query_colo_mode "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" role &&
+    [[ "${role}" == "none" ]] &&
+    ftctl_xcolo_query_guest_ping "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" status || return 1
+  ftctl_virsh 6 active err rc -- -c "${FTCTL_PROFILE_SECONDARY_URI}" list --name || true
+  [[ "${rc}" == "0" ]] || return 1
+  if ! grep -Fxq "${secondary}" <<< "${active}"; then
+    return 0
+  fi
+  # An incoming standby can exist after the failed setup. It has not resumed the guest.
+  ftctl_xcolo_query_status_name "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary}" status &&
+    [[ "${status}" == "inmigrate" ]]
+}
+
+ftctl_xcolo_reprotect_after_cutback() {
+  local vm="${1}" secondary="${2}" policy="block-ft-cold-cutback"
+  local previous generation retry="operator"
+  previous="$(ftctl_state_get "${vm}" xcolo_overlay_generation 2>/dev/null || true)"
+  generation="$(ftctl_xcolo_new_overlay_generation "${vm}")" || return 1
+  # A restored original must never mount the overlay from the old protection generation.
+  ftctl_xcolo_failback_record_state "${vm}" "${policy}" reprotect ft_cutback_switching ""
+  if ftctl_state_set "${vm}" "xcolo_overlay_generation=${generation}"; then
+    ftctl_log_event failback reprotect.overlay_generation ok "${vm}" "" \
+      "previous=${previous} generation=${generation}"
+    if ftctl_xcolo_plan_protect_block_cold_conversion "${vm}" &&
+       ftctl_xcolo_failback_pair_is_mirroring "${vm}" "${secondary}"; then
+      ftctl_state_set "${vm}" \
+        "active_side=primary" "protection_state=colo_running" "transport_state=mirroring" "fencing_state=clear" \
+        "last_error=" "xcolo_failback_stage=complete" "xcolo_failback_retry="
+      ftctl_log_event failback xcolo.failback.block ok "${vm}" "" "reason=cold_cutback_complete generation=${generation}"
+      return 0
+    fi
+  fi
+  if ftctl_xcolo_cutback_primary_can_reprotect "${vm}" "${secondary}"; then
+    retry="reprotect"
+  fi
+  ftctl_xcolo_failback_record_state "${vm}" "${policy}" reprotect-failed \
+    ft_reprotect_required xcolo_block_failback_reprotect_failed "${retry}"
+  return 1
+}
+
 ftctl_xcolo_failback_block() (
   local vm="${1-}" policy="block-ft-cold-cutback"
   local secondary="" disk_plan="" verified_plan="" workdir="" recovery_id=""
   local disk="" primary="" primary_format="" replica="" replica_format="" virtual_size=""
   local confirmation="" err="" rc=0 boot_check="" attempt secondary_status="" resume_secondary=no
+  local stage failure generation
   local -a disk_records=()
 
   secondary="$(ftctl_state_get "${vm}" secondary_vm_name 2>/dev/null || true)"
   disk_plan="$(ftctl_state_get "${vm}" xcolo_disk_plan 2>/dev/null || true)"
   secondary="${secondary:-${FTCTL_PROFILE_SECONDARY_VM_NAME:-}}"
+  generation="$(ftctl_state_get "${vm}" xcolo_overlay_generation 2>/dev/null || true)"
+  ftctl_state_set "${vm}" "xcolo_failback_from_generation=${generation}" "xcolo_failback_retry="
   if [[ -z "${disk_plan}" ]]; then
     local primary_xml backup_dir
     backup_dir="$(ftctl_inventory_xml_backup_path "${vm}")"
@@ -15736,14 +15797,14 @@ ftctl_xcolo_failback_block() (
   if [[ -z "${secondary}" || -z "${disk_plan}" ]] ||
      ! verified_plan="$(ftctl_xcolo_resolve_promoted_disk_plan "${vm}" "${secondary}" "${disk_plan}")"; then
     ftctl_xcolo_failback_record_state "${vm}" "${policy}" "graph-unconfirmed" \
-      ft_reverse_syncing xcolo_failback_secondary_graph_unconfirmed
+      ft_failback_blocked xcolo_failback_secondary_graph_unconfirmed operator
     return 1
   fi
   ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" confirmation err rc -- \
     -c "${FTCTL_PROFILE_PRIMARY_URI}" list --name || true
   if [[ "${rc}" != "0" ]] || grep -Fxq "${vm}" <<< "${confirmation}"; then
     ftctl_xcolo_failback_record_state "${vm}" "${policy}" "primary-not-inactive" \
-      ft_reverse_syncing xcolo_failback_primary_not_inactive
+      ft_failback_blocked xcolo_failback_primary_not_inactive operator
     return 1
   fi
 
@@ -15754,12 +15815,21 @@ ftctl_xcolo_failback_block() (
   workdir="$(mktemp -d /var/tmp/ablestack-ftctl-failback-work.XXXXXXXX)" || return 1
   finish_cutback_attempt() {
     if [[ "${resume_secondary}" == "yes" ]]; then
-      ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" confirmation err rc --         -c "${FTCTL_PROFILE_PRIMARY_URI}" list --name || true
-      if [[ "${rc}" == "0" ]] && ! grep -Fxq "${vm}" <<< "${confirmation}"; then
-        ftctl_xcolo_failback_resume_secondary "${vm}" "${secondary}" || \
-          ftctl_state_set "${vm}" "last_error=xcolo_failback_secondary_resume_unconfirmed"
+      stage="$(ftctl_state_get "${vm}" xcolo_failback_stage 2>/dev/null || true)"
+      failure="$(ftctl_state_get "${vm}" last_error 2>/dev/null || true)"
+      ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" confirmation err rc -- \
+        -c "${FTCTL_PROFILE_PRIMARY_URI}" list --name || true
+      if [[ "${rc}" != "0" ]] || grep -Fxq "${vm}" <<< "${confirmation}"; then
+        ftctl_xcolo_failback_record_state "${vm}" "${policy}" primary-stop-unconfirmed \
+          ft_failback_blocked xcolo_block_failback_primary_stop_unconfirmed operator
+      elif ftctl_xcolo_failback_resume_secondary "${vm}" "${secondary}" &&
+           ftctl_xcolo_query_status_name "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary}" secondary_status &&
+           [[ "${secondary_status}" == "running" ]]; then
+        ftctl_xcolo_failback_record_state "${vm}" "${policy}" "${stage}" \
+          colo_failover "${failure:-xcolo_failback_interrupted}" cutback
       else
-        ftctl_state_set "${vm}" "last_error=xcolo_block_failback_primary_stop_unconfirmed"
+        ftctl_xcolo_failback_record_state "${vm}" "${policy}" secondary-resume-unconfirmed \
+          ft_failback_blocked xcolo_failback_secondary_resume_unconfirmed operator
       fi
     fi
     rm -f -- "${workdir}/"*.qcow2
@@ -15771,13 +15841,12 @@ ftctl_xcolo_failback_block() (
   recovery_id="ftctl-before-failback-${workdir##*.}"
   mapfile -t disk_records <<< "${verified_plan}"
   ftctl_xcolo_failback_record_state "${vm}" "${policy}" secondary-quiesce ft_reverse_syncing ""
+  resume_secondary=yes
   if ! ftctl_xcolo_failback_guest_freeze "${secondary}" freeze; then
-    ftctl_xcolo_failback_guest_freeze "${secondary}" thaw || true
     ftctl_xcolo_failback_record_state "${vm}" "${policy}" secondary-quiesce-failed \
       ft_reverse_syncing xcolo_failback_secondary_guest_freeze_failed
     return 1
   fi
-  resume_secondary=yes
   if ! ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary}" \
       '{"execute":"stop"}' failback secondary.pause ||
      ! ftctl_xcolo_query_status_name "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary}" secondary_status ||
@@ -15787,6 +15856,7 @@ ftctl_xcolo_failback_block() (
     return 1
   fi
 
+  ftctl_xcolo_failback_record_state "${vm}" "${policy}" reverse-sync ft_reverse_syncing ""
   local entry copy_ready=yes
   for entry in "${disk_records[@]}"; do
     IFS='|' read -r disk primary primary_format replica replica_format virtual_size <<< "${entry}"
@@ -15847,33 +15917,11 @@ ftctl_xcolo_failback_block() (
   ftctl_state_set "${vm}" "active_side=primary"
   if ! ftctl_standby_deactivate "${vm}"; then
     ftctl_xcolo_failback_record_state "${vm}" "${policy}" secondary-stop-failed \
-      ft_cutback_switching xcolo_block_failback_secondary_stop_failed
+      ft_failback_blocked xcolo_block_failback_secondary_stop_failed operator
     return 1
   fi
-
-  ftctl_xcolo_failback_record_state "${vm}" "${policy}" reprotect ft_cutback_switching ""
-  local prior_generation new_generation
-  prior_generation="$(ftctl_state_get "${vm}" xcolo_overlay_generation 2>/dev/null || true)"
-  new_generation="$(ftctl_xcolo_new_overlay_generation "${vm}")"
-  # The previous primary overlay predates failover and must never mask the
-  # verified contents now in the original volumes.
-  if ! ftctl_state_set "${vm}" "xcolo_overlay_generation=${new_generation}"; then
-    ftctl_xcolo_failback_record_state "${vm}" "${policy}" reprotect-failed       ft_cutback_switching xcolo_block_failback_generation_update_failed
-    return 1
-  fi
-  ftctl_log_event failback reprotect.overlay_generation ok "${vm}" ""     "previous=${prior_generation} generation=${new_generation}"
-  if ! ftctl_xcolo_plan_protect_block_cold_conversion "${vm}"; then
-    ftctl_xcolo_failback_record_state "${vm}" "${policy}" reprotect-failed \
-      ft_cutback_switching xcolo_block_failback_reprotect_failed
-    return 1
-  fi
-
-  ftctl_state_set "${vm}" \
-    "active_side=primary" \
-    "protection_state=colo_running" \
-    "transport_state=mirroring" \
-    "last_error="
-  ftctl_log_event failback xcolo.failback.block ok "${vm}" "" "reason=cold_cutback_complete")
+  ftctl_xcolo_reprotect_after_cutback "${vm}" "${secondary}"
+)
 
 ftctl_xcolo_failback_plan_from_definition() {
   local primary_xml="${1-}"
@@ -15941,12 +15989,28 @@ ftctl_xcolo_recover_promoted_failback_authority() {
     "primary_xml_backup=${primary_xml}" "primary_persistence=no" "secondary_vm_name=${secondary}" \
     "standby_xml_seed=${backup_dir}/standby.xml" "xcolo_overlay_generation=${generation}" \
     "xcolo_disk_plan=${recovered_plan}" "conversion_policy=block-backed-cold-restart" \
-    "xcolo_runtime_recovery_required=false"
+    "xcolo_runtime_recovery_required=false" "fencing_state=ipmi-fenced"
 }
 
 ftctl_xcolo_failback() {
   local vm="${1-}"
-  local policy transport
+  local policy transport stage side retry secondary
+  stage="$(ftctl_state_get "${vm}" xcolo_failback_stage 2>/dev/null || true)"
+  side="$(ftctl_state_get "${vm}" active_side 2>/dev/null || true)"
+  retry="$(ftctl_state_get "${vm}" xcolo_failback_retry 2>/dev/null || true)"
+  secondary="$(ftctl_state_get "${vm}" secondary_vm_name 2>/dev/null || true)"
+  if [[ "${side}" == "primary" && "${stage}" == "complete" ]]; then
+    ftctl_xcolo_failback_pair_is_mirroring "${vm}" "${secondary}"
+    return $?
+  fi
+  if [[ "${side}" == "primary" && "${retry}" == "reprotect" && -n "${secondary}" ]]; then
+    if ftctl_xcolo_cutback_primary_can_reprotect "${vm}" "${secondary}"; then
+      ftctl_xcolo_reprotect_after_cutback "${vm}" "${secondary}"
+      return $?
+    fi
+    return 1
+  fi
+  [[ "${retry}" != "operator" ]] || return 1
 
   if ! ftctl_verify_xcolo_failback_ready "${vm}" 2>/dev/null; then
     ftctl_xcolo_recover_promoted_failback_authority "${vm}" || true
@@ -15955,9 +16019,6 @@ ftctl_xcolo_failback() {
   transport="$(ftctl_state_get "${vm}" "transport_state" 2>/dev/null || echo "unknown")"
 
   if ! ftctl_verify_xcolo_failback_ready "${vm}"; then
-    ftctl_state_set "${vm}" \
-      "protection_state=error" \
-      "last_error=xcolo_failback_precheck_failed"
     return 1
   fi
 
