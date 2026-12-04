@@ -15331,7 +15331,7 @@ ftctl_xcolo_resolve_promoted_disk_plan() {
   local vm="${1-}"
   local secondary_vm="${2-}"
   local plan="${3-}"
-  local status="" blocks="" nodes="" rc=0
+  local status="" blocks="" nodes="" primary_xml="" secondary_xml="" err="" rc=0
 
   [[ -n "${vm}" && -n "${secondary_vm}" && -n "${plan}" ]] || return 1
   ftctl_xcolo_qmp "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
@@ -15344,13 +15344,22 @@ ftctl_xcolo_resolve_promoted_disk_plan() {
     '{"execute":"query-named-block-nodes"}' nodes rc
   [[ "${rc}" == "0" && -n "${nodes}" ]] || return 1
 
-  python3 - "${plan}" "${status}" "${blocks}" "${nodes}" <<'PYTHON'
+  if jq -e 'any(.return[]; .qdev == "/machine/system.flash1")' <<< "${blocks}" >/dev/null 2>&1; then
+    primary_xml="$(ftctl_state_get "${vm}" primary_xml_backup 2>/dev/null || true)"
+    [[ -f "${primary_xml}" && "${FTCTL_PROFILE_PRIMARY_URI}" != "${FTCTL_PROFILE_SECONDARY_URI}" ]] || return 1
+    ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC:-30}" secondary_xml err rc -- \
+      -c "${FTCTL_PROFILE_SECONDARY_URI}" dumpxml "${secondary_vm}" || true
+    [[ "${rc}" == "0" && -n "${secondary_xml}" ]] || return 1
+  fi
+
+  python3 - "${plan}" "${status}" "${blocks}" "${nodes}" "${primary_xml}" "${secondary_xml}" <<'PYTHON'
 import json
 import re
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import PurePosixPath
 
-plan, status, devices, nodes = sys.argv[1:]
+plan, status, devices, nodes, primary_xml, secondary_xml = sys.argv[1:]
 status = json.loads(status)["return"]
 if status.get("mode") != "none" or status.get("last-mode") != "secondary":
     raise SystemExit("FT failback requires a live promoted secondary")
@@ -15361,6 +15370,33 @@ writable_nodes = {
     disk["inserted"].get("node-name")
     for disk in devices if disk.get("inserted", {}).get("ro") is False
 }
+
+def nvram_path(domain):
+    loader = domain.find("os/loader")
+    nvram = domain.find("os/nvram")
+    if loader is None or loader.get("secure") != "no" or nvram is None or nvram.get("format") != "qcow2":
+        raise SystemExit("FT failback requires qcow2 Non Secure Boot NVRAM")
+    path = PurePosixPath(nvram.text or "")
+    if path.parent != PurePosixPath("/var/lib/libvirt/qemu/nvram"):
+        raise SystemExit("FT failback requires the host-local libvirt NVRAM path")
+    return str(path)
+
+
+nvram_record = None
+if primary_xml:
+    primary_vars = nvram_path(ET.parse(primary_xml).getroot())
+    secondary_vars = nvram_path(ET.fromstring(secondary_xml))
+    flashes = [disk["inserted"] for disk in devices if disk.get("qdev") == "/machine/system.flash1"]
+    if len(flashes) != 1:
+        raise SystemExit("FT failback could not identify the promoted NVRAM device")
+    flash = flashes[0]
+    virtual_size = flash.get("image", {}).get("virtual-size")
+    if (flash.get("drv") != "qcow2" or flash.get("ro") is not False
+            or flash.get("image", {}).get("filename") != secondary_vars
+            or not isinstance(virtual_size, int) or virtual_size <= 0):
+        raise SystemExit("FT failback could not verify the promoted NVRAM image")
+    writable_nodes.remove(flash["node-name"])
+    nvram_record = "nvram|{}|qcow2|{}|qcow2|{}".format(primary_vars, secondary_vars, virtual_size)
 
 records = []
 targets = set()
@@ -15401,6 +15437,8 @@ for entry in plan.split(";"):
 
 if writable_nodes != {"ftctl-colo-" + target for target in targets}:
     raise SystemExit("FT failback disk plan does not cover every live writable guest disk")
+if nvram_record:
+    records.append(nvram_record)
 for record in records:
     print(record)
 PYTHON

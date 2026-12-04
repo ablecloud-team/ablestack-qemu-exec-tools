@@ -1614,7 +1614,10 @@ selftest_case_xcolo_failback_reads_committed_root_and_data() (
   selftest_reset_env
   selftest_info "x-colo failback requires committed current guest block graphs"
   local plan="sda|/primary/root|qcow2|file|/peer/root;sdb|/dev/rbd/rbd/source-data|raw|block|/dev/rbd/rbd/target-data"
-  local evidence="" replica_path="/peer/root" role="secondary" disks_known=2
+  local evidence="" replica_path="/peer/root" role="secondary" disks_known=2 efi=0
+  local vars="/var/lib/libvirt/qemu/nvram/standby.fd"
+  local source_xml="${SELFTEST_ROOT}/primary-efi.xml"
+  local peer_xml='<domain><os><loader secure="no">/ovmf</loader><nvram format="qcow2">/var/lib/libvirt/qemu/nvram/standby.fd</nvram></os></domain>'
 
   ftctl_xcolo_qmp() {
     local command="$3" result="" output_name="$4" rc_name="$5"
@@ -1632,9 +1635,12 @@ selftest_case_xcolo_failback_reads_committed_root_and_data() (
           ]}')"
         ;;
       *query-block*)
-        result="$(jq -cn --argjson count "${disks_known}" \
+        result="$(jq -cn --argjson count "${disks_known}" --argjson efi "${efi}" --arg vars "${vars}" \
           '{return:([{inserted:{ro:false,"node-name":"ftctl-colo-sda"}},
-                     {inserted:{ro:false,"node-name":"ftctl-colo-sdb"}}][:$count])}')"
+                     {inserted:{ro:false,"node-name":"ftctl-colo-sdb"}}][:$count] +
+            (if $efi == 1 then [{"qdev":"/machine/system.flash1",inserted:{ro:false,drv:"qcow2",
+              "node-name":"libvirt-pflash1-format",image:{filename:$vars,"virtual-size":540672}}}] else [] end))}')"
+
         ;;
       *) return 1 ;;
     esac
@@ -1659,6 +1665,26 @@ selftest_case_xcolo_failback_reads_committed_root_and_data() (
   if ftctl_xcolo_resolve_promoted_disk_plan source standby "${plan}"; then
     selftest_fail "an unpromoted guest was accepted as the failback source"
   fi
+
+  role=secondary
+  efi=1
+  FTCTL_PROFILE_PRIMARY_URI=qemu:///system
+  FTCTL_PROFILE_SECONDARY_URI=qemu+ssh://peer/system
+  printf '%s\n' '<domain><os><loader secure="no">/ovmf</loader><nvram format="qcow2">/var/lib/libvirt/qemu/nvram/source.fd</nvram></os></domain>'> "${source_xml}"
+  ftctl_state_set source "primary_xml_backup=${source_xml}"
+  ftctl_virsh() {
+    printf -v "$2" '%s' "${peer_xml}"
+    printf -v "$3" '%s' ""
+    printf -v "$4" '%s' "0"
+  }
+  evidence="$(ftctl_xcolo_resolve_promoted_disk_plan source standby "${plan}")"
+  selftest_assert_contains "${evidence}" \
+    "nvram|/var/lib/libvirt/qemu/nvram/source.fd|qcow2|/var/lib/libvirt/qemu/nvram/standby.fd|qcow2|540672" "committed NVRAM"
+  vars="/var/lib/libvirt/qemu/nvram/wrong.fd"
+  if ftctl_xcolo_resolve_promoted_disk_plan source standby "${plan}"; then
+    selftest_fail "a pflash image outside the expected VM definition was accepted"
+  fi
+
 )
 
 selftest_case_xcolo_failback_keeps_secondary_on_partial_copy_failure() (

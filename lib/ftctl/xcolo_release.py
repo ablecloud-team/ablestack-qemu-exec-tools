@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from xml.etree import ElementTree
 import re
 import signal
 import subprocess
@@ -258,8 +259,20 @@ def release(primary, peer, peer_uuid, disks, timeout):
     nodes = named_nodes(primary)
     graph = primary.graph()
     roots = {disk.verify(graph, nodes) for disk in disks}
-    inserted = {disk["inserted"]["node-name"] for disk in primary.qmp("query-block")
-                if disk.get("inserted") and not disk.get("removable")}
+    xml = ElementTree.fromstring(primary.virsh("dumpxml", primary.name))
+    firmware_paths = {
+        "/machine/system.flash0": xml.findtext("os/loader"),
+        "/machine/system.flash1": xml.findtext("os/nvram"),
+    }
+    inserted = set()
+    for disk in primary.qmp("query-block"):
+        storage = disk.get("inserted")
+        if not storage or disk.get("removable"):
+            continue
+        firmware = firmware_paths.get(disk.get("qdev"))
+        if firmware and storage.get("drv") == "qcow2" and storage.get("image", {}).get("filename") == firmware:
+            continue
+        inserted.add(storage["node-name"])
     if roots != inserted:
         raise ReleaseError("release disk plan does not cover all live writable disks")
     if primary.qmp("query-status").get("status") != "running":
