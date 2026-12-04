@@ -1680,8 +1680,12 @@ selftest_case_xcolo_failback_reads_committed_root_and_data() (
   evidence="$(ftctl_xcolo_resolve_promoted_disk_plan source standby "${plan}")"
   selftest_assert_contains "${evidence}" \
     "nvram|/var/lib/libvirt/qemu/nvram/source.fd|qcow2|/var/lib/libvirt/qemu/nvram/standby.fd|qcow2|540672" "committed NVRAM"
+  evidence="$(ftctl_xcolo_resolve_promoted_disk_plan untracked-source standby "${plan}" "${source_xml}")"
+  selftest_assert_contains "${evidence}" \
+    "nvram|/var/lib/libvirt/qemu/nvram/source.fd|qcow2|/var/lib/libvirt/qemu/nvram/standby.fd|qcow2|540672" \
+    "committed NVRAM without previous source runtime state"
   vars="/var/lib/libvirt/qemu/nvram/wrong.fd"
-  if ftctl_xcolo_resolve_promoted_disk_plan source standby "${plan}"; then
+  if ftctl_xcolo_resolve_promoted_disk_plan untracked-source standby "${plan}" "${source_xml}"; then
     selftest_fail "a pflash image outside the expected VM definition was accepted"
   fi
 
@@ -1880,6 +1884,7 @@ EOF
     selftest_assert_eq "$3" \
       "sda|/primary/root|qcow2|file|/peer/root;sdb|/dev/rbd//rbd/source-data|raw|block|/dev/rbd/rbd/target-data" \
       "disk plan recovered from durable original XML and profile"
+    selftest_assert_eq "$4" "${bundle}/primary.xml" "durable XML is passed before runtime state is restored"
   }
 
   source_active=yes

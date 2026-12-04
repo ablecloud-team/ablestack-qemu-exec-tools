@@ -15331,7 +15331,7 @@ ftctl_xcolo_resolve_promoted_disk_plan() {
   local vm="${1-}"
   local secondary_vm="${2-}"
   local plan="${3-}"
-  local status="" blocks="" nodes="" primary_xml="" secondary_xml="" err="" rc=0
+  local primary_xml="${4-}" status="" blocks="" nodes="" secondary_xml="" err="" rc=0
 
   [[ -n "${vm}" && -n "${secondary_vm}" && -n "${plan}" ]] || return 1
   ftctl_xcolo_qmp "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
@@ -15345,7 +15345,9 @@ ftctl_xcolo_resolve_promoted_disk_plan() {
   [[ "${rc}" == "0" && -n "${nodes}" ]] || return 1
 
   if jq -e 'any(.return[]; .qdev == "/machine/system.flash1")' <<< "${blocks}" >/dev/null 2>&1; then
-    primary_xml="$(ftctl_state_get "${vm}" primary_xml_backup 2>/dev/null || true)"
+    if [[ -z "${primary_xml}" ]]; then
+      primary_xml="$(ftctl_state_get "${vm}" primary_xml_backup 2>/dev/null || true)"
+    fi
     [[ -f "${primary_xml}" && "${FTCTL_PROFILE_PRIMARY_URI}" != "${FTCTL_PROFILE_SECONDARY_URI}" ]] || return 1
     ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC:-30}" secondary_xml err rc -- \
       -c "${FTCTL_PROFILE_SECONDARY_URI}" dumpxml "${secondary_vm}" || true
@@ -15933,7 +15935,7 @@ ftctl_xcolo_recover_promoted_failback_authority() {
   ' <<< "${out}")" || return 1
 
   recovered_plan="$(ftctl_xcolo_failback_plan_from_definition "${primary_xml}")" || return 1
-  ftctl_xcolo_resolve_promoted_disk_plan "${vm}" "${secondary}" "${recovered_plan}" >/dev/null || return 1
+  ftctl_xcolo_resolve_promoted_disk_plan "${vm}" "${secondary}" "${recovered_plan}" "${primary_xml}" >/dev/null || return 1
   ftctl_state_set "${vm}" \
     "active_side=secondary" "transport_state=colo_failover" "protection_state=failed_over" \
     "primary_xml_backup=${primary_xml}" "primary_persistence=no" "secondary_vm_name=${secondary}" \
