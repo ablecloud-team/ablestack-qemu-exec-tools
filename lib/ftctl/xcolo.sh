@@ -15008,6 +15008,10 @@ ftctl_xcolo_failover() {
 ftctl_xcolo_failback_policy() {
   local vm="${1-}"
   local disk_kind primary_target primary_source primary_format conversion_policy
+  if [[ "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == "cloud-managed" ]]; then
+    printf '%s\n' "block-ft-cold-cutback"
+    return 0
+  fi
   conversion_policy="$(ftctl_state_get "${vm}" "conversion_policy" 2>/dev/null || true)"
   case "${conversion_policy}" in
     block-backed-cold-restart|file-backed-cold-restart|cold-conversion)
@@ -15599,6 +15603,17 @@ ftctl_xcolo_failback_block() (
 
   secondary="$(ftctl_state_get "${vm}" secondary_vm_name 2>/dev/null || true)"
   disk_plan="$(ftctl_state_get "${vm}" xcolo_disk_plan 2>/dev/null || true)"
+  secondary="${secondary:-${FTCTL_PROFILE_SECONDARY_VM_NAME:-}}"
+  if [[ -z "${disk_plan}" ]]; then
+    local primary_xml backup_dir
+    backup_dir="$(ftctl_inventory_xml_backup_path "${vm}")"
+    primary_xml="$(ftctl_state_get "${vm}" primary_xml_backup 2>/dev/null || true)"
+    primary_xml="${primary_xml:-${backup_dir}/primary.xml}"
+    if disk_plan="$(ftctl_xcolo_failback_plan_from_definition "${primary_xml}")"; then
+      ftctl_state_set "${vm}" "primary_xml_backup=${primary_xml}" "xcolo_disk_plan=${disk_plan}" \
+        "secondary_vm_name=${secondary}"
+    fi
+  fi
   if [[ -z "${secondary}" || -z "${disk_plan}" ]] ||
      ! verified_plan="$(ftctl_xcolo_resolve_promoted_disk_plan "${vm}" "${secondary}" "${disk_plan}")"; then
     ftctl_xcolo_failback_record_state "${vm}" "${policy}" "graph-unconfirmed" \
@@ -15726,6 +15741,36 @@ ftctl_xcolo_failback_block() (
     "last_error="
   ftctl_log_event failback xcolo.failback.block ok "${vm}" "" "reason=cold_cutback_complete")
 
+ftctl_xcolo_failback_plan_from_definition() {
+  local primary_xml="${1-}"
+  [[ -f "${primary_xml}" && "${FTCTL_PROFILE_DISK_MAP}" != "auto" ]] || return 1
+  python3 - "${primary_xml}" "${FTCTL_PROFILE_DISK_MAP}" <<'PYTHON'
+import sys
+import xml.etree.ElementTree as ET
+
+root = ET.parse(sys.argv[1]).getroot()
+mapping = dict(entry.split("=", 1) for entry in sys.argv[2].split(";"))
+rows = []
+for disk in root.findall("devices/disk"):
+    if disk.get("device") != "disk":
+        continue
+    target = disk.find("target").get("dev")
+    source = disk.find("source")
+    driver = disk.find("driver")
+    path = source.get("dev") or source.get("file")
+    kind = disk.get("type")
+    if not path and source.get("protocol") == "rbd":
+        path = "/dev/rbd/" + source.get("name", "").lstrip("/")
+        kind = "block"
+    if not path or not target or not mapping.get(target) or driver is None:
+        raise SystemExit("FT failback could not reconstruct all original volume mappings")
+    rows.append("|".join([target, path, driver.get("type", "raw"), kind, mapping[target]]))
+if not rows:
+    raise SystemExit("FT failback has no recoverable disk mappings")
+print(";".join(rows))
+PYTHON
+}
+
 ftctl_xcolo_recover_promoted_failback_authority() {
   local vm="${1-}"
   local secondary="${FTCTL_PROFILE_SECONDARY_VM_NAME:-}"
@@ -15755,32 +15800,7 @@ ftctl_xcolo_recover_promoted_failback_authority() {
     | .generation | select(startswith("protect-"+$source+"-") and test("^[A-Za-z0-9_.-]{1,170}$"))
   ' <<< "${out}")" || return 1
 
-  recovered_plan="$(python3 - "${primary_xml}" "${FTCTL_PROFILE_DISK_MAP}" <<'PYTHON'
-import sys
-import xml.etree.ElementTree as ET
-
-root = ET.parse(sys.argv[1]).getroot()
-mapping = dict(entry.split("=", 1) for entry in sys.argv[2].split(";"))
-rows = []
-for disk in root.findall("devices/disk"):
-    if disk.get("device") != "disk":
-        continue
-    target = disk.find("target").get("dev")
-    source = disk.find("source")
-    driver = disk.find("driver")
-    path = source.get("dev") or source.get("file")
-    kind = disk.get("type")
-    if not path and source.get("protocol") == "rbd":
-        path = "/dev/rbd/" + source.get("name", "").lstrip("/")
-        kind = "block"
-    if not path or not target or not mapping.get(target) or driver is None:
-        raise SystemExit("FT failback could not reconstruct all original volume mappings")
-    rows.append("|".join([target, path, driver.get("type", "raw"), kind, mapping[target]]))
-if not rows:
-    raise SystemExit("FT failback has no recoverable disk mappings")
-print(";".join(rows))
-PYTHON
-)" || return 1
+  recovered_plan="$(ftctl_xcolo_failback_plan_from_definition "${primary_xml}")" || return 1
   ftctl_xcolo_resolve_promoted_disk_plan "${vm}" "${secondary}" "${recovered_plan}" >/dev/null || return 1
   ftctl_state_set "${vm}" \
     "active_side=secondary" "transport_state=colo_failover" "protection_state=failed_over" \
