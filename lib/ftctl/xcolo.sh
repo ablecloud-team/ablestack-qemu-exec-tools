@@ -7596,7 +7596,7 @@ def is_krbd_path(path):
 
 def split_krbd_path(path):
     if path.startswith("/dev/rbd/"):
-        spec = path[len("/dev/rbd/"):]
+        spec = path[len("/dev/rbd/"):].lstrip("/")
         if "/" not in spec:
             raise SystemExit(f"invalid krbd path: {path}")
         pool, image = spec.split("/", 1)

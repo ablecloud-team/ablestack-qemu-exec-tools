@@ -1567,7 +1567,7 @@ selftest_case_xcolo_startup_disk_graph_uses_native_rbd_backend_by_default() (
   selftest_info "x-colo startup disk graph defaults RBD commandline to native librbd backend"
 
   local xml_path="${SELFTEST_ROOT}/xcolo-startup-rbd.xml"
-  local primary_args="" secondary_args=""
+  local primary_args="" secondary_args="" source_spec=""
   cat > "${xml_path}" <<'EOF'
 <domain type='kvm'>
   <devices>
@@ -1575,7 +1575,7 @@ selftest_case_xcolo_startup_disk_graph_uses_native_rbd_backend_by_default() (
       <address type='pci' domain='0x0000' bus='0x00' slot='0x05' function='0x0'/>
     </controller>
     <disk type='block' device='disk'>
-      <source dev='/dev/rbd/rbd/root'/>
+      <source dev='/dev/rbd//rbd/root'/>
       <target dev='sda' bus='scsi'/>
       <address type='drive' controller='0' bus='0' target='0' unit='0'/>
     </disk>
@@ -1589,12 +1589,14 @@ selftest_case_xcolo_startup_disk_graph_uses_native_rbd_backend_by_default() (
 EOF
 
   ftctl_xcolo_build_startup_disk_args "${xml_path}" "primary" \
-    "sda|/dev/rbd/rbd/root|raw|/tmp/primary-active-root.qcow2|/dev/rbd/rbd/secondary-root|/tmp/secondary-hidden-root.qcow2|/tmp/secondary-active-root.qcow2;sdb|/dev/rbd/rbd/data|raw|/tmp/primary-active-data.qcow2|/dev/rbd/rbd/secondary-data|/tmp/secondary-hidden-data.qcow2|/tmp/secondary-active-data.qcow2" \
+    "sda|/dev/rbd//rbd/root|raw|/tmp/primary-active-root.qcow2|/dev/rbd/rbd/secondary-root|/tmp/secondary-hidden-root.qcow2|/tmp/secondary-active-root.qcow2;sdb|/dev/rbd/rbd/data|raw|/tmp/primary-active-data.qcow2|/dev/rbd/rbd/secondary-data|/tmp/secondary-hidden-data.qcow2|/tmp/secondary-active-data.qcow2" \
     primary_args
   ftctl_xcolo_build_startup_disk_args "${xml_path}" "secondary" \
-    "sda|/dev/rbd/rbd/root|raw|/tmp/primary-active-root.qcow2|/dev/rbd/rbd/secondary-root|/tmp/secondary-hidden-root.qcow2|/tmp/secondary-active-root.qcow2;sdb|/dev/rbd/rbd/data|raw|/tmp/primary-active-data.qcow2|/dev/rbd/rbd/secondary-data|/tmp/secondary-hidden-data.qcow2|/tmp/secondary-active-data.qcow2" \
+    "sda|/dev/rbd//rbd/root|raw|/tmp/primary-active-root.qcow2|/dev/rbd/rbd/secondary-root|/tmp/secondary-hidden-root.qcow2|/tmp/secondary-active-root.qcow2;sdb|/dev/rbd/rbd/data|raw|/tmp/primary-active-data.qcow2|/dev/rbd/rbd/secondary-data|/tmp/secondary-hidden-data.qcow2|/tmp/secondary-active-data.qcow2" \
     secondary_args
 
+  ftctl_blockcopy_krbd_spec_from_path /dev/rbd//rbd/root source_spec
+  selftest_assert_eq "${source_spec}" "rbd/root" "Mold's RBD device prefix resolves the native source spec"
   selftest_assert_contains "${primary_args}" "file.driver=rbd,file.pool=rbd,file.image=root" "primary root native librbd backend"
   selftest_assert_contains "${primary_args}" "file.driver=rbd,file.pool=rbd,file.image=data" "primary data native librbd backend"
   selftest_assert_contains "${secondary_args}" "file.driver=rbd,file.pool=rbd,file.image=secondary-root" "secondary root native librbd backend"
@@ -1604,7 +1606,7 @@ EOF
   selftest_assert_contains "${secondary_args}" "file.file.driver=file,file.file.filename=/tmp/secondary-active-root.qcow2" "secondary active qcow2 has explicit file child driver"
   selftest_assert_contains "${secondary_args}" "file.backing.file.driver=file,file.backing.file.filename=/tmp/secondary-hidden-root.qcow2" "secondary hidden qcow2 has explicit file child driver"
   selftest_assert_not_contains "${primary_args}" "driver=nbd,node-name=ftctl-primary-parent-sda-nbd" "primary default must not use local NBD parent adapter"
-  selftest_assert_not_contains "${primary_args}" "filename=/dev/rbd/rbd/root" "primary default must not expose KRBD path"
+  selftest_assert_not_contains "${primary_args}" "filename=/dev/rbd//rbd/root" "primary default must not expose KRBD path"
   selftest_assert_not_contains "${secondary_args}" "filename=/dev/rbd/rbd/secondary-root" "secondary default must not expose KRBD path"
 )
 

@@ -56,3 +56,5 @@ Cloud는 원본 호스트의 관리망 단절과 펜싱 증거를 구분합니�
 FT는 초기 보호 방향에서 원본 디스크 형식과 보조 볼륨의 형식을 각각 확인합니다. librbd 런타임에서 GFS2의 qcow2 파일과 안정적인 Ceph RBD 경로의 raw 이미지를 양방향으로 조합할 수 있습니다. RBD → GFS2 초기화는 원본의 raw 블록 데이터를 읽기 전용으로 내보내고, 기존 보조 파일형 볼륨에 qcow2 이미지로 작성하며 가상 크기와 이미지 형식을 확인합니다.
 
 다른 블록 장치, raw 파일 대상 및 legacy krbd 런타임은 이 혼합 초기 보호 경로의 호환성 조건을 충족하지 않습니다. 호스트 검증에서 초기 보호와 페일백의 복귀 데이터 경로를 각각 판정합니다.
+
+Mold KVM can expose the same RBD device as /dev/rbd//pool/image. The FT startup graph and its librbd preflight resolve that existing path to pool/image.
