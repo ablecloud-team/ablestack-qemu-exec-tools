@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -220,6 +221,36 @@ class Disk:
             image.unlink(missing_ok=True)
 
 
+def retire_network(domain):
+    filters = {
+        "m0": "child<filter-mirror>",
+        "redire0": "child<filter-redirector>",
+        "redire1": "child<filter-redirector>",
+        "comp0": "child<colo-compare>",
+    }
+    objects = {item["name"]: item["type"] for item in domain.qmp("qom-list", path="/objects")}
+    for name, expected_type in filters.items():
+        if name in objects:
+            if objects[name] != expected_type:
+                raise ReleaseError(f"{name}: unexpected COLO network object type")
+            domain.qmp("object-del", id=name)
+    channel_ids = {"mirror0", "compare1", "compare0", "compare0-0", "compare_out", "compare_out0"}
+    for channel in domain.qmp("query-chardev"):
+        label = channel["label"]
+        if label in channel_ids:
+            if not channel["filename"].removeprefix("disconnected:").startswith("tcp:"):
+                raise ReleaseError(f"{label}: unexpected COLO channel type")
+            domain.qmp("chardev-remove", id=label)
+    remaining = {item["label"] for item in domain.qmp("query-chardev")} & channel_ids
+    if remaining:
+        raise ReleaseError("COLO network channels remain active")
+
+
+def interrupt_release(signum, _frame):
+    raise ReleaseError(f"FT release interrupted by signal {signum}")
+
+
+
 def release(primary, peer, peer_uuid, disks, timeout):
     if primary.uri != "qemu:///system":
         raise ReleaseError("primary release requires the local libvirt connection")
@@ -242,8 +273,8 @@ def release(primary, peer, peer_uuid, disks, timeout):
     if any(disk.base not in graph.roots for disk in disks):
         pid = int(Path(f"/run/libvirt/qemu/{primary.name}.pid").read_text().strip())
         owner = Path(f"/proc/{pid}").stat().st_uid
-        primary.pause()
         try:
+            primary.pause()
             for disk in disks:
                 disk.point_to_authoritative_overlay(primary, primary.graph(), named_nodes(primary), owner)
                 if disk.colo in named_nodes(primary):
@@ -251,7 +282,8 @@ def release(primary, peer, peer_uuid, disks, timeout):
                         raise ReleaseError(f"{disk.target}: COLO quorum remained attached")
                     primary.qmp("blockdev-del", **{"node-name": disk.colo})
         finally:
-            primary.qmp("cont")
+            if primary.qmp("query-status").get("status") == "paused":
+                primary.qmp("cont")
 
     for disk in disks:
         disk.commit(primary, timeout)
@@ -263,6 +295,7 @@ def release(primary, peer, peer_uuid, disks, timeout):
         peer.virsh("destroy", peer.name)
     if peer.active():
         raise ReleaseError("passive peer retirement could not be confirmed")
+    retire_network(primary)
 
     for disk in disks:
         disk.remove_files()
@@ -301,6 +334,8 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupt_release)
+    signal.signal(signal.SIGINT, interrupt_release)
     try:
         main()
     except (ReleaseError, KeyError, ValueError, OSError, subprocess.TimeoutExpired) as error:
