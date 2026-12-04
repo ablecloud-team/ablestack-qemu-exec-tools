@@ -15648,6 +15648,69 @@ ftctl_xcolo_failback_file() {
 }
 
 
+ftctl_xcolo_prepare_failback_boot_definition() {
+  local vm="$1" plan="$2" recovery_id="$3" definition
+  definition="$(ftctl_state_get "${vm}" primary_xml_backup 2>/dev/null || true)"
+  [[ -f "${definition}" ]] || return 1
+
+  python3 - "${definition}" "${plan}" "${recovery_id}" <<'PYTHON'
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+definition = Path(sys.argv[1])
+records = [row.split("|") for row in sys.argv[2].splitlines()]
+restored = {target: source for target, source, fmt, _, _, _ in records
+            if fmt == "qcow2" and target != "nvram"}
+if not restored:
+    sys.exit(0)
+
+ET.register_namespace("qemu", "http://libvirt.org/schemas/domain/qemu/1.0")
+domain = ET.parse(definition)
+checked = set()
+changed = False
+for disk in domain.findall("devices/disk"):
+    if disk.get("device") != "disk":
+        continue
+    target = disk.find("target").get("dev")
+    if target not in restored:
+        continue
+    source = disk.find("source")
+    if source is None or source.get("file") != restored[target] or target in checked:
+        raise SystemExit(f"Restored boot disk {target} does not match the saved VM definition")
+    checked.add(target)
+    # The verified cutback image is flattened. An XML backing chain would
+    # make unallocated zero ranges read old template data.
+    backing = disk.find("backingStore")
+    if backing is not None and (backing.attrib or len(backing)):
+        backing.clear()
+        changed = True
+if checked != restored.keys():
+    raise SystemExit("The saved VM definition does not include all restored qcow2 disks")
+if not changed:
+    sys.exit(0)
+
+previous = definition.with_name(f"{definition.name}.{sys.argv[3]}")
+with definition.open("rb") as source, previous.open("xb") as archive:
+    shutil.copyfileobj(source, archive)
+shutil.copystat(definition, previous)
+fd, staging = tempfile.mkstemp(prefix=f"{definition.name}.", dir=definition.parent)
+try:
+    with os.fdopen(fd, "wb") as output:
+        domain.write(output, encoding="utf-8")
+        mode = definition.stat()
+        os.fchown(output.fileno(), mode.st_uid, mode.st_gid)
+    shutil.copystat(definition, staging)
+    os.replace(staging, definition)
+finally:
+    Path(staging).unlink(missing_ok=True)
+PYTHON
+}
+
+
 ftctl_xcolo_failback_block() (
   local vm="${1-}" policy="block-ft-cold-cutback"
   local secondary="" disk_plan="" verified_plan="" workdir="" recovery_id=""
@@ -15748,6 +15811,11 @@ ftctl_xcolo_failback_block() (
     return 1
   fi
 
+  if ! ftctl_xcolo_prepare_failback_boot_definition "${vm}" "${verified_plan}" "${recovery_id}"; then
+    ftctl_xcolo_failback_record_state "${vm}" "${policy}" primary-definition-failed \
+      colo_failover xcolo_block_failback_primary_definition_failed
+    return 1
+  fi
   ftctl_xcolo_failback_record_state "${vm}" "${policy}" primary-activate ft_cutback_switching ""
   if ftctl_primary_activate_from_backup "${vm}"; then
     for ((attempt = 1; attempt <= 40; attempt++)); do

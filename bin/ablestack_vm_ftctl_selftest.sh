@@ -1726,6 +1726,37 @@ selftest_case_xcolo_failback_keeps_secondary_on_partial_copy_failure() (
   selftest_assert_eq "$(ftctl_state_get source last_error)" xcolo_block_failback_copy_failed:sdb "failed disk is identified"
 )
 
+selftest_case_xcolo_failback_boot_definition_drops_old_backing() (
+  selftest_reset_env
+  selftest_info "restored standalone disks do not reopen their old template"
+  local xml="${SELFTEST_ROOT}/restored.xml"
+  local records=$'sda|/root/disk.qcow2|qcow2|/replica/root|qcow2|1024\nsdb|/dev/rbd/pool/data|raw|/replica/data|qcow2|1024'
+  cat > "${xml}" <<'EOF'
+<domain>
+  <os><loader secure="no">/ovmf</loader><nvram>/var/lib/libvirt/qemu/nvram/test.fd</nvram></os>
+  <devices>
+    <disk device="disk" type="file">
+      <source file="/root/disk.qcow2"/>
+      <backingStore type="file"><source file="/templates/old.qcow2"/></backingStore>
+      <target dev="sda"/>
+    </disk>
+    <disk device="disk" type="block">
+      <source dev="/dev/rbd/pool/data"/>
+      <target dev="sdb"/>
+    </disk>
+  </devices>
+</domain>
+EOF
+  ftctl_state_set source "primary_xml_backup=${xml}"
+  ftctl_xcolo_prepare_failback_boot_definition source "${records}" ftctl-before-failback-test
+  selftest_assert_file_contains "${xml}" "<backingStore />"
+  selftest_assert_file_not_contains "${xml}" "/templates/old.qcow2"
+  selftest_assert_file_contains "${xml}" "/dev/rbd/pool/data"
+  selftest_assert_file_contains "${xml}" "/var/lib/libvirt/qemu/nvram/test.fd"
+  selftest_assert_file_contains "${xml}.ftctl-before-failback-test" "/templates/old.qcow2"
+  ftctl_xcolo_prepare_failback_boot_definition source "${records}" ftctl-before-failback-test
+)
+
 selftest_case_xcolo_failback_reprotects_with_fresh_overlays() (
   selftest_reset_env
   selftest_info "x-colo failback uses fresh overlays over the restored source disks"
@@ -1758,6 +1789,7 @@ selftest_case_xcolo_failback_reprotects_with_fresh_overlays() (
   ftctl_xcolo_stage_promoted_disk() { printf '%s\n' 'copied blocks' > "$4"; }
   ftctl_xcolo_disk_virtual_size_bytes() { printf '1024\n'; }
   ftctl_xcolo_commit_failback_disk() { [[ -f "$1" ]]; }
+  ftctl_xcolo_prepare_failback_boot_definition() { return 0; }
   ftctl_primary_activate_from_backup() { return 0; }
   ftctl_xcolo_query_guest_ping() { return 0; }
   ftctl_standby_deactivate() { return 0; }
@@ -11457,6 +11489,7 @@ selftest_main() {
   selftest_case_xcolo_failback_reads_committed_root_and_data
   selftest_case_xcolo_failback_keeps_secondary_on_partial_copy_failure
   selftest_case_xcolo_failback_recovers_target_receipt_after_source_reboot
+  selftest_case_xcolo_failback_boot_definition_drops_old_backing
   selftest_case_xcolo_failback_reprotects_with_fresh_overlays
   selftest_case_xcolo_primary_create_paused_before_replication
   selftest_case_ft_secondary_promotion_uses_single_verified_generation
