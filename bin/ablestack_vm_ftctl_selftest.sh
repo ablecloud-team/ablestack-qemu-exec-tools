@@ -1610,6 +1610,158 @@ EOF
   selftest_assert_not_contains "${secondary_args}" "filename=/dev/rbd/rbd/secondary-root" "secondary default must not expose KRBD path"
 )
 
+selftest_case_xcolo_failback_reads_committed_root_and_data() (
+  selftest_reset_env
+  selftest_info "x-colo failback requires committed current guest block graphs"
+  local plan="sda|/primary/root|qcow2|file|/peer/root;sdb|/dev/rbd/rbd/source-data|raw|block|/dev/rbd/rbd/target-data"
+  local evidence="" replica_path="/peer/root" role="secondary" disks_known=2
+
+  ftctl_xcolo_qmp() {
+    local command="$3" result="" output_name="$4" rc_name="$5"
+    case "${command}" in
+      *query-colo-status*)
+        result="$(jq -cn --arg role "${role}" '{return:{mode:"none","last-mode":$role}}')"
+        ;;
+      *query-named-block-nodes*)
+        result="$(jq -cn --arg path "${replica_path}" \
+          '{return:[
+            {"node-name":"ftctl-childs-sda","image":{"virtual-size":10737418240},
+             file:("json:"+({driver:"replication",mode:"secondary",file:{driver:"qcow2",file:{driver:"file",filename:$path}}}|tojson))},
+            {"node-name":"ftctl-childs-sdb","image":{"virtual-size":2147483648},
+             file:("json:"+({driver:"replication",mode:"secondary",file:{driver:"raw",file:{driver:"rbd",pool:"rbd",image:"target-data"}}}|tojson))}
+          ]}')"
+        ;;
+      *query-block*)
+        result="$(jq -cn --argjson count "${disks_known}" \
+          '{return:([{inserted:{ro:false,"node-name":"ftctl-colo-sda"}},
+                     {inserted:{ro:false,"node-name":"ftctl-colo-sdb"}}][:$count])}')"
+        ;;
+      *) return 1 ;;
+    esac
+    printf -v "${output_name}" '%s' "${result}"
+    printf -v "${rc_name}" '%s' "0"
+  }
+
+  evidence="$(ftctl_xcolo_resolve_promoted_disk_plan source standby "${plan}")"
+  selftest_assert_contains "${evidence}" "sda|/primary/root|qcow2|/peer/root|qcow2|10737418240" "committed root"
+  selftest_assert_contains "${evidence}" "sdb|/dev/rbd/rbd/source-data|raw|/dev/rbd/rbd/target-data|raw|2147483648" "committed data"
+  replica_path="/peer/old-overlay"
+  if ftctl_xcolo_resolve_promoted_disk_plan source standby "${plan}"; then
+    selftest_fail "a still-active overlay could be used in place of the canonical replica"
+  fi
+  replica_path="/peer/root"
+  disks_known=1
+  if ftctl_xcolo_resolve_promoted_disk_plan source standby "${plan}"; then
+    selftest_fail "a stale disk plan could drop a guest disk during failback"
+  fi
+  disks_known=2
+  role="primary"
+  if ftctl_xcolo_resolve_promoted_disk_plan source standby "${plan}"; then
+    selftest_fail "an unpromoted guest was accepted as the failback source"
+  fi
+)
+
+selftest_case_xcolo_failback_keeps_secondary_on_partial_copy_failure() (
+  selftest_reset_env
+  selftest_info "x-colo failback resumes the secondary on partial disk-copy failure"
+  local trace="${SELFTEST_ROOT}/ft-failback.trace"
+  local guest_status="running"
+  ftctl_state_set source "secondary_vm_name=standby" "xcolo_disk_plan=known-plan" "active_side=secondary"
+  ftctl_xcolo_resolve_promoted_disk_plan() {
+    printf '%s\n' 'sda|/primary/root|qcow2|/peer/root|qcow2|1024' 'sdb|/primary/data|qcow2|/peer/data|qcow2|1024'
+  }
+  ftctl_virsh() {
+    printf -v "$2" '%s' ""
+    printf -v "$3" '%s' ""
+    printf -v "$4" '%s' "0"
+  }
+  ftctl_xcolo_failback_guest_freeze() { printf '%s\n' "$2" >> "${trace}"; }
+  ftctl_xcolo_qmp_require_ok() {
+    case "$3" in
+      *stop*) guest_status="paused"; printf 'stop\n' >> "${trace}" ;;
+      *cont*) guest_status="running"; printf 'cont\n' >> "${trace}" ;;
+      *) selftest_fail "unexpected QMP call: $3" ;;
+    esac
+  }
+  ftctl_xcolo_query_status_name() { printf -v "$3" '%s' "${guest_status}"; }
+  ftctl_xcolo_stage_promoted_disk() {
+    printf 'stage %s\n' "$2" >> "${trace}"
+    [[ "$2" == "/peer/root" ]]
+  }
+  ftctl_xcolo_disk_virtual_size_bytes() { printf '1024\n'; }
+  ftctl_xcolo_commit_failback_disk() { selftest_fail "partial source image was activated"; }
+
+  if ftctl_xcolo_failback_block source; then
+    selftest_fail "incomplete failback copy was accepted"
+  fi
+  selftest_assert_eq "$(cat "${trace}")" $'freeze\nstop\nstage /peer/root\nstage /peer/data\ncont\nthaw' \
+    "secondary resumed without any original disk writes"
+  selftest_assert_eq "$(ftctl_state_get source active_side)" secondary "authority is retained on the promoted side"
+  selftest_assert_eq "$(ftctl_state_get source last_error)" xcolo_block_failback_copy_failed:sdb "failed disk is identified"
+)
+
+selftest_case_xcolo_failback_recovers_target_receipt_after_source_reboot() (
+  selftest_reset_env
+  selftest_info "x-colo failback recovers storage mappings after the original host reboots"
+  local uuid="1c5c4f5e-1122-4433-aa3c-f57504f7995c" source_active="no" receipt_vm="source"
+  local bundle="${SELFTEST_ROOT}/bundle"
+  FTCTL_PROFILE_SECONDARY_VM_NAME="standby"
+  FTCTL_PROFILE_PROVISIONING_BACKEND="cloud-managed"
+  FTCTL_PROFILE_DISK_MAP="sda=/peer/root;sdb=/dev/rbd/rbd/target-data"
+  mkdir -p "${bundle}"
+  cat > "${bundle}/primary.xml" <<EOF
+<domain>
+  <uuid>${uuid}</uuid>
+  <devices>
+    <disk type="file" device="disk"><driver type="qcow2"/><source file="/primary/root"/><target dev="sda"/></disk>
+    <disk type="block" device="disk"><driver type="raw"/><source dev="/dev/rbd//rbd/source-data"/><target dev="sdb"/></disk>
+  </devices>
+</domain>
+EOF
+  ftctl_inventory_xml_backup_path() { printf '%s\n' "${bundle}"; }
+  ftctl_virsh() {
+    local output_name="$2" value=""
+    if [[ "$8" == "domuuid" ]]; then
+      value="${uuid}"
+    elif [[ "${source_active}" == "yes" ]]; then
+      value="source"
+    fi
+    printf -v "${output_name}" '%s' "${value}"
+    printf -v "$4" '%s' "0"
+  }
+  ftctl_blockcopy_remote_target_host_user() {
+    printf -v "$1" '%s' "peer"
+    printf -v "$2" '%s' "root"
+  }
+  ftctl_blockcopy_remote_exec() {
+    local response
+    response="$(jq -cn --arg uuid "${uuid}" --arg source "${receipt_vm}" \
+      '{source_vm:$source,secondary_vm:"standby",secondary_uuid:$uuid,source_host_uuid:"host",
+        generation:"protect-source-test",fence:{state:"confirmed_off",method:"out_of_band",source_host_uuid:"host"}}')"
+    printf -v "$3" '%s' "${response}"
+    printf -v "$5" '%s' "0"
+  }
+  ftctl_xcolo_resolve_promoted_disk_plan() {
+    selftest_assert_eq "$3" \
+      "sda|/primary/root|qcow2|file|/peer/root;sdb|/dev/rbd//rbd/source-data|raw|block|/dev/rbd/rbd/target-data" \
+      "disk plan recovered from durable original XML and profile"
+  }
+
+  source_active=yes
+  if ftctl_xcolo_recover_promoted_failback_authority source; then
+    selftest_fail "a live original was treated as fenced during failback"
+  fi
+  source_active=no
+  receipt_vm="other-source"
+  if ftctl_xcolo_recover_promoted_failback_authority source; then
+    selftest_fail "an unrelated target receipt was accepted"
+  fi
+  receipt_vm="source"
+  ftctl_xcolo_recover_promoted_failback_authority source
+  selftest_assert_eq "$(ftctl_state_get source active_side)" secondary "recovered actual authority"
+  selftest_assert_eq "$(ftctl_state_get source primary_xml_backup)" "${bundle}/primary.xml" "recovered original boot definition"
+)
+
 selftest_case_ft_secondary_promotion_uses_single_verified_generation() (
   selftest_reset_env
   selftest_info "local secondary promotion requires current readiness, generation and a verified distinct source fence"
@@ -11140,6 +11292,9 @@ selftest_main() {
   selftest_case_xcolo_primary_filter_qmp_order_matches_qemu_doc
   selftest_case_xcolo_primary_netdev_vhost_guard
   selftest_case_xcolo_startup_disk_graph_uses_native_rbd_backend_by_default
+  selftest_case_xcolo_failback_reads_committed_root_and_data
+  selftest_case_xcolo_failback_keeps_secondary_on_partial_copy_failure
+  selftest_case_xcolo_failback_recovers_target_receipt_after_source_reboot
   selftest_case_ft_secondary_promotion_uses_single_verified_generation
   selftest_case_cloud_ft_recovers_observations_after_state_loss
   selftest_case_xcolo_fresh_protection_uses_separate_overlays

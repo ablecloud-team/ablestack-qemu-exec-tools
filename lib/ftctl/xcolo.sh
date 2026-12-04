@@ -15307,54 +15307,179 @@ ftctl_xcolo_file_failback_sync_disks() {
   ftctl_xcolo_remote_copy_file_to_primary "${vm}" "vda" "${secondary_active}" "${primary_source}" "${format:-qcow2}" || return 1
 }
 
-ftctl_xcolo_copy_block_active_back_to_primary() {
+ftctl_xcolo_resolve_promoted_disk_plan() {
   local vm="${1-}"
-  local secondary_active="${2-}"
-  local primary_dest="${3-}"
+  local secondary_vm="${2-}"
+  local plan="${3-}"
+  local status="" blocks="" nodes="" rc=0
+
+  [[ -n "${vm}" && -n "${secondary_vm}" && -n "${plan}" ]] || return 1
+  ftctl_xcolo_qmp "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
+    '{"execute":"query-colo-status"}' status rc
+  [[ "${rc}" == "0" && -n "${status}" ]] || return 1
+  ftctl_xcolo_qmp "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
+    '{"execute":"query-block"}' blocks rc
+  [[ "${rc}" == "0" && -n "${blocks}" ]] || return 1
+  ftctl_xcolo_qmp "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
+    '{"execute":"query-named-block-nodes"}' nodes rc
+  [[ "${rc}" == "0" && -n "${nodes}" ]] || return 1
+
+  python3 - "${plan}" "${status}" "${blocks}" "${nodes}" <<'PYTHON'
+import json
+import re
+import sys
+from pathlib import PurePosixPath
+
+plan, status, devices, nodes = sys.argv[1:]
+status = json.loads(status)["return"]
+if status.get("mode") != "none" or status.get("last-mode") != "secondary":
+    raise SystemExit("FT failback requires a live promoted secondary")
+
+devices = json.loads(devices)["return"]
+nodes = {node.get("node-name"): node for node in json.loads(nodes)["return"]}
+writable_nodes = {
+    disk["inserted"].get("node-name")
+    for disk in devices if disk.get("inserted", {}).get("ro") is False
+}
+
+records = []
+targets = set()
+for entry in plan.split(";"):
+    target, primary, primary_format, primary_type, secondary = entry.split("|")
+    if not re.fullmatch(r"[a-z][a-z0-9]+", target) or target in targets:
+        raise SystemExit("FT failback disk plan has an invalid or duplicate target")
+    targets.add(target)
+    if not primary.startswith("/") or not secondary.startswith("/") or primary == secondary:
+        raise SystemExit("FT failback disk paths must identify distinct volumes")
+    if primary_format not in {"raw", "qcow2"} or primary_type not in {"block", "file"}:
+        raise SystemExit(f"Unsupported format for original disk {target}")
+
+    driver = nodes["ftctl-childs-" + target]
+    image = driver.get("image", {})
+    filename = driver.get("file", "")
+    if not filename.startswith("json:"):
+        raise SystemExit(f"No live backing graph for promoted disk {target}")
+    layers = json.loads(filename[5:])
+    if layers.get("driver") != "replication" or layers.get("mode") != "secondary":
+        raise SystemExit(f"Unexpected promoted disk graph for {target}")
+    backing = layers.get("file", {})
+    backend = backing.get("file", {})
+    if secondary.startswith("/dev/rbd/"):
+        components = secondary.removeprefix("/dev/rbd/").lstrip("/").split("/")
+        if len(components) != 2 or backend.get("driver") != "rbd" or [backend.get("pool"), backend.get("image")] != components:
+            raise SystemExit(f"Promoted RBD disk {target} is not yet committed to its registered image")
+        secondary_format = "raw"
+    else:
+        path = backend.get("filename", "")
+        if backend.get("driver") not in {"file", "host_device"} or PurePosixPath(path) != PurePosixPath(secondary):
+            raise SystemExit(f"Promoted disk {target} is not yet committed to its registered backing file")
+        secondary_format = backing.get("driver")
+    size = image.get("virtual-size")
+    if secondary_format not in {"raw", "qcow2"} or not isinstance(size, int) or size <= 0:
+        raise SystemExit(f"Cannot determine promoted disk format or size for {target}")
+    records.append("|".join([target, primary, primary_format, secondary, secondary_format, str(size)]))
+
+if writable_nodes != {"ftctl-colo-" + target for target in targets}:
+    raise SystemExit("FT failback disk plan does not cover every live writable guest disk")
+for record in records:
+    print(record)
+PYTHON
+}
+
+
+ftctl_xcolo_failback_guest_freeze() {
+  local vm="${1-}"
+  local action="${2-}"
+  local out="" err="" rc=0
+
+  ftctl_virsh 45 out err rc -- -c "${FTCTL_PROFILE_SECONDARY_URI}" qemu-agent-command \
+    "${vm}" "{\"execute\":\"guest-fsfreeze-${action}\"}" --timeout 42 || true
+  [[ "${rc}" == "0" && -n "${out}" ]] &&
+    jq -e --arg action "${action}" 'has("return") and (.return | type == "number") and
+      ($action != "freeze" or .return > 0)' <<< "${out}" >/dev/null
+}
+
+ftctl_xcolo_failback_resume_secondary() {
+  local vm="${1-}"
+  local secondary="${2-}"
+  ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary}" \
+    '{"execute":"cont"}' failback secondary.resume || return 1
+  ftctl_xcolo_failback_guest_freeze "${secondary}" thaw || {
+    ftctl_log_event failback secondary.thaw fail "${vm}"
+    return 1
+  }
+}
+
+ftctl_xcolo_stage_promoted_disk() {
+  local vm="${1-}"
+  local secondary_disk="${2-}"
+  local format="${3-}"
+  local staged_disk="${4-}"
   local secondary_host="" secondary_user=""
-  local remote_stage="" local_stage="" remote_cmd="" out="" err="" rc=0
+  local remote_image="" remote_cmd="" rbd_spec="" out="" err="" rc=0
+  local FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC="${FTCTL_XCOLO_FAILBACK_COPY_TIMEOUT_SEC:-300}"
 
-  [[ -n "${secondary_active}" && -n "${primary_dest}" ]] || return 1
   ftctl_blockcopy_remote_target_host_user secondary_host secondary_user || return 1
+  ftctl_blockcopy_remote_exec "${secondary_host}" "${secondary_user}" out err rc \
+    "mktemp /var/tmp/ablestack-ftctl-failback.XXXXXXXX" || true
+  [[ "${rc}" == "0" ]] || return 1
+  remote_image="$(printf '%s\n' "${out}" | tail -n1)"
+  [[ "${remote_image}" =~ ^/var/tmp/ablestack-ftctl-failback\.[A-Za-z0-9]+$ ]] || return 1
 
-  remote_stage="/tmp/${vm}-block-failback.qcow2"
-  local_stage="/tmp/${vm}-block-failback.qcow2"
-
+  if ftctl_blockcopy_krbd_spec_from_path "${secondary_disk}" rbd_spec; then
+    secondary_disk="rbd:${rbd_spec}"
+  fi
   remote_cmd="$(cat <<EOF
 set -euo pipefail
-rm -f $(printf '%q' "${remote_stage}")
-qemu-img convert -p -f qcow2 -O qcow2 $(printf '%q' "${secondary_active}") $(printf '%q' "${remote_stage}")
+source_disk=$(printf '%q' "${secondary_disk}")
+output_disk=$(printf '%q' "${remote_image}")
+source_format=$(printf '%q' "${format}")
+qemu-img convert -U -f "\${source_format}" -O qcow2 "\${source_disk}" "\${output_disk}"
+qemu-img compare -q -U -f "\${source_format}" -F qcow2 "\${source_disk}" "\${output_disk}"
 EOF
 )"
-  out=""
-  err=""
-  rc=0
   ftctl_blockcopy_remote_exec "${secondary_host}" "${secondary_user}" out err rc "${remote_cmd}" || true
-  : "${out}${err}"
-  [[ "${rc}" == "0" ]] || return 1
-
-  out=""
-  err=""
-  rc=0
-  ftctl_cmd_run "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" out err rc -- \
-    scp -o BatchMode=yes -o StrictHostKeyChecking=no "${secondary_user}@${secondary_host}:${remote_stage}" "${local_stage}" || true
-  : "${out}${err}"
-  if [[ "${rc}" != "0" ]]; then
-    ftctl_blockcopy_remote_exec "${secondary_host}" "${secondary_user}" out err rc "rm -f $(printf '%q' "${remote_stage}")" || true
+  if [[ "${rc}" == "0" ]]; then
+    ftctl_cmd_run "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" out err rc -- \
+      scp -o BatchMode=yes -o StrictHostKeyChecking=no "${secondary_user}@${secondary_host}:${remote_image}" "${staged_disk}" || true
+  fi
+  local operation_rc="${rc}"
+  ftctl_blockcopy_remote_exec "${secondary_host}" "${secondary_user}" out err rc \
+    "rm -f -- $(printf '%q' "${remote_image}")" || true
+  if [[ "${operation_rc}" != "0" || "${rc}" != "0" ]]; then
+    ftctl_log_event failback secondary.stage_disk fail "${vm}" "${operation_rc}" "path=${secondary_disk}"
     return 1
   fi
+}
 
-  out=""
-  err=""
-  rc=0
-  ftctl_cmd_run "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" out err rc -- \
-    qemu-img convert -p -f qcow2 -O qcow2 "${local_stage}" "${primary_dest}" || true
-  : "${out}${err}"
+ftctl_xcolo_commit_failback_disk() {
+  local staged_disk="${1-}"
+  local primary_disk="${2-}"
+  local format="${3-}"
+  local recovery_id="${4-}"
+  local spec="" destination="" temp_disk=""
 
-  rm -f -- "${local_stage}" >/dev/null 2>&1 || true
-  ftctl_blockcopy_remote_exec "${secondary_host}" "${secondary_user}" out err rc "rm -f $(printf '%q' "${remote_stage}")" || true
+  if ftctl_blockcopy_krbd_spec_from_path "${primary_disk}" spec; then
+    [[ "${format}" == "raw" ]] || return 1
+    destination="rbd:${spec}"
+    rbd snap create "${spec}@${recovery_id}" &&
+      qemu-img convert -n -S 0 -f qcow2 -O raw "${staged_disk}" "${destination}" &&
+      qemu-img compare -q -f qcow2 -F raw "${staged_disk}" "${destination}"
+    return $?
+  fi
 
-  [[ "${rc}" == "0" ]]
+  [[ "${format}" == "qcow2" && "${primary_disk}" != /dev/* && -f "${primary_disk}" ]] || return 1
+  temp_disk="$(mktemp "${primary_disk}.ftctl-failback.XXXXXXXX")" || return 1
+  if qemu-img convert -f qcow2 -O qcow2 "${staged_disk}" "${temp_disk}" &&
+     qemu-img compare -q -f qcow2 -F qcow2 "${staged_disk}" "${temp_disk}" &&
+     chmod --reference="${primary_disk}" "${temp_disk}" &&
+     chown --reference="${primary_disk}" "${temp_disk}" &&
+     ln -- "${primary_disk}" "${primary_disk}.${recovery_id}" &&
+     mv -fT -- "${temp_disk}" "${primary_disk}"; then
+    return 0
+  fi
+  rm -f -- "${temp_disk}"
+  return 1
 }
 
 ftctl_xcolo_activate_secondary_seed_same_name() {
@@ -15464,74 +15589,133 @@ ftctl_xcolo_failback_file() {
   return 0
 }
 
-ftctl_xcolo_failback_block() {
-  local vm="${1-}"
-  local primary_source="" secondary_active=""
 
-  primary_source="$(ftctl_state_get "${vm}" "primary_disk_source" 2>/dev/null || true)"
-  secondary_active="$(ftctl_xcolo_secondary_active_overlay_path "${vm}")"
-  [[ -n "${primary_source}" && -n "${secondary_active}" ]] || {
-    ftctl_xcolo_failback_record_state "${vm}" \
-      "block-ft-cold-cutback" \
-      "missing-paths" \
-      "ft_reverse_syncing" \
-      "xcolo_block_failback_missing_paths"
+ftctl_xcolo_failback_block() (
+  local vm="${1-}" policy="block-ft-cold-cutback"
+  local secondary="" disk_plan="" verified_plan="" workdir="" recovery_id=""
+  local disk="" primary="" primary_format="" replica="" replica_format="" virtual_size=""
+  local confirmation="" err="" rc=0 boot_check="" attempt secondary_status="" resume_secondary=no
+  local -a disk_records=()
+
+  secondary="$(ftctl_state_get "${vm}" secondary_vm_name 2>/dev/null || true)"
+  disk_plan="$(ftctl_state_get "${vm}" xcolo_disk_plan 2>/dev/null || true)"
+  if [[ -z "${secondary}" || -z "${disk_plan}" ]] ||
+     ! verified_plan="$(ftctl_xcolo_resolve_promoted_disk_plan "${vm}" "${secondary}" "${disk_plan}")"; then
+    ftctl_xcolo_failback_record_state "${vm}" "${policy}" "graph-unconfirmed" \
+      ft_reverse_syncing xcolo_failback_secondary_graph_unconfirmed
     return 1
+  fi
+  ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" confirmation err rc -- \
+    -c "${FTCTL_PROFILE_PRIMARY_URI}" list --name || true
+  if [[ "${rc}" != "0" ]] || grep -Fxq "${vm}" <<< "${confirmation}"; then
+    ftctl_xcolo_failback_record_state "${vm}" "${policy}" "primary-not-inactive" \
+      ft_reverse_syncing xcolo_failback_primary_not_inactive
+    return 1
+  fi
+
+  if ftctl_xcolo_query_status_name "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary}" secondary_status &&
+     [[ "${secondary_status}" == "paused" ]]; then
+    ftctl_xcolo_failback_resume_secondary "${vm}" "${secondary}" || return 1
+  fi
+  workdir="$(mktemp -d /var/tmp/ablestack-ftctl-failback-work.XXXXXXXX)" || return 1
+  finish_cutback_attempt() {
+    if [[ "${resume_secondary}" == "yes" ]]; then
+      ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" confirmation err rc --         -c "${FTCTL_PROFILE_PRIMARY_URI}" list --name || true
+      if [[ "${rc}" == "0" ]] && ! grep -Fxq "${vm}" <<< "${confirmation}"; then
+        ftctl_xcolo_failback_resume_secondary "${vm}" "${secondary}" || \
+          ftctl_state_set "${vm}" "last_error=xcolo_failback_secondary_resume_unconfirmed"
+      else
+        ftctl_state_set "${vm}" "last_error=xcolo_block_failback_primary_stop_unconfirmed"
+      fi
+    fi
+    rm -f -- "${workdir}/"*.qcow2
+    rmdir -- "${workdir}"
   }
+  trap finish_cutback_attempt EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  recovery_id="ftctl-before-failback-${workdir##*.}"
+  mapfile -t disk_records <<< "${verified_plan}"
+  ftctl_xcolo_failback_record_state "${vm}" "${policy}" secondary-quiesce ft_reverse_syncing ""
+  if ! ftctl_xcolo_failback_guest_freeze "${secondary}" freeze; then
+    ftctl_xcolo_failback_guest_freeze "${secondary}" thaw || true
+    ftctl_xcolo_failback_record_state "${vm}" "${policy}" secondary-quiesce-failed \
+      ft_reverse_syncing xcolo_failback_secondary_guest_freeze_failed
+    return 1
+  fi
+  resume_secondary=yes
+  if ! ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary}" \
+      '{"execute":"stop"}' failback secondary.pause ||
+     ! ftctl_xcolo_query_status_name "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary}" secondary_status ||
+     [[ "${secondary_status}" != "paused" ]]; then
+    ftctl_xcolo_failback_record_state "${vm}" "${policy}" secondary-quiesce-failed \
+      ft_reverse_syncing xcolo_failback_secondary_pause_failed
+    return 1
+  fi
 
-  ftctl_xcolo_failback_record_state "${vm}" \
-    "block-ft-cold-cutback" \
-    "secondary-stop" \
-    "ft_reverse_syncing" \
-    ""
+  local entry copy_ready=yes
+  for entry in "${disk_records[@]}"; do
+    IFS='|' read -r disk primary primary_format replica replica_format virtual_size <<< "${entry}"
+    if ! ftctl_xcolo_stage_promoted_disk "${vm}" "${replica}" "${replica_format}" "${workdir}/${disk}.qcow2" ||
+       [[ "$(ftctl_xcolo_disk_virtual_size_bytes "${workdir}/${disk}.qcow2")" != "${virtual_size}" ]]; then
+      copy_ready=no
+      break
+    fi
+  done
+  if [[ "${copy_ready}" == "yes" ]]; then
+    for entry in "${disk_records[@]}"; do
+      IFS='|' read -r disk primary primary_format replica replica_format virtual_size <<< "${entry}"
+      if ! ftctl_xcolo_commit_failback_disk "${workdir}/${disk}.qcow2" "${primary}" "${primary_format}" "${recovery_id}"; then
+        copy_ready=no
+        break
+      fi
+      ftctl_log_event failback primary.disk_verified ok "${vm}" "" \
+        "target=${disk} virtual_size=${virtual_size} format=${primary_format} recovery=${recovery_id}"
+    done
+  fi
+  if [[ "${copy_ready}" != "yes" ]]; then
+    ftctl_xcolo_failback_record_state "${vm}" "${policy}" reverse-sync-copy-failed \
+      colo_failover "xcolo_block_failback_copy_failed:${disk}"
+    return 1
+  fi
+
+  ftctl_xcolo_failback_record_state "${vm}" "${policy}" primary-activate ft_cutback_switching ""
+  if ftctl_primary_activate_from_backup "${vm}"; then
+    for ((attempt = 1; attempt <= 40; attempt++)); do
+      if ftctl_xcolo_query_guest_ping "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" boot_check; then
+        boot_check=ready
+        break
+      fi
+      sleep 3
+    done
+  fi
+  if [[ "${boot_check}" != "ready" ]]; then
+    ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" confirmation err rc -- \
+      -c "${FTCTL_PROFILE_PRIMARY_URI}" destroy "${vm}" || true
+    ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" confirmation err rc -- \
+      -c "${FTCTL_PROFILE_PRIMARY_URI}" list --name || true
+    if [[ "${rc}" == "0" ]] && ! grep -Fxq "${vm}" <<< "${confirmation}"; then
+      ftctl_xcolo_failback_record_state "${vm}" "${policy}" primary-activate-failed \
+        colo_failover xcolo_block_failback_primary_activate_failed
+    else
+      ftctl_xcolo_failback_record_state "${vm}" "${policy}" primary-stop-unconfirmed \
+        ft_cutback_switching xcolo_block_failback_primary_stop_unconfirmed
+    fi
+    return 1
+  fi
+
+  resume_secondary=no
+  ftctl_state_set "${vm}" "active_side=primary"
   if ! ftctl_standby_deactivate "${vm}"; then
-    ftctl_xcolo_failback_record_state "${vm}" \
-      "block-ft-cold-cutback" \
-      "secondary-stop-failed" \
-      "ft_reverse_syncing" \
-      "xcolo_block_failback_secondary_stop_failed"
+    ftctl_xcolo_failback_record_state "${vm}" "${policy}" secondary-stop-failed \
+      ft_cutback_switching xcolo_block_failback_secondary_stop_failed
     return 1
   fi
 
-  ftctl_xcolo_failback_record_state "${vm}" \
-    "block-ft-cold-cutback" \
-    "reverse-sync-copy" \
-    "ft_reverse_syncing" \
-    ""
-  if ! ftctl_xcolo_copy_block_active_back_to_primary "${vm}" "${secondary_active}" "${primary_source}"; then
-    ftctl_xcolo_failback_record_state "${vm}" \
-      "block-ft-cold-cutback" \
-      "reverse-sync-copy-failed" \
-      "ft_reverse_syncing" \
-      "xcolo_block_failback_copy_failed"
-    return 1
-  fi
-
-  ftctl_xcolo_failback_record_state "${vm}" \
-    "block-ft-cold-cutback" \
-    "primary-activate" \
-    "ft_cutback_switching" \
-    ""
-  if ! ftctl_primary_activate_from_backup "${vm}"; then
-    ftctl_xcolo_failback_record_state "${vm}" \
-      "block-ft-cold-cutback" \
-      "primary-activate-failed" \
-      "ft_cutback_switching" \
-      "xcolo_block_failback_primary_activate_failed"
-    return 1
-  fi
-
-  ftctl_xcolo_failback_record_state "${vm}" \
-    "block-ft-cold-cutback" \
-    "reprotect" \
-    "ft_cutback_switching" \
-    ""
+  ftctl_xcolo_failback_record_state "${vm}" "${policy}" reprotect ft_cutback_switching ""
   if ! ftctl_xcolo_plan_protect_block_cold_conversion "${vm}"; then
-    ftctl_xcolo_failback_record_state "${vm}" \
-      "block-ft-cold-cutback" \
-      "reprotect-failed" \
-      "ft_cutback_switching" \
-      "xcolo_block_failback_reprotect_failed"
+    ftctl_xcolo_failback_record_state "${vm}" "${policy}" reprotect-failed \
+      ft_cutback_switching xcolo_block_failback_reprotect_failed
     return 1
   fi
 
@@ -15540,15 +15724,78 @@ ftctl_xcolo_failback_block() {
     "protection_state=colo_running" \
     "transport_state=mirroring" \
     "last_error="
-  ftctl_log_event "failback" "xcolo.failback.block" "ok" "${vm}" "" \
-    "reason=cold_cutback_complete"
-  return 0
+  ftctl_log_event failback xcolo.failback.block ok "${vm}" "" "reason=cold_cutback_complete")
+
+ftctl_xcolo_recover_promoted_failback_authority() {
+  local vm="${1-}"
+  local secondary="${FTCTL_PROFILE_SECONDARY_VM_NAME:-}"
+  local backup_dir="" primary_xml="" uuid="" promoted_uuid="" receipt="" generation="" recovered_plan=""
+  local peer="" peer_user="" out="" err="" rc=0
+  local uuid_pattern='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+
+  [[ "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == "cloud-managed" && -n "${secondary}" ]] || return 1
+  backup_dir="$(ftctl_inventory_xml_backup_path "${vm}")"
+  primary_xml="${backup_dir}/primary.xml"
+  [[ -f "${primary_xml}" ]] || return 1
+  uuid="$(python3 -c 'import sys,xml.etree.ElementTree as ET; print(ET.parse(sys.argv[1]).getroot().findtext("uuid") or "")' "${primary_xml}")" || return 1
+  [[ "${uuid}" =~ ${uuid_pattern} ]] || return 1
+  ftctl_virsh 6 promoted_uuid err rc -- -c "${FTCTL_PROFILE_SECONDARY_URI}" domuuid "${secondary}" || true
+  [[ "${rc}" == "0" && "${promoted_uuid}" == "${uuid}" ]] || return 1
+  ftctl_virsh 6 out err rc -- -c "${FTCTL_PROFILE_PRIMARY_URI}" list --name || true
+  if [[ "${rc}" != "0" ]] || grep -Fxq "${vm}" <<< "${out}"; then
+    return 1
+  fi
+  ftctl_blockcopy_remote_target_host_user peer peer_user || return 1
+  receipt="${FTCTL_XML_BACKUP_DIR}/target-promotions/${uuid}.json"
+  ftctl_blockcopy_remote_exec "${peer}" "${peer_user}" out err rc "cat -- $(printf '%q' "${receipt}")" || true
+  [[ "${rc}" == "0" && -n "${out}" ]] || return 1
+  generation="$(jq -er --arg source "${vm}" --arg target "${secondary}" --arg uuid "${uuid}" '
+    select(.source_vm==$source and .secondary_vm==$target and .secondary_uuid==$uuid and
+           .fence.state=="confirmed_off" and .fence.method=="out_of_band" and .source_host_uuid==.fence.source_host_uuid)
+    | .generation | select(startswith("protect-"+$source+"-") and test("^[A-Za-z0-9_.-]{1,170}$"))
+  ' <<< "${out}")" || return 1
+
+  recovered_plan="$(python3 - "${primary_xml}" "${FTCTL_PROFILE_DISK_MAP}" <<'PYTHON'
+import sys
+import xml.etree.ElementTree as ET
+
+root = ET.parse(sys.argv[1]).getroot()
+mapping = dict(entry.split("=", 1) for entry in sys.argv[2].split(";"))
+rows = []
+for disk in root.findall("devices/disk"):
+    if disk.get("device") != "disk":
+        continue
+    target = disk.find("target").get("dev")
+    source = disk.find("source")
+    driver = disk.find("driver")
+    path = source.get("dev") or source.get("file")
+    kind = disk.get("type")
+    if not path and source.get("protocol") == "rbd":
+        path = "/dev/rbd/" + source.get("name", "").lstrip("/")
+        kind = "block"
+    if not path or not target or not mapping.get(target) or driver is None:
+        raise SystemExit("FT failback could not reconstruct all original volume mappings")
+    rows.append("|".join([target, path, driver.get("type", "raw"), kind, mapping[target]]))
+if not rows:
+    raise SystemExit("FT failback has no recoverable disk mappings")
+print(";".join(rows))
+PYTHON
+)" || return 1
+  ftctl_xcolo_resolve_promoted_disk_plan "${vm}" "${secondary}" "${recovered_plan}" >/dev/null || return 1
+  ftctl_state_set "${vm}" \
+    "active_side=secondary" "transport_state=colo_failover" "protection_state=failed_over" \
+    "primary_xml_backup=${primary_xml}" "primary_persistence=no" "secondary_vm_name=${secondary}" \
+    "standby_xml_seed=${backup_dir}/standby.xml" "xcolo_overlay_generation=${generation}" \
+    "xcolo_disk_plan=${recovered_plan}" "conversion_policy=block-backed-cold-restart"
 }
 
 ftctl_xcolo_failback() {
   local vm="${1-}"
   local policy transport
 
+  if ! ftctl_verify_xcolo_failback_ready "${vm}" 2>/dev/null; then
+    ftctl_xcolo_recover_promoted_failback_authority "${vm}" || true
+  fi
   policy="$(ftctl_xcolo_failback_policy "${vm}")"
   transport="$(ftctl_state_get "${vm}" "transport_state" 2>/dev/null || echo "unknown")"
 
