@@ -8997,6 +8997,11 @@ ftctl_xcolo_prepare_block_generated_xmls() {
     "secondary_vm_name=${standby_vm_name}"
 }
 
+ftctl_xcolo_new_overlay_generation() {
+  local vm="$1"
+  printf 'protect-%s-%s-%s\n' "$(ftctl_state_vm_key "${vm}")" "$(date +%Y%m%d%H%M%S)" "$(ftctl_rand_id)"
+}
+
 ftctl_xcolo_block_runtime_dir() {
   local vm="${1-}"
   local overlay_generation="" path
@@ -10993,6 +10998,17 @@ ftctl_xcolo_execute_handshake_with_disk_plan() {
   local suffix primary_base_node primary_qdev primary_overlay secondary_base_node nbd_node colo_node export_node
   local -a _ftctl_xcolo_plan_entries=()
 
+  local primary_status=""
+  if [[ "${FTCTL_DRY_RUN}" != "1" ]]; then
+    if ! ftctl_xcolo_query_status_name "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" primary_status ||
+        [[ "${primary_status}" != "paused" && "${primary_status}" != "prelaunch" ]]; then
+      ftctl_state_set "${vm}" "last_error=xcolo_primary_not_paused_before_replication"
+      ftctl_log_event colo primary.pre_replication_pause fail "${vm}" "" "status=${primary_status:-unknown}"
+      return 1
+    fi
+    ftctl_log_event colo primary.pre_replication_pause ok "${vm}" "" "status=${primary_status}"
+  fi
+
   ftctl_xcolo_parse_tcp_endpoint "${FTCTL_PROFILE_XCOLO_NBD_ENDPOINT}" nbd_host nbd_port
 
   ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
@@ -12228,10 +12244,10 @@ ftctl_xcolo_run_primary_generated_create_with_retry() {
 
   if command -v timeout >/dev/null 2>&1; then
     timeout --preserve-status "${timeout_sec}" env LC_ALL=C LANG=C \
-      virsh -c "${FTCTL_PROFILE_PRIMARY_URI}" create "${generated_xml}" \
+      virsh -c "${FTCTL_PROFILE_PRIMARY_URI}" create "${generated_xml}" --paused \
       >"${out_file}" 2>"${err_file}" || create_rc=$?
   else
-    env LC_ALL=C LANG=C virsh -c "${FTCTL_PROFILE_PRIMARY_URI}" create "${generated_xml}" \
+    env LC_ALL=C LANG=C virsh -c "${FTCTL_PROFILE_PRIMARY_URI}" create "${generated_xml}" --paused \
       >"${out_file}" 2>"${err_file}" || create_rc=$?
   fi
 
@@ -12255,10 +12271,10 @@ ftctl_xcolo_run_primary_generated_create_with_retry() {
     : > "${retry_err}"
     if command -v timeout >/dev/null 2>&1; then
       timeout --preserve-status "${timeout_sec}" env LC_ALL=C LANG=C \
-        virsh -c "${FTCTL_PROFILE_PRIMARY_URI}" create "${generated_xml}" \
+        virsh -c "${FTCTL_PROFILE_PRIMARY_URI}" create "${generated_xml}" --paused \
         >"${retry_out}" 2>"${retry_err}" || retry_rc=$?
     else
-      env LC_ALL=C LANG=C virsh -c "${FTCTL_PROFILE_PRIMARY_URI}" create "${generated_xml}" \
+      env LC_ALL=C LANG=C virsh -c "${FTCTL_PROFILE_PRIMARY_URI}" create "${generated_xml}" --paused \
         >"${retry_out}" 2>"${retry_err}" || retry_rc=$?
     fi
     {
@@ -15728,6 +15744,16 @@ ftctl_xcolo_failback_block() (
   fi
 
   ftctl_xcolo_failback_record_state "${vm}" "${policy}" reprotect ft_cutback_switching ""
+  local prior_generation new_generation
+  prior_generation="$(ftctl_state_get "${vm}" xcolo_overlay_generation 2>/dev/null || true)"
+  new_generation="$(ftctl_xcolo_new_overlay_generation "${vm}")"
+  # The previous primary overlay predates failover and must never mask the
+  # verified contents now in the original volumes.
+  if ! ftctl_state_set "${vm}" "xcolo_overlay_generation=${new_generation}"; then
+    ftctl_xcolo_failback_record_state "${vm}" "${policy}" reprotect-failed       ft_cutback_switching xcolo_block_failback_generation_update_failed
+    return 1
+  fi
+  ftctl_log_event failback reprotect.overlay_generation ok "${vm}" ""     "previous=${prior_generation} generation=${new_generation}"
   if ! ftctl_xcolo_plan_protect_block_cold_conversion "${vm}"; then
     ftctl_xcolo_failback_record_state "${vm}" "${policy}" reprotect-failed \
       ft_cutback_switching xcolo_block_failback_reprotect_failed

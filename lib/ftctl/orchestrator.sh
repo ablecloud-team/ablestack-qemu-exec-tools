@@ -223,10 +223,9 @@ ftctl_orchestrator_protect() {
 
 ftctl_orchestrator_protect_start() {
   local vm="${1-}"
-  local existing_pid existing_state job_id vm_key job_log self_bin pid
+  local existing_pid existing_state job_id job_log self_bin pid
   local -a args=()
 
-  vm_key="$(ftctl_state_vm_key "${vm}")"
   existing_pid="$(ftctl_state_get "${vm}" "protect_job_pid" 2>/dev/null || true)"
   existing_state="$(ftctl_state_get "${vm}" "protect_job_state" 2>/dev/null || true)"
   if [[ "${existing_pid}" =~ ^[0-9]+$ ]] && kill -0 "${existing_pid}" 2>/dev/null; then
@@ -248,7 +247,7 @@ ftctl_orchestrator_protect_start() {
   fi
 
   ftctl_state_init_vm "${vm}"
-  job_id="protect-${vm_key}-$(date +%Y%m%d%H%M%S)-$(ftctl_rand_id)"
+  job_id="$(ftctl_xcolo_new_overlay_generation "${vm}")"
   job_log="${FTCTL_LOG_DIR}/jobs/${job_id}.log"
   self_bin="${FTCTL_SELF_BIN:-/usr/local/bin/ablestack_vm_ftctl}"
 

@@ -1700,6 +1700,80 @@ selftest_case_xcolo_failback_keeps_secondary_on_partial_copy_failure() (
   selftest_assert_eq "$(ftctl_state_get source last_error)" xcolo_block_failback_copy_failed:sdb "failed disk is identified"
 )
 
+selftest_case_xcolo_failback_reprotects_with_fresh_overlays() (
+  selftest_reset_env
+  selftest_info "x-colo failback uses fresh overlays over the restored source disks"
+  local initial="protect-source-20261204132237-ccfda045"
+  local old_overlay new_overlay
+  ftctl_state_set source "secondary_vm_name=standby" "xcolo_disk_plan=known-plan" \
+    "active_side=secondary" "xcolo_overlay_generation=${initial}"
+  old_overlay="$(ftctl_xcolo_primary_active_overlay_path source sda)"
+  mkdir -p "$(dirname "${old_overlay}")"
+  printf 'old blocks\n' > "${old_overlay}"
+
+  ftctl_xcolo_resolve_promoted_disk_plan() {
+    printf '%s\n' 'sda|/primary/root|qcow2|/peer/root|qcow2|1024'
+  }
+  ftctl_virsh() {
+    printf -v "$2" '%s' ""
+    printf -v "$3" '%s' ""
+    printf -v "$4" '%s' "0"
+  }
+  ftctl_xcolo_failback_guest_freeze() { return 0; }
+  ftctl_xcolo_qmp_require_ok() { [[ "$3" == '{"execute":"stop"}' ]]; }
+  ftctl_xcolo_query_status_name() {
+    if [[ "${guest_paused:-false}" == "false" ]]; then
+      printf -v "$3" '%s' running
+      guest_paused=true
+    else
+      printf -v "$3" '%s' paused
+    fi
+  }
+  ftctl_xcolo_stage_promoted_disk() { printf '%s\n' 'copied blocks' > "$4"; }
+  ftctl_xcolo_disk_virtual_size_bytes() { printf '1024\n'; }
+  ftctl_xcolo_commit_failback_disk() { [[ -f "$1" ]]; }
+  ftctl_primary_activate_from_backup() { return 0; }
+  ftctl_xcolo_query_guest_ping() { return 0; }
+  ftctl_standby_deactivate() { return 0; }
+  ftctl_xcolo_plan_protect_block_cold_conversion() {
+    local standby_active standby_hidden
+    new_overlay="$(ftctl_xcolo_primary_active_overlay_path source sda)"
+    standby_active="$(ftctl_xcolo_secondary_active_overlay_path source sda)"
+    standby_hidden="$(ftctl_xcolo_secondary_hidden_overlay_path source sda)"
+    [[ "${new_overlay}" != "${old_overlay}" && ! -f "${new_overlay}" &&
+       ! -f "${standby_active}" && ! -f "${standby_hidden}" ]] ||
+      selftest_fail "reprotect would mount an old overlay"
+    selftest_assert_file_contains "${old_overlay}" "old blocks"
+  }
+
+  ftctl_xcolo_failback_block source
+  [[ "$(ftctl_state_get source xcolo_overlay_generation)" != "${initial}" ]] ||
+    selftest_fail "source protection generation stayed unchanged"
+  selftest_assert_eq "$(ftctl_state_get source protection_state)" colo_running "reprotected source"
+)
+
+selftest_case_xcolo_primary_create_paused_before_replication() (
+  selftest_reset_env
+  selftest_info "generated x-colo primary stays paused until its replication disks attach"
+  local xml="${SELFTEST_ROOT}/primary.xml"
+  local trace="${SELFTEST_ROOT}/virsh-options.log"
+  touch "${xml}"
+  local shim="${SELFTEST_ROOT}/virsh"
+  printf '%s
+' '#!/usr/bin/env bash' 'printf "%s\n" "$*" > "$FTCTL_SELFTEST_VIRSH_TRACE"' > "${shim}"
+  chmod +x "${shim}"
+  FTCTL_SELFTEST_VIRSH_TRACE="${trace}" PATH="${SELFTEST_ROOT}:${PATH}"     ftctl_xcolo_run_primary_generated_create_with_retry source "${xml}" "${SELFTEST_ROOT}/out" "${SELFTEST_ROOT}/err" 5
+  selftest_assert_file_contains "${trace}" "create ${xml} --paused"
+  FTCTL_DRY_RUN=0
+  ftctl_xcolo_query_status_name() { printf -v "$3" '%s' running; }
+  ftctl_xcolo_qmp_require_ok() { selftest_fail "an already-running VM started replication"; }
+  if ftctl_xcolo_execute_handshake_with_disk_plan source standby plan >/dev/null 2>&1; then
+    selftest_fail "the unprotected running primary was accepted"
+  fi
+  selftest_assert_eq "$(ftctl_state_get source last_error)" \
+    xcolo_primary_not_paused_before_replication "running primary is rejected before NBD setup"
+)
+
 selftest_case_xcolo_failback_recovers_target_receipt_after_source_reboot() (
   selftest_reset_env
   selftest_info "x-colo failback recovers storage mappings after the original host reboots"
@@ -11357,6 +11431,8 @@ selftest_main() {
   selftest_case_xcolo_failback_reads_committed_root_and_data
   selftest_case_xcolo_failback_keeps_secondary_on_partial_copy_failure
   selftest_case_xcolo_failback_recovers_target_receipt_after_source_reboot
+  selftest_case_xcolo_failback_reprotects_with_fresh_overlays
+  selftest_case_xcolo_primary_create_paused_before_replication
   selftest_case_ft_secondary_promotion_uses_single_verified_generation
   selftest_case_cloud_ft_recovers_observations_after_state_loss
   selftest_case_xcolo_fresh_protection_uses_separate_overlays
