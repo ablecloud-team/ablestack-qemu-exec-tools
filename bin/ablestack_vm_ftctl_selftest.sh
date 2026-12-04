@@ -1651,6 +1651,10 @@ selftest_case_xcolo_failback_reads_committed_root_and_data() (
   evidence="$(ftctl_xcolo_resolve_promoted_disk_plan source standby "${plan}")"
   selftest_assert_contains "${evidence}" "sda|/primary/root|qcow2|/peer/root|qcow2|10737418240" "committed root"
   selftest_assert_contains "${evidence}" "sdb|/dev/rbd/rbd/source-data|raw|/dev/rbd/rbd/target-data|raw|2147483648" "committed data"
+  printf '%s\n' '<domain><os><type>hvm</type></os></domain>' > "${source_xml}"
+  evidence="$(ftctl_xcolo_resolve_promoted_disk_plan untracked-source standby "${plan}" "${source_xml}")"
+  selftest_assert_contains "${evidence}" "sdb|/dev/rbd/rbd/source-data|raw|/dev/rbd/rbd/target-data|raw|2147483648" \
+    "recovery after reboot uses a BIOS backup without requiring an EFI pflash"
   replica_path="/peer/old-overlay"
   if ftctl_xcolo_resolve_promoted_disk_plan source standby "${plan}"; then
     selftest_fail "a still-active overlay could be used in place of the canonical replica"

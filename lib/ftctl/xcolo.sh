@@ -15340,7 +15340,7 @@ ftctl_xcolo_resolve_promoted_disk_plan() {
   local vm="${1-}"
   local secondary_vm="${2-}"
   local plan="${3-}"
-  local primary_xml="${4-}" status="" blocks="" nodes="" secondary_xml="" err="" rc=0
+  local backup_xml="${4-}" status="" blocks="" nodes="" primary_xml="" secondary_xml="" err="" rc=0
 
   [[ -n "${vm}" && -n "${secondary_vm}" && -n "${plan}" ]] || return 1
   ftctl_xcolo_qmp "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
@@ -15354,6 +15354,7 @@ ftctl_xcolo_resolve_promoted_disk_plan() {
   [[ "${rc}" == "0" && -n "${nodes}" ]] || return 1
 
   if jq -e 'any(.return[]; .qdev == "/machine/system.flash1")' <<< "${blocks}" >/dev/null 2>&1; then
+    primary_xml="${backup_xml}"
     if [[ -z "${primary_xml}" ]]; then
       primary_xml="$(ftctl_state_get "${vm}" primary_xml_backup 2>/dev/null || true)"
     fi
