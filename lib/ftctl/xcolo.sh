@@ -15940,7 +15940,8 @@ ftctl_xcolo_recover_promoted_failback_authority() {
     "active_side=secondary" "transport_state=colo_failover" "protection_state=failed_over" \
     "primary_xml_backup=${primary_xml}" "primary_persistence=no" "secondary_vm_name=${secondary}" \
     "standby_xml_seed=${backup_dir}/standby.xml" "xcolo_overlay_generation=${generation}" \
-    "xcolo_disk_plan=${recovered_plan}" "conversion_policy=block-backed-cold-restart"
+    "xcolo_disk_plan=${recovered_plan}" "conversion_policy=block-backed-cold-restart" \
+    "xcolo_runtime_recovery_required=false"
 }
 
 ftctl_xcolo_failback() {

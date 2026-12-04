@@ -1897,8 +1897,10 @@ EOF
     selftest_fail "an unrelated target receipt was accepted"
   fi
   receipt_vm="source"
+  ftctl_state_set source xcolo_runtime_recovery_required=true
   ftctl_xcolo_recover_promoted_failback_authority source
   selftest_assert_eq "$(ftctl_state_get source active_side)" secondary "recovered actual authority"
+  selftest_assert_eq "$(ftctl_state_get source xcolo_runtime_recovery_required)" false "validated authority clears restart recovery"
   selftest_assert_eq "$(ftctl_state_get source primary_xml_backup)" "${bundle}/primary.xml" "recovered original boot definition"
 )
 
