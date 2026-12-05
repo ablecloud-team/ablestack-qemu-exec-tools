@@ -44,6 +44,7 @@ CLI_POLICY=""
 CLI_DRY_RUN=""
 CLI_JSON="0"
 CLI_FORCE="0"
+CLI_PROMOTION_REQUEST=""
 CLI_FORCE_CLEANUP="0"
 CLI_CLUSTER_NAME=""
 CLI_LOCAL_HOST_ID=""
@@ -168,6 +169,9 @@ ftctl_load_libs() {
     dr_key.sh
     standby.sh
     xcolo.sh
+    xcolo_release.py
+    xcolo_live.py
+    xcolo_promotion.sh
     fencing.sh
     failover.sh
     events.sh
@@ -213,6 +217,8 @@ ftctl_load_libs() {
   source "${FTCTL_LIB_BASE}/ftctl/standby.sh"
   # shellcheck source=/dev/null
   source "${FTCTL_LIB_BASE}/ftctl/xcolo.sh"
+  # shellcheck source=/dev/null
+  source "${FTCTL_LIB_BASE}/ftctl/xcolo_promotion.sh"
   # shellcheck source=/dev/null
   source "${FTCTL_LIB_BASE}/ftctl/fencing.sh"
   # shellcheck source=/dev/null
@@ -297,6 +303,7 @@ Commands:
   dr-failback-commit Commit Cloud-owned source restoration to FTCTL authority state
   dr-failback-commit-status
                        Read the durable Cloud-owned failback commit outcome
+  promote-secondary  Promote a local FT secondary after a verified source fence
   dr-failback-abort  Abort Cloud-owned failback lifecycle and retain target authority
   dr-release         Release DR runtime state
   dr-status          Show DR runtime status for a plan/run
@@ -320,6 +327,7 @@ Global options:
       --dry-run      Do not perform actions
       --json         JSON output where supported
       --force        Acknowledge risky transition commands
+      --promotion-request FILE   Root-owned fence proof and target generation for promote-secondary
       --force-cleanup
                      Best-effort unprotect cleanup; continue after release errors
       --cluster-name NAME
@@ -428,7 +436,7 @@ parse_args() {
         print_version
         exit "${EXIT_OK}"
         ;;
-      protect|protect-start|status|reconcile|failover|failover-prepare|failback|failback-sync|failback-finalize|failback-reprotect|unprotect|fence-confirm|fence-clear|pause-protection|resume-protection|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
+      protect|protect-start|status|reconcile|promote-secondary|failover|failover-prepare|failback|failback-sync|failback-finalize|failback-reprotect|unprotect|fence-confirm|fence-clear|pause-protection|resume-protection|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
         [[ -z "${CLI_COMMAND}" ]] || {
           echo "ERROR: multiple commands specified" >&2
           exit "${EXIT_USAGE}"
@@ -480,6 +488,10 @@ parse_args() {
       --force)
         CLI_FORCE="1"
         shift
+        ;;
+      --promotion-request)
+        CLI_PROMOTION_REQUEST="${2-}"
+        shift 2
         ;;
       --force-cleanup)
         CLI_FORCE_CLEANUP="1"
@@ -1135,6 +1147,10 @@ dispatch() {
       ftctl_dr_ablestack_target_export_reconcile_all "0" || true
       ftctl_dr_scheduler_reconcile_all "0" || true
       ftctl_orchestrator_reconcile "${CLI_VM}" "${CLI_JSON}"
+      ;;
+    promote-secondary)
+      require_vm
+      ftctl_xcolo_promote_secondary "${CLI_VM}" "${CLI_PROMOTION_REQUEST}"
       ;;
     failover)
       require_vm

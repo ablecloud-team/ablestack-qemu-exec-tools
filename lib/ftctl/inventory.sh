@@ -222,6 +222,10 @@ ftctl_inventory_collect_vm_disks_detailed() {
   local line dtype device target source format
 
   _out_array=()
+  if [[ -n "${FTCTL_XCOLO_RELEASED_DISKS:-}" ]]; then
+    mapfile -t _out_array <<< "${FTCTL_XCOLO_RELEASED_DISKS}"
+    return 0
+  fi
   out=""
   err=""
   rc=0

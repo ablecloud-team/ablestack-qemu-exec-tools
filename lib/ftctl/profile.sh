@@ -410,6 +410,9 @@ ftctl_profile_write_vm() {
     fi
   } > "${tmp}"
   mv -f "${tmp}" "${path}"
+  if [[ -n "${FTCTL_XML_BACKUP_DIR:-}" ]]; then
+    rm -f -- "$(ftctl_state_cloud_ft_release_receipt "${vm}")"
+  fi
   chmod 0600 "${path}" 2>/dev/null || true
   ftctl_log_event "profile" "profile.write" "ok" "${vm}" "" \
     "mode=${FTCTL_PROFILE_MODE} peer=${FTCTL_PROFILE_SECONDARY_URI}"

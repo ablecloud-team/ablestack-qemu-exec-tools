@@ -385,7 +385,6 @@ ftctl_state_remove_runtime_files() {
   rm -f "${FTCTL_RUN_DIR}/xml/${key}-"*.xml 2>/dev/null || true
   rm -rf "${FTCTL_XML_BACKUP_DIR}/${key}" 2>/dev/null || true
   rm -f "${FTCTL_XML_BACKUP_DIR}/${key}-"*.xml 2>/dev/null || true
-  rm -f /tmp/ftctl_* 2>/dev/null || true
 }
 
 ftctl_state_unprotect_add_warning() {
@@ -426,13 +425,175 @@ ftctl_state_unprotect_log_warnings() {
   done <<< "${warnings}"
 }
 
+ftctl_state_cloud_ft_unprotect_blocker() (
+  local vm="$1" secondary active_side runtime_secondary names="" err="" rc=0 nodes="" status=""
+  local -a overlays
+  secondary="$(ftctl_profile_secondary_vm_name_resolved "${vm}")"
+  active_side="$(ftctl_state_get "${vm}" active_side 2>/dev/null || true)"
+  runtime_secondary="$(ftctl_state_get "${vm}" secondary_vm_name 2>/dev/null || true)"
+  if [[ -n "${active_side}" && "${active_side}" != "primary" ]]; then
+    printf '%s\n' active_side_not_primary
+    return
+  fi
+
+  ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC:-15}" names err rc -- \
+    -c "${FTCTL_PROFILE_SECONDARY_URI}" list --name || true
+  if [[ "${rc}" != "0" || -z "${secondary}" ]]; then
+    printf '%s\n' secondary_unreachable
+    return
+  fi
+  if grep -Fxq -- "${secondary}" <<< "${names}" ||
+      { [[ -n "${runtime_secondary}" ]] && grep -Fxq -- "${runtime_secondary}" <<< "${names}"; }; then
+    printf '%s\n' secondary_runtime_present
+    return
+  fi
+
+  if ! ftctl_xcolo_query_status_name "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" status ||
+      [[ "${status}" != "running" ]]; then
+    printf '%s\n' primary_runtime_unconfirmed
+    return
+  fi
+  ftctl_xcolo_qmp "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" \
+    '{"execute":"query-named-block-nodes"}' nodes rc
+  if [[ "${rc}" != "0" ]] || ! jq -e '.return | type == "array"' <<< "${nodes}" >/dev/null 2>&1; then
+    printf '%s\n' primary_graph_unverifiable
+    return
+  fi
+  if jq -e 'any(.return[]; (."node-name" // "") | test("^ftctl-(colo|primary-active|primary-parent)-"))' \
+      <<< "${nodes}" >/dev/null; then
+    printf '%s\n' primary_ft_disk_graph_present
+    return
+  fi
+  # A restarted VM can appear clean while a prior overlay still contains writes.
+  shopt -s nullglob
+  overlays=( "$(ftctl_xcolo_block_runtime_dir "${vm}")"/primary-active*.qcow2 )
+  if (( ${#overlays[@]} > 0 )); then
+    printf '%s\n' primary_ft_overlay_unsettled
+  fi
+)
+
+ftctl_state_release_cloud_ft_runtime() {
+  local vm="$1" secondary secondary_xml secondary_uuid disk_plan dir target entry path format
+  local remote_host="" remote_user="" remote_script out="" err="" rc=0
+  local -a records volumes=() peer_files=()
+
+  secondary="$(ftctl_profile_secondary_vm_name_resolved "${vm}")"
+  [[ "${secondary}" == "$(ftctl_state_get "${vm}" secondary_vm_name)" ]] || return 1
+  secondary_xml="$(ftctl_state_get "${vm}" standby_xml_generated 2>/dev/null || true)"
+  if [[ ! -f "${secondary_xml}" ]]; then
+    secondary_xml="$(ftctl_inventory_xml_backup_path "${vm}")/standby.generated.xml"
+  fi
+  secondary_uuid="$(python3 -c 'import sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+if root.findtext("name") != sys.argv[2]:
+    raise SystemExit(1)
+print(root.findtext("uuid") or "")' "${secondary_xml}" "${secondary}")" || return 1
+  disk_plan="$(ftctl_state_get "${vm}" xcolo_disk_plan)" || return 1
+  dir="$(ftctl_xcolo_block_runtime_dir "${vm}")" || return 1
+  IFS=';' read -r -a records <<< "${disk_plan}"
+  for entry in "${records[@]}"; do
+    IFS='|' read -r target path format _ <<< "${entry}"
+    [[ "${target}" =~ ^[A-Za-z0-9_]{1,10}$ && "${path}" == /* ]] || return 1
+    volumes+=("${target}|${path}|${format}")
+    peer_files+=("${dir}/secondary-active-${target}.qcow2" "${dir}/secondary-hidden-${target}.qcow2")
+  done
+
+  ftctl_blockcopy_remote_target_host_user remote_host remote_user || return 1
+  python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_release.py" "${vm}" "${FTCTL_PROFILE_SECONDARY_URI}" \
+    "${secondary}" "${secondary_uuid}" "${dir}" "${FTCTL_UNPROTECT_RELEASE_TIMEOUT_SEC:-180}" \
+    "${FTCTL_PROFILE_XCOLO_NBD_NODE:-nbd0}" "${volumes[@]}" >/dev/null || return 1
+  ftctl_xcolo_unmap_secondary_runtime_rbd "${vm}" || return 1
+
+  # The peer domain has exited and these names belong to its verified generation.
+  printf -v remote_script 'rm -f -- %q ' "${peer_files[0]}"
+  for entry in "${peer_files[@]:1}"; do
+    printf -v remote_script '%s%q ' "${remote_script}" "${entry}"
+  done
+  ftctl_blockcopy_remote_exec "${remote_host}" "${remote_user}" out err rc "${remote_script}" || true
+  [[ "${rc}" == "0" ]] || {
+    printf '%s\n' "${err:-secondary overlay removal failed}" >&2
+    return 1
+  }
+}
+
+ftctl_state_cloud_ft_released_definition() {
+  printf '%s/.release/%s-runtime.json\n' "${FTCTL_XML_BACKUP_DIR}" "$(ftctl_state_vm_key "$1")"
+}
+
+ftctl_state_capture_released_definition() {
+  local vm="$1" definition receipt
+  definition="$(ftctl_inventory_xml_backup_path "${vm}")/primary.xml"
+  receipt="$(ftctl_state_cloud_ft_released_definition "${vm}")"
+  if [[ -f "${definition}" ]]; then
+    python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_live.py" capture "${vm}" "${receipt}" "${definition}" || {
+      ftctl_log_event state protection.unprotect.live-definition warn "${vm}" "" "reason=definition_capture_failed"
+      return 1
+    }
+  fi
+}
+
+ftctl_state_cloud_ft_release_receipt() {
+  printf '%s/.release/%s.json\n' "${FTCTL_XML_BACKUP_DIR}" "$(ftctl_state_vm_key "$1")"
+}
+
+ftctl_state_write_cloud_ft_release_receipt() {
+  local vm="$1" receipt="$2" required="$3" released="$4" tmp
+  ftctl_ensure_dir "$(dirname "${receipt}")" "0700" || return 1
+  tmp="$(mktemp "${receipt}.XXXXXXXX")" || return 1
+  if jq -cn --arg vm "${vm}" --argjson required "${required}" --argjson released "${released}" \
+      '{command:"unprotect",result:"ok",vm:$vm,forced:false,runtime_release_confirmed:true,
+        remote_nbd_required:$required,remote_nbd_released:$released,warnings:[]}' > "${tmp}" &&
+      mv -fT -- "${tmp}" "${receipt}"; then
+    return 0
+  fi
+  rm -f -- "${tmp}"
+  return 1
+}
+
 ftctl_state_unprotect_vm() {
   local vm="${1-}"
   local json="${2-0}"
   local force_cleanup="${3-0}"
   local canceled unmapped remote_nbd_required remote_nbd_released result warnings rc forced_json warnings_json
+  local blocker="" release_error="" runtime_release_confirmed="false" receipt
 
   warnings=""
+  if [[ "${force_cleanup}" != "1" && "${FTCTL_DRY_RUN:-0}" != "1" && -n "${FTCTL_XML_BACKUP_DIR:-}" ]]; then
+    receipt="$(ftctl_state_cloud_ft_release_receipt "${vm}")"
+    if [[ ! -f "$(ftctl_profile_path "${vm}")" ]] && ! ftctl_state_exists "${vm}" &&
+        jq -e --arg vm "${vm}" '.vm == $vm and .runtime_release_confirmed == true'           "${receipt}" >/dev/null 2>&1; then
+      if [[ "${json}" == "1" ]]; then
+        cat -- "${receipt}"
+      else
+        printf '%s: protection runtime already removed\n' "${vm}"
+      fi
+      return 0
+    fi
+  fi
+  if [[ "${force_cleanup}" != "1" && "${FTCTL_PROFILE_MODE:-}" == "ft" &&
+        "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == "cloud-managed" &&
+        "${FTCTL_DRY_RUN:-0}" != "1" ]]; then
+    blocker="$(ftctl_state_cloud_ft_unprotect_blocker "${vm}")"
+    if [[ "${blocker}" == "primary_ft_disk_graph_present" || "${blocker}" == "secondary_runtime_present" ]]; then
+      if [[ -n "$(ftctl_state_get "${vm}" xcolo_disk_plan 2>/dev/null || true)" ]] &&
+          release_error="$(ftctl_state_release_cloud_ft_runtime "${vm}" 2>&1)"; then
+        blocker=""
+      fi
+    fi
+    if [[ -n "${blocker}" ]]; then
+      release_error="${release_error:-${blocker}}"
+      ftctl_log_event state protection.unprotect.runtime-unverified fail "${vm}" "" \
+        "reason=${blocker} detail=${release_error}"
+      if [[ "${json}" == "1" ]]; then
+        printf '{"command":"unprotect","result":"fail","vm":"%s","runtime_release_confirmed":false,"reason":"%s","details":"%s"}\n' \
+          "$(ftctl__json_escape "${vm}")" "${blocker}" "$(ftctl__json_escape "${release_error}")"
+      else
+        printf 'ERROR: FT runtime release for %s is unconfirmed (%s)\n' "${vm}" "${release_error}" >&2
+      fi
+      return 1
+    fi
+    runtime_release_confirmed=true
+  fi
   canceled="$(ftctl_state_cancel_block_jobs "${vm}" 2>/dev/null || echo 0)"
   if ftctl_state_wait_block_jobs_released "${vm}"; then
     :
@@ -478,6 +639,11 @@ ftctl_state_unprotect_vm() {
       return "${rc}"
     fi
   fi
+  if [[ "${runtime_release_confirmed}" == "true" ]]; then
+    ftctl_state_capture_released_definition "${vm}" || true
+    ftctl_state_write_cloud_ft_release_receipt "${vm}" "${receipt}" \
+      "${remote_nbd_required}" "${remote_nbd_released}" || return 1
+  fi
   ftctl_state_remove_runtime_files "${vm}"
   result="ok"
   [[ -n "${warnings}" ]] && result="warn"
@@ -487,7 +653,7 @@ ftctl_state_unprotect_vm() {
   ftctl_log_event "state" "protection.unprotect" "${result}" "${vm}" "" "force_cleanup=${force_cleanup} block_jobs_cancelled=${canceled} rbd_unmapped=${unmapped} remote_nbd_required=${remote_nbd_required} remote_nbd_released=${remote_nbd_released}"
 
   if [[ "${json}" == "1" ]]; then
-    printf '{"command":"unprotect","result":"%s","vm":"%s","forced":%s,"block_jobs_cancelled":%s,"rbd_unmapped":%s,"remote_nbd_required":%s,"remote_nbd_released":%s,"warnings":%s}\n' \
+    printf '{"command":"unprotect","result":"%s","vm":"%s","forced":%s,"block_jobs_cancelled":%s,"rbd_unmapped":%s,"remote_nbd_required":%s,"remote_nbd_released":%s,"runtime_release_confirmed":%s,"warnings":%s}\n' \
       "${result}" \
       "$(ftctl__json_escape "${vm}")" \
       "${forced_json}" \
@@ -495,6 +661,7 @@ ftctl_state_unprotect_vm() {
       "${unmapped}" \
       "${remote_nbd_required}" \
       "${remote_nbd_released}" \
+      "${runtime_release_confirmed}" \
       "${warnings_json}"
   else
     printf '%s: protection runtime removed\n' "${vm}"
@@ -512,9 +679,10 @@ ftctl_state_get_elapsed_key_sec() {
 
 ftctl_state_emit_json_fields() {
   local vm="${1-}"
-  local path line first="1" key value fallback_error protection_state conversion_state transport_state
+  local path line first="1" key value fallback_error protection_state conversion_state transport_state recovery_required
   path="$(ftctl_state_path "${vm}")"
   fallback_error=""
+  recovery_required="$(ftctl_state_get "${vm}" xcolo_runtime_recovery_required 2>/dev/null || true)"
   protection_state="$(grep -E '^protection_state=' "${path}" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
   conversion_state="$(grep -E '^conversion_state=' "${path}" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
   transport_state="$(grep -E '^transport_state=' "${path}" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
@@ -527,6 +695,9 @@ ftctl_state_emit_json_fields() {
     [[ -n "${line}" ]] || continue
     key="${line%%=*}"
     value="${line#*=}"
+    if [[ "${recovery_required}" == "false" && "${key}" == xcolo_observed_* ]]; then
+      continue
+    fi
     if [[ "${key}" == "last_error" && -z "${value}" && -n "${fallback_error}" ]]; then
       value="${fallback_error}"
     fi
@@ -637,11 +808,103 @@ ftctl_state_print_snapshot() {
   shopt -u nullglob
 }
 
+ftctl_state_needs_cloud_ft_recovery() {
+  local vm="${1-}"
+  ! ftctl_state_exists "${vm}" || [[ "$(ftctl_state_get "${vm}" xcolo_runtime_recovery_required 2>/dev/null || true)" == "true" ]]
+}
+
+ftctl_state_recover_cloud_ft() (
+  local vm="${1-}" json="${2-0}" persist="${3-0}"
+  local peer standby_xml previous_generation prefix uri domain rc out err domain_state role migration item
+  local -a fields=()
+  [[ -f "$(ftctl_profile_path "${vm}")" ]] || return 1
+  ftctl_profile_load_vm "${vm}" || return 1
+  [[ "${FTCTL_PROFILE_MODE}" == "ft" && "${FTCTL_PROFILE_PROVISIONING_BACKEND}" == "cloud-managed" ]] || return 1
+
+  peer="${FTCTL_PROFILE_SECONDARY_VM_NAME}"
+  standby_xml="$(ftctl_standby_generated_xml_path "${vm}")"
+  # A newly saved profile can precede the first protection job. An older
+  # generated XML for a different standby can also remain after re-registration.
+  [[ -n "${peer}" && -f "${standby_xml}" ]] || return 1
+  grep -Fq -- "<name>${peer}</name>" "${standby_xml}" || return 1
+  previous_generation="$(grep -m1 -oE '/xcolo/protect-[[:alnum:]_.-]+/' "${standby_xml}" |
+    sed -n '1s#^/xcolo/\([^/]*\)/$#\1#p' || true)"
+  fields=(
+    "vm=${vm}" "mode=ft" "profile=${FTCTL_PROFILE_NAME}"
+    "provisioning_backend=cloud-managed" "provisioning_state=${FTCTL_PROFILE_PROVISIONING_STATE}"
+    "primary_uri=${FTCTL_PROFILE_PRIMARY_URI}" "secondary_uri=${FTCTL_PROFILE_SECONDARY_URI}"
+    "secondary_vm_name=${peer}" "protection_state=error" "transport_state=unknown"
+    "active_side=unknown" "admin_state=active" "fencing_state=unknown"
+    "last_error=xcolo_runtime_recovery_required" "xcolo_runtime_recovery_required=true"
+    "xcolo_previous_overlay_generation=${previous_generation:-unknown}"
+  )
+
+  # A live QMP role cannot authorize resuming a previous boot's protection.
+  for prefix in primary secondary; do
+    if [[ "${prefix}" == "primary" ]]; then
+      uri="${FTCTL_PROFILE_PRIMARY_URI}"
+      domain="${vm}"
+    else
+      uri="${FTCTL_PROFILE_SECONDARY_URI}"
+      domain="${peer}"
+    fi
+    out=""
+    err=""
+    rc=0
+    domain_state="unreachable"
+    role=""
+    migration=""
+    if [[ -n "${uri}" ]]; then
+      ftctl_virsh 5 out err rc -- -c "${uri}" domstate "${domain}" || true
+    fi
+    if [[ "${rc}" == "0" && -n "${out}" ]]; then
+      domain_state="${out%%$'\n'*}"
+      case "${domain_state}" in
+        running|paused)
+          ftctl_xcolo_query_colo_mode "${uri}" "${domain}" role || true
+          ftctl_xcolo_query_migrate_status "${uri}" "${domain}" migration || true
+          ;;
+      esac
+    elif [[ -n "${uri}" ]]; then
+      rc=0
+      ftctl_virsh 5 out err rc -- -c "${uri}" list --all --name || true
+      if [[ "${rc}" == "0" ]]; then
+        if grep -Fxq -- "${domain}" <<< "${out}"; then
+          domain_state="unknown"
+        else
+          domain_state="not-found"
+        fi
+      fi
+    fi
+    fields+=("xcolo_observed_${prefix}_domain_state=${domain_state}"
+      "xcolo_observed_${prefix}_role=${role:-unknown}"
+      "xcolo_observed_${prefix}_migration=${migration:-unknown}")
+  done
+  fields+=("xcolo_observed_at=$(ftctl_now_iso8601)")
+
+  if [[ "${persist}" == "1" ]]; then
+    ftctl_state_write_kv_all "$(ftctl_state_path "${vm}")" "${fields[@]}" || return 1
+    ftctl_log_event "colo" "xcolo.recovery_required" "warn" "${vm}" "" "reason=missing_boot_runtime_state"
+  fi
+  if [[ "${json}" == "1" ]]; then
+    printf '{"command":"status","result":"ok"'
+    for item in "${fields[@]}"; do
+      printf ',"%s":"%s"' "${item%%=*}" "$(ftctl__json_escape "${item#*=}")"
+    done
+    printf '}\n'
+  else
+    printf '%s mode=ft state=error transport=unknown active=unknown last_error=xcolo_runtime_recovery_required\n' "${vm}"
+  fi
+)
+
 ftctl_state_print_one() {
   local vm="${1-}"
   local json="${2-0}"
-  local path
+  local refresh_recovery="${3-1}" path
   path="$(ftctl_state_path "${vm}")"
+  if [[ "${refresh_recovery}" == "1" ]] && ftctl_state_needs_cloud_ft_recovery "${vm}" && ftctl_state_recover_cloud_ft "${vm}" "${json}"; then
+    return 0
+  fi
   [[ -f "${path}" ]] || {
     if [[ "${json}" == "1" ]]; then
       ftctl_state_emit_json_one "${vm}" "not_found"

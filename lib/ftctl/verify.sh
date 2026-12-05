@@ -156,6 +156,10 @@ ftctl_verify_xcolo_failback_ready() {
   fi
   case "${transport}" in
     colo_failover|colo_failover_dry_run|mirroring|colo_running) return 0 ;;
+    ft_reverse_syncing)
+      [[ "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == "cloud-managed" ||
+         "$(ftctl_state_get "${vm}" "xcolo_failback_policy" 2>/dev/null || true)" == "block-ft-cold-cutback" ]]
+      ;;
     *)
       echo "ERROR: xcolo failback requires a promoted secondary transport state, got ${transport}" >&2
       return 1

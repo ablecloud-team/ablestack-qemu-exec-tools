@@ -478,8 +478,15 @@ ftctl_blockcopy_is_krbd_path() {
 ftctl_blockcopy_krbd_spec_from_path() {
   local path="${1-}"
   local out_var="${2}"
+  local rbd_spec_value
+
   [[ "${path}" == /dev/rbd/* ]] || return 1
-  printf -v "${out_var}" '%s' "${path#/dev/rbd/}"
+  rbd_spec_value="${path#/dev/rbd/}"
+  while [[ "${rbd_spec_value}" == /* ]]; do
+    rbd_spec_value="${rbd_spec_value#/}"
+  done
+  [[ "${rbd_spec_value}" == */?* ]] || return 1
+  printf -v "${out_var}" '%s' "${rbd_spec_value}"
 }
 
 ftctl_blockcopy_krbd_map_local() {
