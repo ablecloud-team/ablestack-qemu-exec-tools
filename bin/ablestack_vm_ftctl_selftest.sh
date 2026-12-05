@@ -2012,6 +2012,72 @@ selftest_case_xcolo_released_primary_selects_live_reprotection() (
   selftest_assert_eq "$(ftctl_state_get source last_error)" xcolo_live_peer_attach_failed "failure reason remains visible"
 )
 
+selftest_case_xcolo_live_reprotection_topology_audit() (
+  selftest_reset_env
+  selftest_info "live reprotection uses current primary channels and preserves the topology gates"
+
+  local vm="source"
+  local mock_qom=yes mock_channels=yes mock_secondary=yes mock_cmdline=no
+  ftctl_xcolo_collect_primary_filter_qom_state() {
+    ftctl_state_set "$1" "xcolo_primary_filter_qom_ready=${mock_qom}" \
+      "xcolo_primary_filter_qom_reason=m0:missing"
+  }
+  ftctl_xcolo_collect_primary_filter_cmdline_state() {
+    ftctl_state_set "$1" "xcolo_primary_filter_cmdline_ready=${mock_cmdline}" \
+      "xcolo_primary_filter_cmdline_reason=doc_mirror0_listener:missing"
+  }
+  ftctl_xcolo_validate_primary_channel_paths() {
+    [[ "${mock_channels}" == yes ]] && return 0
+    ftctl_state_set "$1" "last_error=colo_mirror_channel_not_listening"
+    return 1
+  }
+  ftctl_xcolo_collect_secondary_filter_cmdline_state() {
+    ftctl_state_set "$1" "xcolo_secondary_filter_cmdline_ready=${mock_secondary}" \
+      "xcolo_secondary_filter_cmdline_reason=doc_red0_reconnect:missing"
+  }
+  ftctl_xcolo_capture_qemu_log_tails() { :; }
+
+  # The running primary still reports the previous generation's launch ports.
+  ftctl_state_set "${vm}" "xcolo_live_reprotect=yes"
+  ftctl_xcolo_require_topology_audit_ready "${vm}" peer \
+    || selftest_fail "live reprotection was rejected despite valid current topology"
+  selftest_assert_eq "$(ftctl_state_get "${vm}" xcolo_qemu_doc_primary_cmdline_ready)" \
+    not_applicable "live audit does not report outdated launch arguments as verified"
+
+  mock_channels=no
+  if ftctl_xcolo_require_topology_audit_ready "${vm}" peer; then
+    selftest_fail "live reprotection accepted a missing primary channel"
+  fi
+  selftest_assert_contains "$(ftctl_state_get "${vm}" xcolo_topology_audit_reason)" \
+    "primary_channels:colo_mirror_channel_not_listening" "reports the current primary channel failure"
+  mock_channels=yes
+
+  mock_qom=no
+  if ftctl_xcolo_require_topology_audit_ready "${vm}" peer; then
+    selftest_fail "live reprotection accepted an invalid primary filter"
+  fi
+  mock_qom=yes
+
+  mock_secondary=no
+  if ftctl_xcolo_require_topology_audit_ready "${vm}" peer; then
+    selftest_fail "live reprotection accepted an invalid secondary launch topology"
+  fi
+  selftest_assert_eq "$(ftctl_state_get "${vm}" xcolo_topology_primary_ready)" \
+    yes "reports verified primary separately when only secondary fails"
+  mock_secondary=yes
+
+  ftctl_state_set "${vm}" "xcolo_live_reprotect=no"
+  if ftctl_xcolo_require_topology_audit_ready "${vm}" peer; then
+    selftest_fail "cold protection accepted an invalid primary launch topology"
+  fi
+  selftest_assert_contains "$(ftctl_state_get "${vm}" xcolo_topology_audit_reason)" \
+    "primary_cmdline:doc_mirror0_listener:missing" "cold audit validates primary launch arguments"
+  mock_cmdline=yes
+  ftctl_xcolo_require_topology_audit_ready "${vm}" peer
+  selftest_assert_eq "$(ftctl_state_get "${vm}" xcolo_qemu_doc_primary_cmdline_ready)" \
+    yes "cold audit reports verified primary launch arguments"
+)
+
 selftest_case_xcolo_primary_create_paused_before_replication() (
   selftest_reset_env
   selftest_info "generated x-colo primary stays paused until its replication disks attach"
@@ -11728,6 +11794,7 @@ selftest_main() {
   selftest_case_xcolo_reconcile_reprotect_retry_after_guest_ready
   selftest_case_xcolo_release_waits_for_primary_checkpoint
   selftest_case_xcolo_released_primary_selects_live_reprotection
+  selftest_case_xcolo_live_reprotection_topology_audit
   selftest_case_xcolo_failback_retry_is_preserved_by_reconcile
   selftest_case_xcolo_reconcile_cutback_waits_for_inactive_original
   selftest_case_xcolo_primary_create_paused_before_replication
