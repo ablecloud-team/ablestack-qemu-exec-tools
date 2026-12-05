@@ -9662,6 +9662,7 @@ ftctl_xcolo_seed_secondary_baseline_disk() {
   local timeout_sec saved_timeout firewall_added="0" bind_host
   local attempts attempt detail retry_delay last_failure_class
   local seed_info seed_format seed_virtual seed_actual seed_graph_format verify_content=no
+  local live_seed=no export_rc=0 seed_args
 
   [[ -n "${vm}" && -n "${target}" && -n "${source}" && -n "${secondary_dest}" ]] || return 1
   [[ -n "${source_format}" ]] || source_format="raw"
@@ -9682,11 +9683,16 @@ ftctl_xcolo_seed_secondary_baseline_disk() {
   ftctl_log_event "colo" "block_conversion.baseline_seed.start" "ok" "${vm}" "" \
     "target=${target} source=${source} secondary_dest=${secondary_dest} source_format=${source_format} target_format=${target_format} primary_host=${primary_host} port=${port}"
 
-  ftctl_xcolo_stop_seed_nbd "${pid_file}" "${export_name}"
-  ftctl_xcolo_prepare_baseline_seed_source "${vm}" "${target}" "${source}" "${source_format}" || {
-    ftctl_state_set "${vm}" "last_error=xcolo_baseline_source_not_ready:${target}"
-    return 1
-  }
+  if ftctl_xcolo_using_live_reprotection "${vm}"; then
+    live_seed=yes
+    verify_content=yes
+  else
+    ftctl_xcolo_stop_seed_nbd "${pid_file}" "${export_name}"
+    ftctl_xcolo_prepare_baseline_seed_source "${vm}" "${target}" "${source}" "${source_format}" || {
+      ftctl_state_set "${vm}" "last_error=xcolo_baseline_source_not_ready:${target}"
+      return 1
+    }
+  fi
 
   if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
     firewall-cmd --quiet --add-port="${port}/tcp" >/dev/null 2>&1 && firewall_added="1"
@@ -9695,14 +9701,30 @@ ftctl_xcolo_seed_secondary_baseline_disk() {
   out=""
   err=""
   rc=0
-  ftctl_cmd_run "${FTCTL_XCOLO_QMP_TIMEOUT_SEC:-3}" out err rc -- \
-    qemu-nbd --fork --persistent --read-only --shared=8 \
-      --bind "${bind_host}" \
-      --port "${port}" \
-      --export-name "${export_name}" \
-      --format "${source_format}" \
-      --pid-file "${pid_file}" \
-      "${source}" || true
+  if [[ "${live_seed}" == "yes" ]]; then
+    # The original file is already open in QEMU as the overlay backing node.
+    seed_args="$(jq -cn --arg host "${bind_host}" --arg port "${port}" \
+      '{execute:"nbd-server-start",arguments:{addr:{type:"inet",data:{host:$host,port:$port}}}}')"
+    if ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" "${seed_args}" colo live_seed.nbd_start; then
+      seed_args="$(jq -cn --arg name "${export_name}" --arg node "ftctl-primary-parent-${suffix}" \
+        '{execute:"block-export-add",arguments:{type:"nbd",id:$name,name:$name,"node-name":$node,writable:false}}')"
+      if ! ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" "${seed_args}" colo live_seed.export; then
+        ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" '{"execute":"nbd-server-stop"}' colo live_seed.nbd_stop || true
+        rc=1
+      fi
+    else
+      rc=1
+    fi
+  else
+    ftctl_cmd_run "${FTCTL_XCOLO_QMP_TIMEOUT_SEC:-3}" out err rc -- \
+      qemu-nbd --fork --persistent --read-only --shared=8 \
+        --bind "${bind_host}" \
+        --port "${port}" \
+        --export-name "${export_name}" \
+        --format "${source_format}" \
+        --pid-file "${pid_file}" \
+        "${source}" || true
+  fi
   if [[ "${rc}" != "0" ]]; then
     if [[ "${firewall_added}" == "1" ]]; then
       firewall-cmd --quiet --remove-port="${port}/tcp" >/dev/null 2>&1 || true
@@ -9883,11 +9905,19 @@ EOF
     break
   done
   FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC="${saved_timeout}"
-  ftctl_xcolo_stop_seed_nbd "${pid_file}" "${export_name}"
+  if [[ "${live_seed}" == "yes" ]]; then
+    ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" '{"execute":"nbd-server-stop"}' colo live_seed.nbd_stop || export_rc=$?
+  else
+    ftctl_xcolo_stop_seed_nbd "${pid_file}" "${export_name}"
+  fi
   if [[ "${firewall_added}" == "1" ]]; then
     firewall-cmd --quiet --remove-port="${port}/tcp" >/dev/null 2>&1 || true
   fi
 
+  if [[ "${export_rc}" != "0" ]]; then
+    ftctl_state_set "${vm}" "last_error=xcolo_live_seed_export_cleanup_failed:${target}"
+    return 1
+  fi
   if [[ "${rc}" != "0" ]]; then
     detail="$(ftctl_xcolo_compact_log_value "${err:-${out}}")"
     ftctl_log_event "colo" "block_conversion.baseline_seed.copy.final_fail" "fail" "${vm}" "${rc}" \
@@ -14057,6 +14087,14 @@ ftctl_xcolo_using_live_reprotection() {
   [[ "$(ftctl_state_get "$1" xcolo_live_reprotect 2>/dev/null || true)" == "yes" ]]
 }
 
+ftctl_xcolo_live_source_size() {
+  local vm="$1" target="$2" response="" status=0
+  ftctl_xcolo_qmp "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" '{"execute":"query-named-block-nodes"}' response status
+  [[ "${status}" == "0" ]] || return 1
+  jq -er --arg node "ftctl-primary-parent-$(ftctl_xcolo_disk_suffix "${target}")" \
+    '.return[] | select(."node-name" == $node) | .image."virtual-size" | select(. > 0)' <<< "${response}"
+}
+
 ftctl_xcolo_live_primary_graph() {
   local vm="$1" operation="$2" plan="$3" entry target path format directory
   local -a records volumes=()
@@ -14192,7 +14230,11 @@ ftctl_xcolo_execute_block_cold_conversion() {
     primary_dtype="${rest%%|*}"
     secondary_dest="${rest#*|}"
     : "${primary_dtype}"
-    primary_size="$(ftctl_xcolo_disk_virtual_size_bytes "${primary_source}" 2>/dev/null || true)"
+    if [[ "${live}" == "yes" ]]; then
+      primary_size="$(ftctl_xcolo_live_source_size "${vm}" "${target}")" || return 1
+    else
+      primary_size="$(ftctl_xcolo_disk_virtual_size_bytes "${primary_source}" 2>/dev/null || true)"
+    fi
     ftctl_xcolo_seed_secondary_baseline_disk "${vm}" "${target}" "${primary_source}" "${primary_format}" "${secondary_dest}" "${primary_size}" || {
       ftctl_log_event "colo" "block_conversion.baseline_seed" "fail" "${vm}" "" \
         "target=${target} source=${primary_source} secondary_dest=${secondary_dest}"
@@ -14257,7 +14299,11 @@ ftctl_xcolo_execute_block_cold_conversion() {
       return 1
     fi
 
-    primary_size="$(ftctl_xcolo_disk_virtual_size_bytes "${primary_source}" 2>/dev/null || true)"
+    if [[ "${live}" == "yes" ]]; then
+      primary_size="$(ftctl_xcolo_live_source_size "${vm}" "${target}")" || return 1
+    else
+      primary_size="$(ftctl_xcolo_disk_virtual_size_bytes "${primary_source}" 2>/dev/null || true)"
+    fi
     secondary_size=""
     if [[ -n "${host}" ]]; then
       secondary_size="$(ftctl_xcolo_remote_disk_virtual_size_bytes "${host}" "${user}" "${secondary_dest}" 2>/dev/null || true)"

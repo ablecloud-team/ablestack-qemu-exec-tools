@@ -3477,6 +3477,33 @@ selftest_case_xcolo_baseline_seed_uses_primary_nbd_before_runtime_graph() (
     "compare failure remains attributable to the seeded disk"
 )
 
+selftest_case_xcolo_live_baseline_seeds_from_open_read_only_node() (
+  selftest_reset_env
+  selftest_info "live FT baseline exports the existing backing node read-only and closes its NBD listener"
+  local trace="${SELFTEST_ROOT}/live-seed-qmp.log"
+  FTCTL_PROFILE_PRIMARY_URI='qemu:///system'
+  ftctl_state_set source xcolo_live_reprotect=yes
+  ftctl_xcolo_primary_connect_host() { printf '%s\n' 10.0.0.1; }
+  ftctl_blockcopy_remote_target_host_user() {
+    printf -v "$1" '%s' 10.0.0.2
+    printf -v "$2" '%s' root
+  }
+  ftctl_xcolo_prepare_baseline_seed_source() { selftest_fail "reopened the active source outside QEMU"; }
+  ftctl_xcolo_stop_seed_nbd() { selftest_fail "used external NBD cleanup for a QMP export"; }
+  ftctl_xcolo_qmp_require_ok() { printf '%s\n' "$3" >>"${trace}"; }
+  ftctl_blockcopy_remote_exec() {
+    printf -v "$3" '%s' 'format=qcow2 virtual=4096 actual=4096'
+    printf -v "$4" '%s' ""
+    printf -v "$5" '%s' 0
+    [[ "$6" == *"verify_content=yes"* ]]
+  }
+  ftctl_xcolo_seed_secondary_baseline_disk source sda /source/root qcow2 /peer/root 4096
+  selftest_assert_file_contains "${trace}" '"execute":"nbd-server-start"'
+  selftest_assert_file_contains "${trace}" '"node-name":"ftctl-primary-parent-sda","writable":false'
+  selftest_assert_file_contains "${trace}" '"execute":"nbd-server-stop"'
+  selftest_assert_eq "$(ftctl_state_get source xcolo_disk_sda_baseline_seeded)" true "completed live seed"
+)
+
 selftest_case_xcolo_libvirt_qemu_identity_avoids_local_name_collision() (
   selftest_reset_env
   selftest_info "x-colo libvirt qemu identity returns values to same-named caller locals"
@@ -11714,6 +11741,7 @@ selftest_main() {
   selftest_case_xcolo_startup_disk_graph_allows_explicit_krbd_backend
   selftest_case_xcolo_startup_disk_graph_allows_explicit_librbd_backend
   selftest_case_xcolo_baseline_seed_uses_primary_nbd_before_runtime_graph
+  selftest_case_xcolo_live_baseline_seeds_from_open_read_only_node
   selftest_case_xcolo_libvirt_qemu_identity_avoids_local_name_collision
   selftest_case_xcolo_primary_parent_nbd_qemu_user_probe
   selftest_case_xcolo_baseline_seed_maps_cloud_managed_rbd
