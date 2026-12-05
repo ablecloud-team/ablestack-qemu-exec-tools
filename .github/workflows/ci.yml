@@ -24,6 +24,11 @@ jobs:
       - name: HANGCTL snapshot and action safety regression
         run: bash tests/hangctl_snapshot_protection_smoke.sh
 
+      - name: FTCTL live reprotection topology regression
+        env:
+          FTCTL_SELFTEST_CASES: selftest_case_xcolo_live_reprotection_topology_audit
+        run: bash bin/ablestack_vm_ftctl_selftest.sh
+
       - name: FTCTL release tombstone regression gate
         run: |
           tests/ftctl_dr_release_tombstone_smoke.sh

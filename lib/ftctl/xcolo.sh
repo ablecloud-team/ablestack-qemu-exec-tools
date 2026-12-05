@@ -5756,66 +5756,68 @@ ftctl_xcolo_require_topology_audit_ready() {
   local vm="${1-}"
   local secondary_vm="${2:-$vm}"
   local phase="${3:-pre_migrate}"
-  local primary_qom primary_qom_reason primary_cmd primary_cmd_reason
-  local secondary_cmd secondary_cmd_reason reason_text
+  local primary_qom primary_cmd="not_applicable" primary_check="cmdline" primary_ready=no
+  local secondary_cmd secondary_ready=no audit=failed reason reason_text
   local -a reasons=()
 
   ftctl_xcolo_collect_primary_filter_qom_state "${vm}" "on" || true
-  ftctl_xcolo_collect_primary_filter_cmdline_state "${vm}" || true
+  primary_qom="$(ftctl_state_get "${vm}" "xcolo_primary_filter_qom_ready" 2>/dev/null || true)"
+  if [[ "${primary_qom}" != "yes" ]]; then
+    reason="$(ftctl_state_get "${vm}" "xcolo_primary_filter_qom_reason" 2>/dev/null || true)"
+    reasons+=("primary_qom:${reason:-unknown}")
+  fi
+
+  if ftctl_xcolo_using_live_reprotection "${vm}"; then
+    # QMP replaces the channels in the existing process. Its launch ports are immutable.
+    primary_check="runtime_channels"
+    if ! ftctl_xcolo_validate_primary_channel_paths "${vm}"; then
+      reason="$(ftctl_state_get "${vm}" "last_error" 2>/dev/null || true)"
+      reasons+=("primary_channels:${reason:-unknown}")
+    fi
+  else
+    ftctl_xcolo_collect_primary_filter_cmdline_state "${vm}" || true
+    primary_cmd="$(ftctl_state_get "${vm}" "xcolo_primary_filter_cmdline_ready" 2>/dev/null || true)"
+    if [[ "${primary_cmd}" != "yes" ]]; then
+      reason="$(ftctl_state_get "${vm}" "xcolo_primary_filter_cmdline_reason" 2>/dev/null || true)"
+      reasons+=("primary_cmdline:${reason:-unknown}")
+    fi
+  fi
+  [[ "${#reasons[@]}" -ne 0 ]] || primary_ready=yes
+
   ftctl_xcolo_collect_secondary_filter_cmdline_state "${vm}" "${secondary_vm}" || true
   ftctl_xcolo_capture_qemu_log_tails "${vm}" "${secondary_vm}" || true
-
-  primary_qom="$(ftctl_state_get "${vm}" "xcolo_primary_filter_qom_ready" 2>/dev/null || true)"
-  primary_qom_reason="$(ftctl_state_get "${vm}" "xcolo_primary_filter_qom_reason" 2>/dev/null || true)"
-  primary_cmd="$(ftctl_state_get "${vm}" "xcolo_primary_filter_cmdline_ready" 2>/dev/null || true)"
-  primary_cmd_reason="$(ftctl_state_get "${vm}" "xcolo_primary_filter_cmdline_reason" 2>/dev/null || true)"
   secondary_cmd="$(ftctl_state_get "${vm}" "xcolo_secondary_filter_cmdline_ready" 2>/dev/null || true)"
-  secondary_cmd_reason="$(ftctl_state_get "${vm}" "xcolo_secondary_filter_cmdline_reason" 2>/dev/null || true)"
-
-  if [[ "${primary_qom}" != "yes" ]]; then
-    reasons+=("primary_qom:${primary_qom_reason:-unknown}")
+  if [[ "${secondary_cmd}" == "yes" ]]; then
+    secondary_ready=yes
+  else
+    reason="$(ftctl_state_get "${vm}" "xcolo_secondary_filter_cmdline_reason" 2>/dev/null || true)"
+    reasons+=("secondary_cmdline:${reason:-unknown}")
   fi
-  if [[ "${primary_cmd}" != "yes" ]]; then
-    reasons+=("primary_cmdline:${primary_cmd_reason:-unknown}")
-  fi
-  if [[ "${secondary_cmd}" != "yes" ]]; then
-    reasons+=("secondary_cmdline:${secondary_cmd_reason:-unknown}")
-  fi
-
+  [[ "${#reasons[@]}" -ne 0 ]] || audit=ok
   reason_text="$(IFS=,; printf '%s' "${reasons[*]}")"
-  if [[ "${#reasons[@]}" -eq 0 ]]; then
-    ftctl_state_set "${vm}" \
-      "xcolo_topology_audit=ok" \
-      "xcolo_topology_audit_phase=${phase}" \
-      "xcolo_topology_audit_reason=" \
-      "xcolo_topology_primary_ready=yes" \
-      "xcolo_topology_secondary_ready=yes" \
-      "xcolo_qemu_doc_topology=ok" \
-      "xcolo_qemu_doc_topology_phase=${phase}" \
-      "xcolo_qemu_doc_topology_reason=" \
-      "xcolo_qemu_doc_primary_qom_ready=${primary_qom}" \
-      "xcolo_qemu_doc_primary_cmdline_ready=${primary_cmd}" \
-      "xcolo_qemu_doc_secondary_cmdline_ready=${secondary_cmd}"
-    ftctl_log_event "colo" "xcolo.topology_audit" "ok" "${vm}" "" \
-      "phase=${phase} primary_qom=${primary_qom} primary_cmdline=${primary_cmd} secondary_cmdline=${secondary_cmd}"
-    return 0
-  fi
 
   ftctl_state_set "${vm}" \
-    "xcolo_topology_audit=failed" \
+    "xcolo_topology_audit=${audit}" \
     "xcolo_topology_audit_phase=${phase}" \
     "xcolo_topology_audit_reason=${reason_text}" \
-    "xcolo_topology_primary_ready=$([[ "${primary_qom}" == "yes" && "${primary_cmd}" == "yes" ]] && printf yes || printf no)" \
-    "xcolo_topology_secondary_ready=$([[ "${secondary_cmd}" == "yes" ]] && printf yes || printf no)" \
-    "xcolo_qemu_doc_topology=failed" \
+    "xcolo_topology_primary_ready=${primary_ready}" \
+    "xcolo_topology_secondary_ready=${secondary_ready}" \
+    "xcolo_qemu_doc_topology=${audit}" \
     "xcolo_qemu_doc_topology_phase=${phase}" \
     "xcolo_qemu_doc_topology_reason=${reason_text}" \
     "xcolo_qemu_doc_primary_qom_ready=${primary_qom}" \
     "xcolo_qemu_doc_primary_cmdline_ready=${primary_cmd}" \
-    "xcolo_qemu_doc_secondary_cmdline_ready=${secondary_cmd}" \
-    "last_error=xcolo_qemu_doc_topology_mismatch"
+    "xcolo_qemu_doc_secondary_cmdline_ready=${secondary_cmd}"
+
+  if [[ "${audit}" == "ok" ]]; then
+    ftctl_log_event "colo" "xcolo.topology_audit" "ok" "${vm}" "" \
+      "phase=${phase} primary_check=${primary_check} primary_qom=${primary_qom} primary_cmdline=${primary_cmd} secondary_cmdline=${secondary_cmd}"
+    return 0
+  fi
+
+  ftctl_state_set "${vm}" "last_error=xcolo_qemu_doc_topology_mismatch"
   ftctl_log_event "colo" "xcolo.topology_audit" "fail" "${vm}" "" \
-    "phase=${phase} reason=${reason_text}"
+    "phase=${phase} primary_check=${primary_check} reason=${reason_text}"
   return 1
 }
 
