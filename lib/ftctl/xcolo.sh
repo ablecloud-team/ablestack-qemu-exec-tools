@@ -5663,6 +5663,11 @@ ftctl_xcolo_require_primary_filter_cmdline_ready() {
   local phase="${2:-pre_migrate}"
   local reason_text
 
+  if ftctl_xcolo_using_live_reprotection "${vm}"; then
+    ftctl_xcolo_require_primary_filter_qom_ready "${vm}" "${phase}" "on"
+    return $?
+  fi
+
   if ftctl_xcolo_collect_primary_filter_cmdline_state "${vm}"; then
     ftctl_log_event "colo" "primary.filter_cmdline_topology" "ok" "${vm}" "" \
       "phase=${phase} expected_netdev=$(ftctl_state_get "${vm}" "xcolo_primary_filter_cmdline_expected_netdev" 2>/dev/null || true)"
@@ -6625,6 +6630,10 @@ ftctl_xcolo_validate_pair_runtime() {
 ftctl_xcolo_recover_runtime_convergence_failure() {
   local vm="${1-}"
   local reason="${2:-xcolo_runtime_convergence_failed}"
+  if ftctl_xcolo_using_live_reprotection "${vm}"; then
+    ftctl_xcolo_recover_live_reprotection "${vm}" "${reason}"
+    return $?
+  fi
   local out err rc
 
   if [[ "${FTCTL_DRY_RUN}" == "1" ]]; then
@@ -10512,6 +10521,12 @@ ftctl_xcolo_attach_primary_net_filters() {
   ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" \
     '{"execute":"stop"}' "colo" "primary.stop_before_filter_attach" || return 1
 
+  if ftctl_xcolo_using_live_reprotection "${vm}"; then
+    ftctl_xcolo_validate_primary_channel_paths "${vm}" &&
+      ftctl_xcolo_require_primary_filter_qom_ready "${vm}" "live_reprotect" "on"
+    return $?
+  fi
+
   if ftctl_xcolo_domain_xml_has_runtime_markers "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" primary; then
     ftctl_xcolo_validate_primary_channel_paths "${vm}" || return 1
     ftctl_xcolo_require_primary_filter_cmdline_ready "${vm}" "pre_migrate_xml_runtime" || return 1
@@ -13174,6 +13189,10 @@ ftctl_xcolo_force_primary_restore_from_backup() {
 ftctl_xcolo_rollback_block_primary_create_failure() {
   local vm="${1-}"
   local reason="${2-xcolo_block_primary_create_failed}"
+  if ftctl_xcolo_using_live_reprotection "${vm}"; then
+    ftctl_xcolo_recover_live_reprotection "${vm}" "${reason}"
+    return $?
+  fi
   local rollback_stage="rollback_after_primary_create_failed"
   local restore_cmd="ftctl_xcolo_force_primary_restore_from_backup"
 
@@ -13235,6 +13254,10 @@ ftctl_xcolo_rollback_block_primary_create_failure() {
 ftctl_xcolo_rollback_startup_gate_failure() {
   local vm="${1-}"
   local reason="${2-xcolo_startup_gate_failed}"
+  if ftctl_xcolo_using_live_reprotection "${vm}"; then
+    ftctl_xcolo_recover_live_reprotection "${vm}" "${reason}"
+    return $?
+  fi
   local secondary_vm_name out err rc
 
   if [[ "${FTCTL_DRY_RUN}" == "1" ]]; then
@@ -14030,6 +14053,65 @@ EOF
   [[ "${unmap_failed}" == "0" ]]
 }
 
+ftctl_xcolo_using_live_reprotection() {
+  [[ "$(ftctl_state_get "$1" xcolo_live_reprotect 2>/dev/null || true)" == "yes" ]]
+}
+
+ftctl_xcolo_live_primary_graph() {
+  local vm="$1" operation="$2" plan="$3" entry target path format directory
+  local -a records volumes=()
+  directory="$(ftctl_xcolo_block_runtime_dir "${vm}")" || return 1
+  if [[ "${operation}" == "attach" ]]; then
+    ftctl_ensure_dir "${directory}" "0755" || return 1
+  fi
+  IFS=';' read -r -a records <<< "${plan}"
+  for entry in "${records[@]}"; do
+    IFS='|' read -r target path format _ <<< "${entry}"
+    volumes+=(--volume "${target}|${path}|${format}")
+  done
+  python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_live.py" "${operation}" "${vm}" \
+    "$(ftctl_state_cloud_ft_released_definition "${vm}")" "$(ftctl_inventory_xml_backup_path "${vm}")/primary.xml" \
+    --runtime "${directory}" --nbd-prefix "${FTCTL_PROFILE_XCOLO_NBD_NODE:-nbd0}" "${volumes[@]}"
+}
+
+ftctl_xcolo_retire_unstarted_live_peer() {
+  local vm="$1" definition
+  definition="$(ftctl_state_get "${vm}" standby_xml_generated)" || return 1
+  python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_live.py" retire-peer "${vm}" \
+    "$(ftctl_state_cloud_ft_released_definition "${vm}")" "${definition}" \
+    --peer-uri "${FTCTL_PROFILE_SECONDARY_URI}" --peer-definition "${definition}"
+}
+
+ftctl_xcolo_recover_live_reprotection() {
+  local vm="$1" reason="$2" plan
+  if [[ "$(ftctl_state_get "${vm}" xcolo_live_primary_attached 2>/dev/null || true)" == "yes" ]]; then
+    plan="$(ftctl_state_get "${vm}" xcolo_disk_plan)" || return 1
+    # Only resume this exact primary if its attached graph still covers every Cloud disk.
+    if ! ftctl_xcolo_live_primary_graph "${vm}" resume "${plan}"; then
+      reason="${reason}:live_primary_graph_unconfirmed"
+    elif ftctl_xcolo_retire_unstarted_live_peer "${vm}" && ftctl_state_release_cloud_ft_runtime "${vm}"; then
+      ftctl_state_set "${vm}" "xcolo_live_primary_attached=no" "standby_state=stopped"
+    else
+      reason="${reason}:live_cleanup_required"
+    fi
+  fi
+  ftctl_state_set "${vm}" "conversion_stage=live_reprotection_failed" "conversion_state=error" \
+    "protection_state=error" "transport_state=failed" "active_side=primary" \
+    "xcolo_last_runtime_error=${reason}" "last_error=${reason}"
+  ftctl_log_event colo xcolo.live_reprotect fail "${vm}" "" "reason=${reason}"
+}
+
+ftctl_xcolo_start_live_reprotection_peer() {
+  local vm="$1" attempt
+  ftctl_xcolo_primary_net_filters_qmp_rebuild "${vm}" live_reprotect || return 1
+  ftctl_standby_activate "${vm}" || return 1
+  for ((attempt=0; attempt<20; attempt++)); do
+    ftctl_xcolo_validate_primary_channel_paths "${vm}" && return 0
+    sleep 1
+  done
+  return 1
+}
+
 ftctl_xcolo_execute_block_cold_conversion() {
   local vm="${1-}"
   local primary_generated_xml standby_generated_xml primary_source secondary_dest
@@ -14038,7 +14120,7 @@ ftctl_xcolo_execute_block_cold_conversion() {
   local secondary_vm primary_size secondary_size host user out err rc primary_create_handle
   local disk_plan entry rest target primary_format primary_dtype suffix seed_error runtime_prepare_error
   local secondary_runtime_source secondary_baseline_format disk_runtime startup_error
-  local bootstrap_attempt bootstrap_max bootstrap_error bootstrap_success
+  local bootstrap_attempt bootstrap_max bootstrap_error bootstrap_success live=no
   local -a disk_entries=()
 
   primary_generated_xml="$(ftctl_state_get "${vm}" "primary_xml_generated" 2>/dev/null || true)"
@@ -14054,25 +14136,34 @@ ftctl_xcolo_execute_block_cold_conversion() {
   ftctl_log_event "colo" "block_conversion.start" "ok" "${vm}" "" \
     "primary_generated=${primary_generated_xml} standby_generated=${standby_generated_xml}"
 
-  ftctl_xcolo_begin_primary_krbd_shutdown_guard "${vm}" "${primary_generated_xml}" "before_primary_shutdown" || {
-    local guard_error
-    guard_error="$(ftctl_state_get "${vm}" "last_error" 2>/dev/null || true)"
-    [[ -n "${guard_error}" ]] || guard_error="xcolo_primary_krbd_guard_prepare_failed"
-    ftctl_state_set "${vm}" "last_error=${guard_error}"
-    return 1
-  }
+  if ftctl_xcolo_using_live_reprotection "${vm}"; then
+    live=yes
+    if ! ftctl_xcolo_live_primary_graph "${vm}" attach "${disk_plan}"; then
+      ftctl_state_set "${vm}" "last_error=xcolo_live_primary_graph_attach_failed"
+      return 1
+    fi
+    ftctl_state_set "${vm}" "xcolo_live_primary_attached=yes" "conversion_stage=live_primary_paused"
+  else
+    ftctl_xcolo_begin_primary_krbd_shutdown_guard "${vm}" "${primary_generated_xml}" "before_primary_shutdown" || {
+      local guard_error
+      guard_error="$(ftctl_state_get "${vm}" "last_error" 2>/dev/null || true)"
+      [[ -n "${guard_error}" ]] || guard_error="xcolo_primary_krbd_guard_prepare_failed"
+      ftctl_state_set "${vm}" "last_error=${guard_error}"
+      return 1
+    }
 
-  ftctl_xcolo_shutdown_primary_for_conversion "${vm}" || {
-    ftctl_log_event "colo" "block_conversion.primary_stop" "fail" "${vm}" "" \
-      "reason=shutdown_failed"
-    ftctl_state_set "${vm}" "last_error=xcolo_block_shutdown_failed"
-    ftctl_xcolo_end_primary_krbd_shutdown_guard "${vm}" "primary_shutdown_failed" || true
-    return 1
-  }
+    ftctl_xcolo_shutdown_primary_for_conversion "${vm}" || {
+      ftctl_log_event "colo" "block_conversion.primary_stop" "fail" "${vm}" "" \
+        "reason=shutdown_failed"
+      ftctl_state_set "${vm}" "last_error=xcolo_block_shutdown_failed"
+      ftctl_xcolo_end_primary_krbd_shutdown_guard "${vm}" "primary_shutdown_failed" || true
+      return 1
+    }
 
-  ftctl_state_set "${vm}" "conversion_stage=primary_stopped"
-  ftctl_log_event "colo" "block_conversion.primary_stop" "ok" "${vm}" "" ""
-  ftctl_xcolo_wait_primary_shutdown_hook_settle "${vm}" || true
+    ftctl_state_set "${vm}" "conversion_stage=primary_stopped"
+    ftctl_log_event "colo" "block_conversion.primary_stop" "ok" "${vm}" "" ""
+    ftctl_xcolo_wait_primary_shutdown_hook_settle "${vm}" || true
+  fi
 
   ftctl_xcolo_verify_stable_rbd_contract "${vm}" "${disk_plan}" "after_primary_stop" || {
     local rbd_error
@@ -14182,12 +14273,16 @@ ftctl_xcolo_execute_block_cold_conversion() {
       secondary_size="${primary_size}"
     fi
 
-    primary_overlay="$(ftctl_xcolo_prepare_primary_overlay "${vm}" "${target}" "${primary_size}")" || {
-      ftctl_log_event "colo" "block_conversion.primary_overlay" "fail" "${vm}" "" "target=${target}"
-      ftctl_state_set "${vm}" "last_error=xcolo_block_primary_overlay_prepare_failed"
-      ftctl_xcolo_rollback_block_primary_create_failure "${vm}" "xcolo_block_primary_overlay_prepare_failed" || true
-      return 1
-    }
+    if [[ "${live}" == "yes" ]]; then
+      primary_overlay="$(ftctl_xcolo_primary_active_overlay_path "${vm}" "${target}")"
+    else
+      primary_overlay="$(ftctl_xcolo_prepare_primary_overlay "${vm}" "${target}" "${primary_size}")" || {
+        ftctl_log_event "colo" "block_conversion.primary_overlay" "fail" "${vm}" "" "target=${target}"
+        ftctl_state_set "${vm}" "last_error=xcolo_block_primary_overlay_prepare_failed"
+        ftctl_xcolo_rollback_block_primary_create_failure "${vm}" "xcolo_block_primary_overlay_prepare_failed" || true
+        return 1
+      }
+    fi
     secondary_pair="$(ftctl_xcolo_prepare_secondary_overlays "${vm}" "${target}" "${secondary_size}")" || {
       ftctl_log_event "colo" "block_conversion.secondary_overlay" "fail" "${vm}" "" "target=${target}"
       ftctl_state_set "${vm}" "last_error=xcolo_block_secondary_overlay_prepare_failed"
@@ -14268,20 +14363,22 @@ ftctl_xcolo_execute_block_cold_conversion() {
   ftctl_state_set "${vm}" "conversion_stage=startup_disk_graph_ready"
 
   ftctl_state_set "${vm}" "conversion_stage=primary_rbd_runtime_ownership_preparing"
-  ftctl_xcolo_release_primary_krbd_maps_for_librbd "${vm}" "${disk_plan}" "before_primary_create" || {
-    local rbd_owner_error
-    rbd_owner_error="$(ftctl_state_get "${vm}" "last_error" 2>/dev/null || true)"
-    [[ -n "${rbd_owner_error}" ]] || rbd_owner_error="xcolo_primary_rbd_runtime_owner_conflict"
-    ftctl_xcolo_rollback_startup_gate_failure "${vm}" "${rbd_owner_error}" || true
-    ftctl_state_set "${vm}" \
-      "conversion_stage=primary_rbd_runtime_ownership_failed" \
-      "conversion_state=error" \
-      "protection_state=error" \
-      "transport_state=failed" \
-      "xcolo_last_runtime_error=${rbd_owner_error}" \
-      "last_error=${rbd_owner_error}"
-    return 1
-  }
+  if [[ "${live}" != "yes" ]]; then
+    ftctl_xcolo_release_primary_krbd_maps_for_librbd "${vm}" "${disk_plan}" "before_primary_create" || {
+      local rbd_owner_error
+      rbd_owner_error="$(ftctl_state_get "${vm}" "last_error" 2>/dev/null || true)"
+      [[ -n "${rbd_owner_error}" ]] || rbd_owner_error="xcolo_primary_rbd_runtime_owner_conflict"
+      ftctl_xcolo_rollback_startup_gate_failure "${vm}" "${rbd_owner_error}" || true
+      ftctl_state_set "${vm}" \
+        "conversion_stage=primary_rbd_runtime_ownership_failed" \
+        "conversion_state=error" \
+        "protection_state=error" \
+        "transport_state=failed" \
+        "xcolo_last_runtime_error=${rbd_owner_error}" \
+        "last_error=${rbd_owner_error}"
+      return 1
+    }
+  fi
   ftctl_xcolo_capture_primary_rbd_owner_evidence "${vm}" "${disk_plan}" "before_primary_create" || true
   ftctl_state_set "${vm}" "conversion_stage=primary_rbd_runtime_ownership_ready"
 
@@ -14299,120 +14396,130 @@ ftctl_xcolo_execute_block_cold_conversion() {
     return 1
   }
 
-  bootstrap_max="$(ftctl_xcolo_bootstrap_generation_attempts)"
-  bootstrap_success="0"
-  bootstrap_error=""
-  for ((bootstrap_attempt=1; bootstrap_attempt<=bootstrap_max; bootstrap_attempt++)); do
-    primary_create_handle=""
-    ftctl_state_set "${vm}" \
-      "xcolo_bootstrap_generation=${bootstrap_attempt}" \
-      "xcolo_bootstrap_generation_max=${bootstrap_max}" \
-      "conversion_stage=primary_create_generation_${bootstrap_attempt}"
-    ftctl_log_event "colo" "bootstrap_generation.start" "ok" "${vm}" "" \
-      "generation=${bootstrap_attempt}/${bootstrap_max} primary=${primary_generated_xml} secondary=${standby_generated_xml}"
+  if [[ "${live}" == "yes" ]]; then
+    if ! ftctl_xcolo_start_live_reprotection_peer "${vm}"; then
+      ftctl_state_set "${vm}" "last_error=xcolo_live_peer_attach_failed"
+      return 1
+    fi
+    ftctl_state_set "${vm}" "conversion_stage=primary_vhost_guard_passed"
+    ftctl_xcolo_require_primary_netdev_vhost_off "${vm}" || return 1
+  else
+    bootstrap_max="$(ftctl_xcolo_bootstrap_generation_attempts)"
+    bootstrap_success="0"
+    bootstrap_error=""
+    for ((bootstrap_attempt=1; bootstrap_attempt<=bootstrap_max; bootstrap_attempt++)); do
+      primary_create_handle=""
+      ftctl_state_set "${vm}" \
+        "xcolo_bootstrap_generation=${bootstrap_attempt}" \
+        "xcolo_bootstrap_generation_max=${bootstrap_max}" \
+        "conversion_stage=primary_create_generation_${bootstrap_attempt}"
+      ftctl_log_event "colo" "bootstrap_generation.start" "ok" "${vm}" "" \
+        "generation=${bootstrap_attempt}/${bootstrap_max} primary=${primary_generated_xml} secondary=${standby_generated_xml}"
 
-    ftctl_log_event "colo" "block_conversion.primary_create" "ok" "${vm}" "" \
-      "path=${primary_generated_xml} generation=${bootstrap_attempt}"
-    if ! ftctl_xcolo_start_primary_generated_async "${vm}" "${primary_generated_xml}" primary_create_handle; then
-      bootstrap_error="xcolo_block_primary_create_failed"
-      ftctl_log_event "colo" "block_conversion.primary_create" "fail" "${vm}" "" \
+      ftctl_log_event "colo" "block_conversion.primary_create" "ok" "${vm}" "" \
         "path=${primary_generated_xml} generation=${bootstrap_attempt}"
-      ftctl_state_set "${vm}" "last_error=${bootstrap_error}"
-    else
-      ftctl_state_set "${vm}" "conversion_stage=primary_create_started"
-      if ! ftctl_xcolo_wait_primary_generated_listeners "${vm}" "${primary_create_handle}"; then
-        bootstrap_error="$(ftctl_state_get "${vm}" "last_error" 2>/dev/null || true)"
-        [[ -n "${bootstrap_error}" ]] || bootstrap_error="xcolo_block_primary_listener_wait_failed"
+      if ! ftctl_xcolo_start_primary_generated_async "${vm}" "${primary_generated_xml}" primary_create_handle; then
+        bootstrap_error="xcolo_block_primary_create_failed"
         ftctl_log_event "colo" "block_conversion.primary_create" "fail" "${vm}" "" \
-          "path=${primary_generated_xml} reason=${bootstrap_error} generation=${bootstrap_attempt}"
+          "path=${primary_generated_xml} generation=${bootstrap_attempt}"
         ftctl_state_set "${vm}" "last_error=${bootstrap_error}"
       else
-        ftctl_state_set "${vm}" "conversion_stage=primary_listening"
-        if ! ftctl_xcolo_verify_stable_rbd_contract "${vm}" "${disk_plan}" "before_secondary_create"; then
+        ftctl_state_set "${vm}" "conversion_stage=primary_create_started"
+        if ! ftctl_xcolo_wait_primary_generated_listeners "${vm}" "${primary_create_handle}"; then
           bootstrap_error="$(ftctl_state_get "${vm}" "last_error" 2>/dev/null || true)"
-          [[ -n "${bootstrap_error}" ]] || bootstrap_error="xcolo_rbd_startup_backend_unavailable"
+          [[ -n "${bootstrap_error}" ]] || bootstrap_error="xcolo_block_primary_listener_wait_failed"
+          ftctl_log_event "colo" "block_conversion.primary_create" "fail" "${vm}" "" \
+            "path=${primary_generated_xml} reason=${bootstrap_error} generation=${bootstrap_attempt}"
           ftctl_state_set "${vm}" "last_error=${bootstrap_error}"
         else
-          ftctl_log_event "colo" "block_conversion.secondary_create" "ok" "${vm}" "" \
-            "path=${standby_generated_xml} generation=${bootstrap_attempt}"
-          if ! ftctl_standby_activate "${vm}"; then
-            bootstrap_error="xcolo_block_secondary_create_failed"
-            ftctl_log_event "colo" "block_conversion.secondary_create" "fail" "${vm}" "" \
-              "path=${standby_generated_xml} generation=${bootstrap_attempt}"
+          ftctl_state_set "${vm}" "conversion_stage=primary_listening"
+          if ! ftctl_xcolo_verify_stable_rbd_contract "${vm}" "${disk_plan}" "before_secondary_create"; then
+            bootstrap_error="$(ftctl_state_get "${vm}" "last_error" 2>/dev/null || true)"
+            [[ -n "${bootstrap_error}" ]] || bootstrap_error="xcolo_rbd_startup_backend_unavailable"
             ftctl_state_set "${vm}" "last_error=${bootstrap_error}"
           else
-            ftctl_state_set "${vm}" "conversion_stage=secondary_created"
             ftctl_log_event "colo" "block_conversion.secondary_create" "ok" "${vm}" "" \
-              "vm=${secondary_vm} generation=${bootstrap_attempt}"
-            if ftctl_xcolo_wait_primary_peer_connections "${vm}" "${primary_create_handle}"; then
-              bootstrap_success="1"
-              bootstrap_error=""
-              break
+              "path=${standby_generated_xml} generation=${bootstrap_attempt}"
+            if ! ftctl_standby_activate "${vm}"; then
+              bootstrap_error="xcolo_block_secondary_create_failed"
+              ftctl_log_event "colo" "block_conversion.secondary_create" "fail" "${vm}" "" \
+                "path=${standby_generated_xml} generation=${bootstrap_attempt}"
+              ftctl_state_set "${vm}" "last_error=${bootstrap_error}"
+            else
+              ftctl_state_set "${vm}" "conversion_stage=secondary_created"
+              ftctl_log_event "colo" "block_conversion.secondary_create" "ok" "${vm}" "" \
+                "vm=${secondary_vm} generation=${bootstrap_attempt}"
+              if ftctl_xcolo_wait_primary_peer_connections "${vm}" "${primary_create_handle}"; then
+                bootstrap_success="1"
+                bootstrap_error=""
+                break
+              fi
+              bootstrap_error="$(ftctl_state_get "${vm}" "last_error" 2>/dev/null || true)"
+              [[ -n "${bootstrap_error}" ]] || bootstrap_error="xcolo_channel_attach_timeout"
+              ftctl_log_event "colo" "block_conversion.channel_attach" "fail" "${vm}" "" \
+                "primary=${vm} secondary=${secondary_vm} reason=${bootstrap_error} generation=${bootstrap_attempt} classified=$(ftctl_state_get "${vm}" "xcolo_channel_attach_failure_reason" 2>/dev/null || true)"
             fi
-            bootstrap_error="$(ftctl_state_get "${vm}" "last_error" 2>/dev/null || true)"
-            [[ -n "${bootstrap_error}" ]] || bootstrap_error="xcolo_channel_attach_timeout"
-            ftctl_log_event "colo" "block_conversion.channel_attach" "fail" "${vm}" "" \
-              "primary=${vm} secondary=${secondary_vm} reason=${bootstrap_error} generation=${bootstrap_attempt} classified=$(ftctl_state_get "${vm}" "xcolo_channel_attach_failure_reason" 2>/dev/null || true)"
           fi
         fi
       fi
-    fi
 
-    ftctl_state_set "${vm}" \
-      "xcolo_bootstrap_generation_last_error=${bootstrap_error}" \
-      "conversion_stage=bootstrap_generation_failed"
-    if (( bootstrap_attempt < bootstrap_max )); then
-      ftctl_xcolo_teardown_bootstrap_generation "${vm}" "${primary_create_handle}" "${secondary_vm}" "${bootstrap_error}" "${bootstrap_attempt}" || true
-      ftctl_log_event "colo" "bootstrap_generation.retry" "warn" "${vm}" "" \
-        "failed_generation=${bootstrap_attempt} next_generation=$((bootstrap_attempt + 1)) reason=${bootstrap_error}"
-      continue
-    fi
+      ftctl_state_set "${vm}" \
+        "xcolo_bootstrap_generation_last_error=${bootstrap_error}" \
+        "conversion_stage=bootstrap_generation_failed"
+      if (( bootstrap_attempt < bootstrap_max )); then
+        ftctl_xcolo_teardown_bootstrap_generation "${vm}" "${primary_create_handle}" "${secondary_vm}" "${bootstrap_error}" "${bootstrap_attempt}" || true
+        ftctl_log_event "colo" "bootstrap_generation.retry" "warn" "${vm}" "" \
+          "failed_generation=${bootstrap_attempt} next_generation=$((bootstrap_attempt + 1)) reason=${bootstrap_error}"
+        continue
+      fi
 
-    ftctl_xcolo_abort_primary_generated_async "${vm}" "${primary_create_handle}" || true
-    ftctl_state_set "${vm}" \
-      "conversion_stage=channel_attach_failed" \
-      "conversion_state=error" \
-      "protection_state=error" \
-      "transport_state=failed" \
-      "last_error=${bootstrap_error}"
-    ftctl_xcolo_rollback_block_primary_create_failure "${vm}" "${bootstrap_error}" || true
-    return 1
-  done
+      ftctl_xcolo_abort_primary_generated_async "${vm}" "${primary_create_handle}" || true
+      ftctl_state_set "${vm}" \
+        "conversion_stage=channel_attach_failed" \
+        "conversion_state=error" \
+        "protection_state=error" \
+        "transport_state=failed" \
+        "last_error=${bootstrap_error}"
+      ftctl_xcolo_rollback_block_primary_create_failure "${vm}" "${bootstrap_error}" || true
+      return 1
+    done
 
-  [[ "${bootstrap_success}" == "1" ]] || {
-    bootstrap_error="${bootstrap_error:-xcolo_bootstrap_generation_failed}"
-    ftctl_state_set "${vm}" "last_error=${bootstrap_error}"
-    ftctl_xcolo_rollback_block_primary_create_failure "${vm}" "${bootstrap_error}" || true
-    return 1
-  }
-  ftctl_state_set "${vm}" "conversion_stage=channels_attached"
-  ftctl_xcolo_assert_no_premigrate_filter_mirror_send "${vm}" "after_channel_attach" || {
-    ftctl_xcolo_abort_primary_generated_async "${vm}" "${primary_create_handle}"
-    ftctl_xcolo_rollback_block_primary_create_failure "${vm}" "xcolo_filter_mirror_send_before_migrate" || true
-    return 1
-  }
+    [[ "${bootstrap_success}" == "1" ]] || {
+      bootstrap_error="${bootstrap_error:-xcolo_bootstrap_generation_failed}"
+      ftctl_state_set "${vm}" "last_error=${bootstrap_error}"
+      ftctl_xcolo_rollback_block_primary_create_failure "${vm}" "${bootstrap_error}" || true
+      return 1
+    }
+    ftctl_state_set "${vm}" "conversion_stage=channels_attached"
+    ftctl_xcolo_assert_no_premigrate_filter_mirror_send "${vm}" "after_channel_attach" || {
+      ftctl_xcolo_abort_primary_generated_async "${vm}" "${primary_create_handle}"
+      ftctl_xcolo_rollback_block_primary_create_failure "${vm}" "xcolo_filter_mirror_send_before_migrate" || true
+      return 1
+    }
 
-  ftctl_xcolo_finish_primary_generated_async "${vm}" "${primary_generated_xml}" "${primary_create_handle}" || {
-    ftctl_log_event "colo" "block_conversion.primary_create" "fail" "${vm}" "" \
-      "path=${primary_generated_xml}"
-    ftctl_state_set "${vm}" "last_error=xcolo_block_primary_create_failed"
-    ftctl_xcolo_rollback_block_primary_create_failure "${vm}" "xcolo_block_primary_create_failed" || true
-    return 1
-  }
-  ftctl_state_set "${vm}" "conversion_stage=primary_created"
-  ftctl_log_event "colo" "block_conversion.primary_create" "ok" "${vm}" "" ""
-  ftctl_xcolo_end_primary_krbd_shutdown_guard "${vm}" "primary_generated_created" || true
-  ftctl_xcolo_assert_no_premigrate_filter_mirror_send "${vm}" "after_primary_create" || {
-    ftctl_xcolo_rollback_block_primary_create_failure "${vm}" "xcolo_filter_mirror_send_before_migrate" || true
-    return 1
-  }
+    ftctl_xcolo_finish_primary_generated_async "${vm}" "${primary_generated_xml}" "${primary_create_handle}" || {
+      ftctl_log_event "colo" "block_conversion.primary_create" "fail" "${vm}" "" \
+        "path=${primary_generated_xml}"
+      ftctl_state_set "${vm}" "last_error=xcolo_block_primary_create_failed"
+      ftctl_xcolo_rollback_block_primary_create_failure "${vm}" "xcolo_block_primary_create_failed" || true
+      return 1
+    }
+    ftctl_state_set "${vm}" "conversion_stage=primary_created"
+    ftctl_log_event "colo" "block_conversion.primary_create" "ok" "${vm}" "" ""
+    ftctl_xcolo_end_primary_krbd_shutdown_guard "${vm}" "primary_generated_created" || true
+    ftctl_xcolo_assert_no_premigrate_filter_mirror_send "${vm}" "after_primary_create" || {
+      ftctl_xcolo_rollback_block_primary_create_failure "${vm}" "xcolo_filter_mirror_send_before_migrate" || true
+      return 1
+    }
 
-  ftctl_xcolo_require_primary_netdev_vhost_off "${vm}" || {
-    ftctl_xcolo_abort_primary_generated_async "${vm}" "${primary_create_handle}"
-    ftctl_xcolo_rollback_block_primary_create_failure "${vm}" "$(ftctl_state_get "${vm}" "last_error" 2>/dev/null || printf '%s' primary_netdev_vhost_enabled)" || true
-    return 1
-  }
-  ftctl_state_set "${vm}" "conversion_stage=primary_vhost_guard_passed"
+    ftctl_xcolo_require_primary_netdev_vhost_off "${vm}" || {
+      ftctl_xcolo_abort_primary_generated_async "${vm}" "${primary_create_handle}"
+      ftctl_xcolo_rollback_block_primary_create_failure "${vm}" "$(ftctl_state_get "${vm}" "last_error" 2>/dev/null || printf '%s' primary_netdev_vhost_enabled)" || true
+      return 1
+    }
+    ftctl_state_set "${vm}" "conversion_stage=primary_vhost_guard_passed"
+
+  fi
 
   ftctl_xcolo_collect_secondary_block_graph_state "${vm}" "${secondary_vm}" "${disk_plan}" || {
     ftctl_state_set "${vm}" \
@@ -14759,7 +14866,9 @@ ftctl_xcolo_plan_protect_block_cold_conversion() {
   local primary_qemu_args secondary_qemu_args
   local primary_netdev_id secondary_netdev_id
   local xcolo_disk_plan primary_disk_map primary_disk_metadata
-  local conversion_policy
+  local conversion_policy live="${2:-no}"
+
+  ftctl_state_set "${vm}" "xcolo_live_reprotect=${live}" "xcolo_live_primary_attached=no"
 
   ftctl_xcolo_detect_cold_conversion_ft "${vm}" disk_kind primary_target primary_source primary_format || return 1
   current_node=""
@@ -14780,7 +14889,13 @@ ftctl_xcolo_plan_protect_block_cold_conversion() {
   primary_disk_map=""
   primary_disk_metadata=""
 
-  if [[ -z "${primary_xml_backup}" || -z "${standby_xml_seed}" || ! -f "${primary_xml_backup}" || ! -f "${standby_xml_seed}" ]]; then
+  if [[ "${live}" == "yes" ]]; then
+    primary_xml_backup="$(ftctl_inventory_xml_backup_path "${vm}")/primary.xml"
+    standby_xml_seed="$(ftctl_inventory_xml_backup_path "${vm}")/standby.xml"
+    cp -f -- "${primary_xml_backup}" "${standby_xml_seed}" || return 1
+    persistence=no
+    ftctl_state_set "${vm}" "primary_xml_backup=${primary_xml_backup}" "standby_xml_seed=${standby_xml_seed}" "primary_persistence=${persistence}"
+  elif [[ -z "${primary_xml_backup}" || -z "${standby_xml_seed}" || ! -f "${primary_xml_backup}" || ! -f "${standby_xml_seed}" ]]; then
     ftctl_inventory_backup_domain_xml "${vm}" xml_bundle_dir primary_xml_backup standby_xml_seed persistence || {
       ftctl_state_set "${vm}" \
         "protection_state=error" \
@@ -14860,7 +14975,8 @@ ftctl_xcolo_plan_protect_block_cold_conversion() {
     standby_generated_xml="$(ftctl_state_get "${vm}" "standby_xml_generated" 2>/dev/null || true)"
   fi
 
-  ftctl_xcolo_collect_primary_disk_binding "${vm}" "${primary_source}" current_node current_qdev || {
+  if [[ "${live}" != "yes" ]]; then
+    ftctl_xcolo_collect_primary_disk_binding "${vm}" "${primary_source}" current_node current_qdev || {
     ftctl_log_event "colo" "primary.block_binding" "fail" "${vm}" "" \
       "source=${primary_source}"
     ftctl_state_set "${vm}" \
@@ -14868,7 +14984,9 @@ ftctl_xcolo_plan_protect_block_cold_conversion() {
       "transport_state=planned" \
       "last_error=xcolo_block_binding_not_found"
     return 1
-  }
+    }
+
+  fi
 
   conversion_policy="block-backed-cold-restart"
   if [[ "${disk_kind}" == "file" ]]; then
@@ -14943,9 +15061,24 @@ ftctl_xcolo_plan_protect_block_cold_conversion() {
 ftctl_xcolo_plan_protect() {
   local vm="${1-}"
   local disk_kind primary_target primary_source primary_format
-  local detect_rc=0 detect_error=""
+  local detect_rc=0 detect_error="" receipt definition
+  local FTCTL_XCOLO_RELEASED_DISKS=""
 
   ftctl_xcolo_require_supported_machine_contract "${vm}" || return 1
+
+  if [[ "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == "cloud-managed" && "${FTCTL_DRY_RUN}" != "1" ]]; then
+    receipt="$(ftctl_state_cloud_ft_released_definition "${vm}")"
+    definition="$(ftctl_inventory_xml_backup_path "${vm}")/primary.xml"
+    if [[ -f "${receipt}" ]] &&
+       FTCTL_XCOLO_RELEASED_DISKS="$(python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_live.py" recover "${vm}" "${receipt}" "${definition}" 2>/dev/null)"; then
+      if ftctl_xcolo_plan_protect_block_cold_conversion "${vm}" yes; then
+        return 0
+      fi
+      detect_error="$(ftctl_state_get "${vm}" last_error 2>/dev/null || true)"
+      ftctl_xcolo_recover_live_reprotection "${vm}" "${detect_error:-xcolo_live_reprotection_failed}"
+      return 1
+    fi
+  fi
 
   ftctl_xcolo_detect_cold_conversion_ft "${vm}" disk_kind primary_target primary_source primary_format || detect_rc=$?
   case "${detect_rc}" in
@@ -14966,6 +15099,13 @@ ftctl_xcolo_plan_protect() {
       ;;
   esac
 
+  if [[ "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == "cloud-managed" && "${FTCTL_DRY_RUN}" != "1" ]] &&
+      ftctl_xcolo_domain_xml_has_runtime_markers "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" primary; then
+    ftctl_state_set "${vm}" "protection_state=error" "transport_state=failed" \
+      "active_side=primary" "last_error=xcolo_released_definition_unavailable"
+    ftctl_log_event colo xcolo.live_reprotect fail "${vm}" "" "reason=xcolo_released_definition_unavailable"
+    return 1
+  fi
   ftctl_xcolo_plan_protect_prebuilt "${vm}"
 }
 

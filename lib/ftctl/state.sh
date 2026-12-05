@@ -516,6 +516,22 @@ print(root.findtext("uuid") or "")' "${secondary_xml}" "${secondary}")" || retur
   }
 }
 
+ftctl_state_cloud_ft_released_definition() {
+  printf '%s/.release/%s-runtime.json\n' "${FTCTL_XML_BACKUP_DIR}" "$(ftctl_state_vm_key "$1")"
+}
+
+ftctl_state_capture_released_definition() {
+  local vm="$1" definition receipt
+  definition="$(ftctl_inventory_xml_backup_path "${vm}")/primary.xml"
+  receipt="$(ftctl_state_cloud_ft_released_definition "${vm}")"
+  if [[ -f "${definition}" ]]; then
+    python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_live.py" capture "${vm}" "${receipt}" "${definition}" || {
+      ftctl_log_event state protection.unprotect.live-definition warn "${vm}" "" "reason=definition_capture_failed"
+      return 1
+    }
+  fi
+}
+
 ftctl_state_cloud_ft_release_receipt() {
   printf '%s/.release/%s.json\n' "${FTCTL_XML_BACKUP_DIR}" "$(ftctl_state_vm_key "$1")"
 }
@@ -624,6 +640,7 @@ ftctl_state_unprotect_vm() {
     fi
   fi
   if [[ "${runtime_release_confirmed}" == "true" ]]; then
+    ftctl_state_capture_released_definition "${vm}" || true
     ftctl_state_write_cloud_ft_release_receipt "${vm}" "${receipt}" \
       "${remote_nbd_required}" "${remote_nbd_released}" || return 1
   fi

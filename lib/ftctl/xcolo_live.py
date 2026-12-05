@@ -1,0 +1,252 @@
+"""Reuse a released Mold FT primary process and its registered storage."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from xml.etree import ElementTree as ET
+
+from xcolo_release import Disk, Domain, ReleaseError, command, named_nodes, wait_for
+
+
+def process_identity(primary):
+    pid = int(Path(f"/run/libvirt/qemu/{primary.name}.pid").read_text().strip())
+    process = Path(f"/proc/{pid}")
+    start = process.joinpath("stat").read_text().rsplit(")", 1)[1].split()[19]
+    return {"uuid": primary.uuid(), "pid": pid, "start": start,
+            "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
+
+
+def replace_file(path, content):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, location = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w") as output:
+            output.write(content)
+        os.replace(location, path)
+    finally:
+        Path(location).unlink(missing_ok=True)
+
+
+def source_disks(definition, vm, uuid):
+    xml = ET.fromstring(definition)
+    if xml.findtext("name") != vm or xml.findtext("uuid") != uuid:
+        raise ReleaseError("released VM definition identity is unconfirmed")
+    disks = {}
+    for node in xml.findall("devices/disk"):
+        if node.get("device") != "disk":
+            continue
+        target_node, driver_node, source = (node.find(element) for element in ("target", "driver", "source"))
+        if target_node is None or driver_node is None or source is None:
+            raise ReleaseError("released VM disk definition is incomplete")
+        target = target_node.get("dev", "")
+        driver = driver_node.get("type")
+        disk_type = node.get("type")
+        if disk_type == "network" and source.get("protocol") == "rbd":
+            disk_type = "block"
+            path = "/dev/rbd/" + source.get("name", "").lstrip("/")
+        else:
+            path = source.get("file" if disk_type == "file" else "dev", "")
+        if (not re.fullmatch(r"[a-zA-Z0-9_-]{1,10}", target) or target in disks or not path.startswith("/") or re.search(r"[|;\r\n]", path)
+                or (disk_type, driver) not in {("file", "qcow2"), ("block", "raw")}):
+            raise ReleaseError("released VM contains an unsupported or ambiguous disk")
+        disks[target] = (path, driver, disk_type)
+    if not disks:
+        raise ReleaseError("released VM has no verified root or data disk")
+    return disks
+
+
+def capture(args, primary):
+    identity = process_identity(primary)
+    definition = args.definition.read_text()
+    source_disks(definition, primary.name, identity["uuid"])
+    replace_file(args.receipt, json.dumps({"identity": identity, "definition": definition}))
+
+
+def load_receipt(args, primary):
+    receipt = json.loads(args.receipt.read_text())
+    if receipt["identity"] != process_identity(primary):
+        raise ReleaseError("released VM process has changed")
+    return receipt
+
+
+def recover(args, primary):
+    receipt = load_receipt(args, primary)
+    disks = source_disks(receipt["definition"], primary.name, receipt["identity"]["uuid"])
+    args.definition.parent.mkdir(parents=True, exist_ok=True)
+    replace_file(args.definition, receipt["definition"])
+    for target, (path, driver, disk_type) in disks.items():
+        print(f"{target}|{path}|{driver}|{disk_type}")
+
+
+def overlay_options(disk):
+    return {"driver": "qcow2", "node-name": disk.active,
+            "file": {"driver": "file", "node-name": f"{disk.active}-file", "filename": str(disk.active_path)}}
+
+
+def pivot(primary, target, device, job):
+    primary.qmp("blockdev-mirror", device=device, target=target, sync="none", **{"job-id": job})
+
+    def ready():
+        result = next((item for item in primary.qmp("query-block-jobs") if item["device"] == job), None)
+        if result is None or result.get("io-status") != "ok":
+            raise ReleaseError(f"{job}: empty block pivot failed")
+        return result["ready"]
+
+    try:
+        wait_for(ready, f"{job}: empty block pivot is pending", 15)
+        primary.qmp("block-job-complete", device=job)
+        wait_for(lambda: target in primary.graph().roots, f"{job}: new disk root is unconfirmed", 15)
+    except (ReleaseError, OSError, subprocess.TimeoutExpired):
+        def pending():
+            return any(item["device"] == job for item in primary.qmp("query-block-jobs"))
+
+        if pending():
+            primary.qmp("block-job-cancel", device=job, force=True)
+            wait_for(lambda: not pending(), f"{job}: unable to cancel block pivot", 15)
+        raise
+
+
+def trusted_disks(args, primary):
+    receipt = load_receipt(args, primary)
+    stored = source_disks(receipt["definition"], primary.name, receipt["identity"]["uuid"])
+    if (not args.runtime.is_dir() or args.runtime.resolve() != args.runtime.absolute()
+            or not args.runtime.name.startswith(f"protect-{primary.name}-")):
+        raise ReleaseError("live FT overlay generation does not belong to this VM")
+    plans = [Disk(args.runtime, record, args.nbd_prefix) for record in args.volumes]
+    expected = {target: (item[0], item[1]) for target, item in stored.items()}
+    if len(plans) != len(stored) or {d.target: (d.path, d.format) for d in plans} != expected:
+        raise ReleaseError("live FT plan does not match every released Cloud volume")
+    return plans, receipt
+
+
+def verify_roots(primary, disks, definition, clean=False):
+    graph, nodes = primary.graph(), named_nodes(primary)
+    roots = {disk.verify(graph, nodes) for disk in disks}
+    if clean and roots != {disk.base for disk in disks}:
+        raise ReleaseError("released FT disk graph is not standalone")
+    xml = ET.fromstring(definition)
+    firmware = {f"/machine/system.flash{index}": xml.findtext(f"os/{element}")
+                for index, element in enumerate(("loader", "nvram"))}
+    live = set()
+    for disk in primary.qmp("query-block"):
+        inserted = disk.get("inserted")
+        if not inserted or disk.get("removable"):
+            continue
+        pflash = firmware.get(disk.get("qdev"))
+        if pflash and inserted.get("drv") == "qcow2" and inserted.get("image", {}).get("filename") == pflash:
+            continue
+        live.add(inserted["node-name"])
+    if roots != live:
+        raise ReleaseError("live FT plan does not cover all guest disks")
+
+
+def restore_unused_graph(primary, prepared):
+    # No guest writes can have reached these temporary graphs during attachment.
+    for disk in reversed(prepared):
+        graph = primary.graph()
+        if disk.colo in graph.roots:
+            if graph.children(disk.active, "backing"):
+                primary.qmp("blockdev-reopen", options=[dict(overlay_options(disk), backing=None)])
+            pivot(primary, disk.base, disk.colo, f"ftctl-live-undo-{disk.target}")
+        for node in (disk.colo, disk.active, f"{disk.active}-file"):
+            if node in named_nodes(primary):
+                primary.qmp("blockdev-del", **{"node-name": node})
+        disk.active_path.unlink(missing_ok=True)
+
+
+def attach(args, primary):
+    disks, receipt = trusted_disks(args, primary)
+    colo = primary.qmp("query-colo-status")
+    if colo.get("mode") != "none" or colo.get("last-mode") != "primary":
+        raise ReleaseError("a previously released original is required for live reprotection")
+    verify_roots(primary, disks, receipt["definition"], clean=True)
+    owner = Path(f"/proc/{receipt['identity']['pid']}").stat()
+    nodes = named_nodes(primary)
+    if any(nodes.keys() & {disk.colo, disk.active, f"{disk.active}-file", disk.nbd, disk.pivot} for disk in disks):
+        raise ReleaseError("released original still has FT block nodes")
+    prepared = []
+    paused = False
+    try:
+        for disk in disks:
+            if disk.active_path.exists() or disk.active_path.is_symlink():
+                raise ReleaseError(f"{disk.target}: live overlay must start in a new generation")
+            command("qemu-img", "create", "-q", "-f", "qcow2", str(disk.active_path),
+                    str(nodes[disk.base]["image"]["virtual-size"]))
+            prepared.append(disk)
+            os.chown(disk.active_path, owner.st_uid, owner.st_gid)
+        primary.pause()
+        paused = True
+        for disk in disks:
+            options = overlay_options(disk)
+            primary.qmp("blockdev-add", **options)
+            primary.qmp("blockdev-add", driver="quorum", **{
+                "node-name": disk.colo, "read-pattern": "fifo", "vote-threshold": 1, "children": [disk.active]})
+            pivot(primary, disk.colo, disk.base, f"ftctl-live-pivot-{disk.target}")
+            primary.qmp("blockdev-reopen", options=[dict(options, backing=disk.base)])
+        verify_roots(primary, disks, receipt["definition"])
+    except BaseException:
+        restore_unused_graph(primary, prepared)
+        if paused:
+            verify_roots(primary, disks, receipt["definition"], clean=True)
+            primary.qmp("cont")
+        raise
+    print("xcolo_live_primary_pivot_verified")
+
+
+def resume(args, primary):
+    disks, receipt = trusted_disks(args, primary)
+    verify_roots(primary, disks, receipt["definition"])
+    if primary.qmp("query-status").get("status") == "paused":
+        primary.qmp("cont")
+
+
+def retire_unstarted_peer(args, primary):
+    load_receipt(args, primary)
+    xml = ET.parse(args.peer_definition).getroot()
+    name = xml.findtext("name")
+    uuid = xml.findtext("uuid")
+    if not name or name == primary.name or not uuid:
+        raise ReleaseError("standby identity is missing")
+    peer = Domain(args.peer_uri, name)
+    if not peer.active():
+        return
+    if peer.uuid() != uuid:
+        raise ReleaseError("staged standby identity does not match")
+    mode = peer.qmp("query-colo-status")
+    if (mode.get("mode") == "none" and mode.get("last-mode") == "none"
+            and peer.qmp("query-status").get("status") == "inmigrate"):
+        peer.virsh("destroy", name)
+        if peer.active():
+            raise ReleaseError("staged standby is still active")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("capture", "recover", "attach", "resume", "retire-peer"))
+    parser.add_argument("primary")
+    parser.add_argument("receipt", type=Path)
+    parser.add_argument("definition", type=Path)
+    parser.add_argument("--runtime", type=Path)
+    parser.add_argument("--peer-uri")
+    parser.add_argument("--peer-definition", type=Path)
+    parser.add_argument("--nbd-prefix", default="nbd0")
+    parser.add_argument("--volume", action="append", dest="volumes", default=[])
+    args = parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", args.primary) or args.primary in {".", ".."}:
+        raise ReleaseError("invalid FT VM name")
+    primary = Domain("qemu:///system", args.primary)
+    operations = {"capture": capture, "recover": recover, "attach": attach, "resume": resume, "retire-peer": retire_unstarted_peer}
+    operations[args.action](args, primary)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ReleaseError, ET.ParseError, KeyError, ValueError, OSError, subprocess.TimeoutExpired) as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)

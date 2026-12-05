@@ -1979,6 +1979,39 @@ assert paused.exits == 0
 PYTHON
 )
 
+selftest_case_xcolo_released_primary_selects_live_reprotection() (
+  selftest_reset_env
+  selftest_info "verified released originals take the live protection path and retain a failed stage"
+  local marker="${SELFTEST_ROOT}/released.json" intended=yes
+  touch "${marker}"
+  FTCTL_LIB_BASE="$LIB_BASE"
+  FTCTL_DRY_RUN=0
+  FTCTL_PROFILE_PROVISIONING_BACKEND=cloud-managed
+  ftctl_xcolo_require_supported_machine_contract() { return 0; }
+  ftctl_state_cloud_ft_released_definition() { printf '%s\n' "${marker}"; }
+  ftctl_inventory_xml_backup_path() { printf '%s\n' "${SELFTEST_ROOT}"; }
+  python3() {
+    selftest_assert_eq "$2" recover "reads the released definition"
+    printf '%s\n' 'sda|/primary/root|qcow2|file'
+  }
+  ftctl_xcolo_detect_cold_conversion_ft() { selftest_fail "an eligible original attempted a cold restart"; }
+  ftctl_xcolo_plan_protect_block_cold_conversion() {
+    selftest_assert_eq "$2" yes "passes live intent to conversion"
+    selftest_assert_eq "${FTCTL_XCOLO_RELEASED_DISKS}" 'sda|/primary/root|qcow2|file' "uses the released disk inventory"
+    if [[ "${intended}" == no ]]; then
+      ftctl_state_set "$1" last_error=xcolo_live_peer_attach_failed
+      return 1
+    fi
+  }
+  ftctl_xcolo_plan_protect source
+  intended=no
+  if ftctl_xcolo_plan_protect source; then
+    selftest_fail "a failed live protection was accepted"
+  fi
+  selftest_assert_eq "$(ftctl_state_get source active_side)" primary "failure retains source authority"
+  selftest_assert_eq "$(ftctl_state_get source last_error)" xcolo_live_peer_attach_failed "failure reason remains visible"
+)
+
 selftest_case_xcolo_primary_create_paused_before_replication() (
   selftest_reset_env
   selftest_info "generated x-colo primary stays paused until its replication disks attach"
@@ -11667,6 +11700,7 @@ selftest_main() {
   selftest_case_xcolo_failback_retries_reprotection_only
   selftest_case_xcolo_reconcile_reprotect_retry_after_guest_ready
   selftest_case_xcolo_release_waits_for_primary_checkpoint
+  selftest_case_xcolo_released_primary_selects_live_reprotection
   selftest_case_xcolo_failback_retry_is_preserved_by_reconcile
   selftest_case_xcolo_reconcile_cutback_waits_for_inactive_original
   selftest_case_xcolo_primary_create_paused_before_replication
