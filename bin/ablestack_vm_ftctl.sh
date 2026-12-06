@@ -1156,8 +1156,12 @@ dispatch() {
       if ! ftctl_xcolo_promotion_trusted_request "${CLI_PROMOTION_REQUEST}"; then
         exit "${EXIT_USAGE}"
       fi
+      if [[ "${FTCTL_DRY_RUN}" == "1" ]]; then
+        printf '%s\n' '{"result":"skip","reason":"dry_run"}'
+        return 0
+      fi
       incident_action="${CLI_COMMAND#incident-}"
-      exec python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_incident.py" "${incident_action}" "${CLI_VM}" "${CLI_PROMOTION_REQUEST}"
+      python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_incident.py" "${incident_action}" "${CLI_VM}" "${CLI_PROMOTION_REQUEST}"
       ;;
     promote-secondary)
       require_vm
@@ -1240,7 +1244,9 @@ dispatch() {
       }
       ftctl_profile_load_vm "${CLI_VM}" 2>/dev/null || true
       ftctl_state_unprotect_vm "${CLI_VM}" "${CLI_JSON}" "${CLI_FORCE_CLEANUP}"
-      python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_incident.py" remove-arm "${CLI_VM}"
+      if [[ "${FTCTL_DRY_RUN}" != "1" ]]; then
+        python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_incident.py" remove-arm "${CLI_VM}"
+      fi
       ;;
     fence-confirm)
       require_vm
