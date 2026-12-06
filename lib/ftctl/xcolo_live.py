@@ -5,20 +5,15 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from xml.etree import ElementTree as ET
 
-from xcolo_release import Disk, Domain, ReleaseError, command, named_nodes, wait_for
-
-
-def process_identity(primary):
-    pid = int(Path(f"/run/libvirt/qemu/{primary.name}.pid").read_text().strip())
-    process = Path(f"/proc/{pid}")
-    start = process.joinpath("stat").read_text().rsplit(")", 1)[1].split()[19]
-    return {"uuid": primary.uuid(), "pid": pid, "start": start,
-            "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
+from xcolo_mirror import LiveMirrors
+from xcolo_release import Disk, LiveDomain, ReleaseError, command, interrupt_release, named_nodes, process_identity, wait_for
 
 
 def replace_file(path, content):
@@ -98,9 +93,9 @@ def pivot(primary, target, device, job):
         return result["ready"]
 
     try:
-        wait_for(ready, f"{job}: empty block pivot is pending", 15)
+        wait_for(ready, f"{job}: empty block pivot is pending", 15, interval=0.05)
         primary.qmp("block-job-complete", device=job)
-        wait_for(lambda: target in primary.graph().roots, f"{job}: new disk root is unconfirmed", 15)
+        wait_for(lambda: target in primary.graph().roots, f"{job}: new disk root is unconfirmed", 15, interval=0.05)
     except (ReleaseError, OSError, subprocess.TimeoutExpired):
         def pending():
             return any(item["device"] == job for item in primary.qmp("query-block-jobs"))
@@ -162,7 +157,8 @@ def restore_unused_graph(primary, prepared):
 def attach(args, primary):
     disks, receipt = trusted_disks(args, primary)
     colo = primary.qmp("query-colo-status")
-    if colo.get("mode") != "none" or colo.get("last-mode") != "primary":
+    permitted = {"primary", "none"} if receipt.get("live_cutback") else {"primary"}
+    if colo.get("mode") != "none" or colo.get("last-mode") not in permitted:
         raise ReleaseError("a previously released original is required for live reprotection")
     verify_roots(primary, disks, receipt["definition"], clean=True)
     owner = Path(f"/proc/{receipt['identity']['pid']}").stat()
@@ -205,6 +201,78 @@ def resume(args, primary):
         primary.qmp("cont")
 
 
+def synchronize(args, primary):
+    disks, receipt = trusted_disks(args, primary)
+    verify_roots(primary, disks, receipt["definition"])
+    graph = primary.graph()
+    nodes = named_nodes(primary)
+    for disk in disks:
+        if graph.children(disk.colo, "children.1") or nodes[disk.nbd].get("drv") != "nbd":
+            raise ReleaseError(f"{disk.target}: expected an unattached replica export")
+
+    mirrors = LiveMirrors(primary)
+    paused = False
+    try:
+        for disk in disks:
+            mirrors.start(f"ftctl-live-seed-{disk.target}", disk.colo, disk.nbd)
+        mirrors.wait_ready(300)
+        pause_started = time.monotonic()
+        primary.pause()
+        paused = True
+        mirrors.finish()
+        for disk in disks:
+            primary.qmp("x-blockdev-change", parent=disk.colo, node=disk.nbd)
+        graph = primary.graph()
+        if any(graph.children(disk.colo, "children.1") != {disk.nbd} for disk in disks):
+            raise ReleaseError("replica children are unconfirmed after synchronization")
+    finally:
+        try:
+            if paused:
+                primary.qmp("cont")
+                print(f"xcolo_live_disk_barrier_ms={round(1000 * (time.monotonic() - pause_started))}", flush=True)
+        finally:
+            mirrors.abort()
+    print("xcolo_online_disk_mirrors_attached")
+
+
+def migrate(args, primary):
+    disks, receipt = trusted_disks(args, primary)
+    verify_roots(primary, disks, receipt["definition"])
+    filters = ("redire0", "m0", "redire1")
+    enabled = []
+    released = False
+    primary.qmp("migrate-set-capabilities", capabilities=[
+        {"capability": "pause-before-switchover", "state": True},
+    ])
+
+    def at_boundary():
+        state = primary.qmp("query-migrate").get("status")
+        if state in {"failed", "cancelled", "completed", "colo"}:
+            raise ReleaseError(f"COLO precopy did not reach its filter barrier: {state}")
+        return state == "pre-switchover"
+
+    try:
+        primary.qmp("migrate", uri=args.migration_uri)
+        wait_for(at_boundary, "COLO precopy did not reach its filter barrier", 180, interval=0.05)
+        start = time.monotonic()
+        if primary.qmp("query-status").get("running") is not False:
+            raise ReleaseError("the guest is running at the COLO filter barrier")
+        for name in filters:
+            primary.qmp("qom-set", path=f"/objects/{name}", property="status", value="on")
+            enabled.append(name)
+        released = True
+        primary.qmp("migrate-continue", state="pre-switchover")
+        print(f"xcolo_live_network_barrier_ms={round(1000 * (time.monotonic() - start))}", flush=True)
+    except BaseException:
+        if not released:
+            try:
+                for name in reversed(enabled):
+                    primary.qmp("qom-set", path=f"/objects/{name}", property="status", value="off")
+            finally:
+                primary.qmp("migrate_cancel")
+        raise
+
+
 def retire_unstarted_peer(args, primary):
     load_receipt(args, primary)
     xml = ET.parse(args.peer_definition).getroot()
@@ -212,7 +280,7 @@ def retire_unstarted_peer(args, primary):
     uuid = xml.findtext("uuid")
     if not name or name == primary.name or not uuid:
         raise ReleaseError("standby identity is missing")
-    peer = Domain(args.peer_uri, name)
+    peer = LiveDomain(args.peer_uri, name)
     if not peer.active():
         return
     if peer.uuid() != uuid:
@@ -227,11 +295,12 @@ def retire_unstarted_peer(args, primary):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("capture", "recover", "attach", "resume", "retire-peer"))
+    parser.add_argument("action", choices=("capture", "recover", "attach", "resume", "synchronize", "migrate", "retire-peer"))
     parser.add_argument("primary")
     parser.add_argument("receipt", type=Path)
     parser.add_argument("definition", type=Path)
     parser.add_argument("--runtime", type=Path)
+    parser.add_argument("--migration-uri")
     parser.add_argument("--peer-uri")
     parser.add_argument("--peer-definition", type=Path)
     parser.add_argument("--nbd-prefix", default="nbd0")
@@ -239,12 +308,15 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", args.primary) or args.primary in {".", ".."}:
         raise ReleaseError("invalid FT VM name")
-    primary = Domain("qemu:///system", args.primary)
-    operations = {"capture": capture, "recover": recover, "attach": attach, "resume": resume, "retire-peer": retire_unstarted_peer}
+    primary = LiveDomain("qemu:///system", args.primary)
+    operations = {"capture": capture, "recover": recover, "attach": attach, "resume": resume,
+                  "synchronize": synchronize, "migrate": migrate, "retire-peer": retire_unstarted_peer}
     operations[args.action](args, primary)
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupt_release)
+    signal.signal(signal.SIGINT, interrupt_release)
     try:
         main()
     except (ReleaseError, ET.ParseError, KeyError, ValueError, OSError, subprocess.TimeoutExpired) as error:

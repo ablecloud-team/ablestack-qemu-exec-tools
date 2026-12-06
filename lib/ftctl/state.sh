@@ -478,7 +478,8 @@ ftctl_state_cloud_ft_unprotect_blocker() (
 ftctl_state_release_cloud_ft_runtime() {
   local vm="$1" secondary secondary_xml secondary_uuid disk_plan dir target entry path format
   local remote_host="" remote_user="" remote_script out="" err="" rc=0
-  local -a records volumes=() peer_files=()
+  local receipt
+  local -a records volumes=() peer_files=() cutback=()
 
   secondary="$(ftctl_profile_secondary_vm_name_resolved "${vm}")"
   [[ "${secondary}" == "$(ftctl_state_get "${vm}" secondary_vm_name)" ]] || return 1
@@ -502,9 +503,13 @@ print(root.findtext("uuid") or "")' "${secondary_xml}" "${secondary}")" || retur
   done
 
   ftctl_blockcopy_remote_target_host_user remote_host remote_user || return 1
+  receipt="$(ftctl_state_cloud_ft_released_definition "${vm}")"
+  if [[ -s "${receipt}" ]] && jq -e '.live_cutback == true' "${receipt}" >/dev/null; then
+    cutback=(--cutback-receipt "${receipt}")
+  fi
   python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_release.py" "${vm}" "${FTCTL_PROFILE_SECONDARY_URI}" \
     "${secondary}" "${secondary_uuid}" "${dir}" "${FTCTL_UNPROTECT_RELEASE_TIMEOUT_SEC:-180}" \
-    "${FTCTL_PROFILE_XCOLO_NBD_NODE:-nbd0}" "${volumes[@]}" >/dev/null || return 1
+    "${FTCTL_PROFILE_XCOLO_NBD_NODE:-nbd0}" "${volumes[@]}" "${cutback[@]}" >/dev/null || return 1
   ftctl_xcolo_unmap_secondary_runtime_rbd "${vm}" || return 1
 
   # The peer domain has exited and these names belong to its verified generation.

@@ -260,6 +260,7 @@ Commands:
   reconcile          Keep or re-arm replication state
   failover           Start failover workflow
   failover-prepare   Release replication handles before cloud-managed standby start
+  failback-live      Live Cloud FT cutback and reprotection
   failback           Start failback workflow
   failback-sync      Prepare reverse sync for cloud-managed failback
   failback-finalize  Finalize reverse sync after cloud-managed standby stop
@@ -270,6 +271,7 @@ Commands:
   planned-standby-maintenance  Run the primary independently during planned standby maintenance
   pause-protection   Pause reconciliation for a VM
   resume-protection  Resume reconciliation for a VM
+  resume-standby-live  Re-protect the running primary after standby maintenance
   preflight-remote   Validate remote DR qemu+ssh execution path
   dr-key-ensure      Create or return the local DR SSH public key
   dr-key-install     Install a DR SSH public key on this host
@@ -443,7 +445,7 @@ parse_args() {
         print_version
         exit "${EXIT_OK}"
         ;;
-      protect|protect-start|status|reconcile|incident-cold-boot|incident-observe|incident-reset-guest|incident-plan-begin|incident-plan-status|incident-plan-fence|incident-plan-abort|incident-plan-complete|promote-secondary|failover|failover-prepare|failback|failback-sync|failback-finalize|failback-reprotect|unprotect|planned-standby-maintenance|fence-confirm|fence-clear|pause-protection|resume-protection|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
+      protect|protect-start|status|reconcile|incident-cold-boot|incident-observe|incident-reset-guest|incident-plan-begin|incident-plan-status|incident-plan-fence|incident-plan-abort|incident-plan-complete|promote-secondary|failover|failover-prepare|failback|failback-live|failback-sync|failback-finalize|failback-reprotect|unprotect|planned-standby-maintenance|fence-confirm|fence-clear|pause-protection|resume-protection|resume-standby-live|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
         [[ -z "${CLI_COMMAND}" ]] || {
           echo "ERROR: multiple commands specified" >&2
           exit "${EXIT_USAGE}"
@@ -1216,6 +1218,15 @@ dispatch() {
       ftctl_profile_validate "${CLI_VM}"
       ftctl_failback_request "${CLI_VM}" "manual"
       ;;
+    failback-live)
+      require_vm
+      ftctl_profile_load_vm "${CLI_VM}"
+      ftctl_profile_validate "${CLI_VM}"
+      rc=0
+      ftctl_xcolo_failback_live "${CLI_VM}" || rc=$?
+      emit_action_result_json "failback-live" "${CLI_VM}" "${rc}"
+      exit "${rc}"
+      ;;
     failback-sync)
       require_vm
       [[ "${CLI_FORCE}" == "1" ]] || {
@@ -1272,6 +1283,9 @@ dispatch() {
       ftctl_profile_load_vm "${CLI_VM}"
       ftctl_profile_validate "${CLI_VM}"
       ftctl_state_planned_standby_maintenance "${CLI_VM}"
+      if [[ "${FTCTL_DRY_RUN}" != "1" ]]; then
+        python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_incident.py" remove-arm "${CLI_VM}"
+      fi
       ;;
     fence-confirm)
       require_vm
@@ -1290,6 +1304,19 @@ dispatch() {
       ftctl_profile_load_vm "${CLI_VM}"
       ftctl_profile_validate "${CLI_VM}"
       ftctl_state_pause_vm "${CLI_VM}"
+      ;;
+    resume-standby-live)
+      require_vm
+      ftctl_profile_load_vm "${CLI_VM}"
+      ftctl_profile_validate "${CLI_VM}"
+      if [[ "${FTCTL_PROFILE_MODE}" != ft ||
+            "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" != cloud-managed ||
+            "$(ftctl_state_get "${CLI_VM}" transport_state 2>/dev/null)" != standby_maintenance ]]; then
+        printf '%s\n' 'ERROR: live standby resume requires the suspended Cloud FT profile' >&2
+        exit "${EXIT_USAGE}"
+      fi
+      export FTCTL_REQUIRE_RELEASED_GRAPH=1
+      ftctl_orchestrator_protect_start "${CLI_VM}"
       ;;
     resume-protection)
       require_vm
