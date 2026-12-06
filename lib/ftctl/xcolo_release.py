@@ -292,6 +292,9 @@ def release(primary, peer, peer_uuid, disks, timeout):
         wait_for(lambda: not active_colo_primary(primary) and primary_checkpoint_complete(primary),
                  "primary COLO exit is pending", 20)
     passive_peer(peer, expected_uuids, disks)
+    # Switch the primary NIC back to its regular path before retiring the peer or
+    # waiting for disk commits. A compare filter must not wait on an offline peer.
+    retire_network(primary)
 
     if any(disk.base not in graph.roots for disk in disks):
         pid = int(Path(f"/run/libvirt/qemu/{primary.name}.pid").read_text().strip())
@@ -318,7 +321,6 @@ def release(primary, peer, peer_uuid, disks, timeout):
         peer.virsh("destroy", peer.name)
     if peer.active():
         raise ReleaseError("passive peer retirement could not be confirmed")
-    retire_network(primary)
 
     for disk in disks:
         disk.remove_files()

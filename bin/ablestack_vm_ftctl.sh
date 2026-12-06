@@ -267,6 +267,7 @@ Commands:
   unprotect          Stop protection and remove host-side FTCTL runtime state
   fence-confirm      Mark manual fencing as completed
   fence-clear        Clear fencing state
+  planned-standby-maintenance  Run the primary independently during planned standby maintenance
   pause-protection   Pause reconciliation for a VM
   resume-protection  Resume reconciliation for a VM
   preflight-remote   Validate remote DR qemu+ssh execution path
@@ -442,7 +443,7 @@ parse_args() {
         print_version
         exit "${EXIT_OK}"
         ;;
-      protect|protect-start|status|reconcile|incident-cold-boot|incident-observe|incident-reset-guest|incident-plan-begin|incident-plan-status|incident-plan-fence|incident-plan-abort|incident-plan-complete|promote-secondary|failover|failover-prepare|failback|failback-sync|failback-finalize|failback-reprotect|unprotect|fence-confirm|fence-clear|pause-protection|resume-protection|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
+      protect|protect-start|status|reconcile|incident-cold-boot|incident-observe|incident-reset-guest|incident-plan-begin|incident-plan-status|incident-plan-fence|incident-plan-abort|incident-plan-complete|promote-secondary|failover|failover-prepare|failback|failback-sync|failback-finalize|failback-reprotect|unprotect|planned-standby-maintenance|fence-confirm|fence-clear|pause-protection|resume-protection|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
         [[ -z "${CLI_COMMAND}" ]] || {
           echo "ERROR: multiple commands specified" >&2
           exit "${EXIT_USAGE}"
@@ -1150,8 +1151,10 @@ dispatch() {
       ftctl_state_print_status "${CLI_VM}" "${CLI_JSON}"
       ;;
     reconcile)
-      ftctl_dr_ablestack_target_export_reconcile_all "0" || true
-      ftctl_dr_scheduler_reconcile_all "0" || true
+      if [[ -z "${CLI_VM}" ]]; then
+        ftctl_dr_ablestack_target_export_reconcile_all "0" || true
+        ftctl_dr_scheduler_reconcile_all "0" || true
+      fi
       ftctl_orchestrator_reconcile "${CLI_VM}" "${CLI_JSON}"
       ;;
     incident-cold-boot)
@@ -1263,6 +1266,12 @@ dispatch() {
       if [[ "${FTCTL_DRY_RUN}" != "1" ]]; then
         python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_incident.py" remove-arm "${CLI_VM}"
       fi
+      ;;
+    planned-standby-maintenance)
+      require_vm
+      ftctl_profile_load_vm "${CLI_VM}"
+      ftctl_profile_validate "${CLI_VM}"
+      ftctl_state_planned_standby_maintenance "${CLI_VM}"
       ;;
     fence-confirm)
       require_vm
