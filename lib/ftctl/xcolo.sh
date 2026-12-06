@@ -15529,6 +15529,12 @@ ftctl_xcolo_resolve_promoted_disk_plan() {
   local secondary_vm="${2-}"
   local plan="${3-}"
   local backup_xml="${4-}" status="" blocks="" nodes="" primary_xml="" secondary_xml="" err="" rc=0
+  local cold_generation overlay_generation cold=no
+  cold_generation="$(ftctl_state_get "${vm}" xcolo_cold_generation 2>/dev/null || true)"
+  overlay_generation="$(ftctl_state_get "${vm}" xcolo_overlay_generation 2>/dev/null || true)"
+  if [[ -n "${cold_generation}" && "${cold_generation}" == "${overlay_generation}" ]]; then
+    cold=yes
+  fi
 
   [[ -n "${vm}" && -n "${secondary_vm}" && -n "${plan}" ]] || return 1
   ftctl_xcolo_qmp "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
@@ -15541,7 +15547,7 @@ ftctl_xcolo_resolve_promoted_disk_plan() {
     '{"execute":"query-named-block-nodes"}' nodes rc
   [[ "${rc}" == "0" && -n "${nodes}" ]] || return 1
 
-  if jq -e 'any(.return[]; .qdev == "/machine/system.flash1")' <<< "${blocks}" >/dev/null 2>&1; then
+  if [[ "${cold}" == yes ]] || jq -e 'any(.return[]; .qdev == "/machine/system.flash1")' <<< "${blocks}" >/dev/null 2>&1; then
     primary_xml="${backup_xml}"
     if [[ -z "${primary_xml}" ]]; then
       primary_xml="$(ftctl_state_get "${vm}" primary_xml_backup 2>/dev/null || true)"
@@ -15552,16 +15558,16 @@ ftctl_xcolo_resolve_promoted_disk_plan() {
     [[ "${rc}" == "0" && -n "${secondary_xml}" ]] || return 1
   fi
 
-  python3 - "${plan}" "${status}" "${blocks}" "${nodes}" "${primary_xml}" "${secondary_xml}" <<'PYTHON'
+  python3 - "${plan}" "${status}" "${blocks}" "${nodes}" "${primary_xml}" "${secondary_xml}" "${cold}" <<'PYTHON'
 import json
 import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import PurePosixPath
 
-plan, status, devices, nodes, primary_xml, secondary_xml = sys.argv[1:]
+plan, status, devices, nodes, primary_xml, secondary_xml, cold = sys.argv[1:]
 status = json.loads(status)["return"]
-if status.get("mode") != "none" or status.get("last-mode") != "secondary":
+if status.get("mode") != "none" or (cold != "yes" and status.get("last-mode") != "secondary"):
     raise SystemExit("FT failback requires a live promoted secondary")
 
 devices = json.loads(devices)["return"]
@@ -15583,7 +15589,7 @@ def nvram_path(domain):
 
 
 nvram_record = None
-if primary_xml:
+if primary_xml and any(disk.get("qdev") == "/machine/system.flash1" for disk in devices):
     primary_vars = nvram_path(ET.parse(primary_xml).getroot())
     secondary_vars = nvram_path(ET.fromstring(secondary_xml))
     flashes = [disk["inserted"] for disk in devices if disk.get("qdev") == "/machine/system.flash1"]
@@ -15600,6 +15606,10 @@ if primary_xml:
 
 records = []
 targets = set()
+native_disks = {}
+if cold == "yes":
+    native_disks = {disk.find("target").get("dev"): disk for disk in ET.fromstring(secondary_xml).findall("devices/disk")
+                    if disk.get("device") == "disk"}
 for entry in plan.split(";"):
     target, primary, primary_format, primary_type, secondary = entry.split("|")
     if not re.fullmatch(r"[a-z][a-z0-9]+", target) or target in targets:
@@ -15609,6 +15619,21 @@ for entry in plan.split(";"):
         raise SystemExit("FT failback disk paths must identify distinct volumes")
     if primary_format not in {"raw", "qcow2"} or primary_type not in {"block", "file"}:
         raise SystemExit(f"Unsupported format for original disk {target}")
+
+    if cold == "yes":
+        disk = native_disks[target]
+        disk_source = disk.find("source")
+        fmt = disk.find("driver").get("type")
+        if secondary not in (disk_source.get("file"), disk_source.get("dev")) or fmt not in {"qcow2", "raw"}:
+            raise SystemExit(f"Cold replica does not use the registered disk {target}")
+        active = [device["inserted"] for device in devices if device.get("inserted", {}).get("node-name") in writable_nodes
+                  and secondary in (device["inserted"].get("file"), device["inserted"].get("image", {}).get("filename"))]
+        size = active[0].get("image", {}).get("virtual-size") if len(active) == 1 else None
+        if not isinstance(size, int) or size <= 0:
+            raise SystemExit(f"Cannot verify cold replica disk {target}")
+        writable_nodes.remove(active[0]["node-name"])
+        records.append("|".join([target, primary, primary_format, secondary, fmt, str(size)]))
+        continue
 
     driver = nodes["ftctl-childs-" + target]
     image = driver.get("image", {})
@@ -15635,7 +15660,8 @@ for entry in plan.split(";"):
         raise SystemExit(f"Cannot determine promoted disk format or size for {target}")
     records.append("|".join([target, primary, primary_format, secondary, secondary_format, str(size)]))
 
-if writable_nodes != {"ftctl-colo-" + target for target in targets}:
+if (cold == "yes" and (writable_nodes or native_disks.keys() != targets)) or (
+        cold != "yes" and writable_nodes != {"ftctl-colo-" + target for target in targets}):
     raise SystemExit("FT failback disk plan does not cover every live writable guest disk")
 if nvram_record:
     records.append(nvram_record)
@@ -16236,6 +16262,13 @@ ftctl_xcolo_recover_promoted_failback_authority() {
     fence_state=vm-fenced
   fi
 
+  local operation cold_marker
+  operation="$(jq -er '.operation_id | select(test("^[0-9a-fA-F-]{36}$"))' <<< "${out}")" || return 1
+  cold_marker="${FTCTL_XML_BACKUP_DIR}/target-promotions/${operation}.cold.json"
+  ftctl_blockcopy_remote_exec "${peer}" "${peer_user}" out err rc "cat -- $(printf '%q' "${cold_marker}")" || true
+  if [[ "${rc}" == 0 ]] && jq -e --arg generation "${generation}"       '.state=="running" and .generation==$generation' <<< "${out}" >/dev/null; then
+    ftctl_state_set "${vm}" "xcolo_overlay_generation=${generation}" "xcolo_cold_generation=${generation}" || return 1
+  fi
   recovered_plan="$(ftctl_xcolo_failback_plan_from_definition "${primary_xml}")" || return 1
   ftctl_xcolo_resolve_promoted_disk_plan "${vm}" "${secondary}" "${recovered_plan}" "${primary_xml}" >/dev/null || return 1
   ftctl_state_set "${vm}" \
@@ -16299,3 +16332,56 @@ ftctl_xcolo_failback() {
       ;;
   esac
 }
+
+# The original host coordinates the cold boot. The peer independently validates its
+# retained promotion receipt and the disk graph before retiring the old process.
+ftctl_xcolo_cold_boot() (
+  local vm="$1" request="$2" primary secondary generation uuid peer peer_user out err rc receipt plan encoded workspace
+  [[ "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == cloud-managed && "${FTCTL_PROFILE_PRIMARY_URI}" == qemu:///system ]] || return 1
+  secondary=$(jq -er '.secondary_vm | select(test("^[A-Za-z0-9_.-]{1,120}$"))' "${request}") || return 1
+  uuid=$(jq -er '.source_vm_uuid | select(test("^[a-fA-F0-9-]{36}$"))' "${request}") || return 1
+  generation=$(jq -er '.generation | select(test("^[A-Za-z0-9_.-]{1,170}$"))' "${request}") || return 1
+  [[ "${secondary}" == "$(ftctl_profile_secondary_vm_name_resolved "${vm}")" ]] || return 1
+  [[ "${generation}" == "protect-${vm}-"* ]] || return 1
+  primary="$(ftctl_state_get "${vm}" primary_xml_backup 2>/dev/null || true)"
+  primary="${primary:-$(ftctl_inventory_xml_backup_path "${vm}")/primary.xml}"
+  [[ -f "${primary}" ]] || return 1
+  plan="$(ftctl_xcolo_failback_plan_from_definition "${primary}")" || return 1
+  ftctl_blockcopy_remote_target_host_user peer peer_user || return 1
+  receipt="${FTCTL_XML_BACKUP_DIR}/target-promotions/${uuid}.json"
+  ftctl_blockcopy_remote_exec "${peer}" "${peer_user}" out err rc "cat -- $(printf '%q' "${receipt}")" || true
+  [[ "${rc}" == 0 && -n "${out}" ]] || return 1
+  workspace="$(mktemp -d)" || return 1
+  trap 'rm -f -- "${workspace}/fence.json"; rmdir -- "${workspace}"' EXIT
+  umask 077
+  printf '%s\n' "${out}" > "${workspace}/fence.json"
+  if ! jq -e --arg generation "${generation}" --arg name "${vm}" --arg standby "${secondary}" \
+      --arg uuid "${uuid}" --slurpfile request "${request}" '
+      .generation == $generation and .source_vm == $name and .secondary_vm == $standby and .secondary_uuid == $uuid
+      and .source_host_uuid == $request[0].source_host_uuid
+    ' "${workspace}/fence.json" >/dev/null; then
+    return 1
+  fi
+  python3 "${BASH_SOURCE[0]%/*}/xcolo_cold.py" verify-source "${vm}" "${workspace}/fence.json" || return 1
+  encoded="$(jq -c --arg plan "${plan}" --rawfile definition "${primary}" '
+      {source_vm, secondary_vm, generation, operation_id, uuid:.secondary_uuid, plan:$plan, definition:$definition}
+    ' "${workspace}/fence.json" | base64 -w0)" || return 1
+  local FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC=150 remote
+  remote="$(cat <<EOF
+set -euo pipefail
+umask 077
+request=\$(mktemp)
+trap 'rm -f -- "\${request}"' EXIT
+printf %s $(printf '%q' "${encoded}") | base64 -d > "\${request}"
+python3 /usr/local/lib/ablestack-qemu-exec-tools/ftctl/xcolo_cold.py boot $(printf '%q' "${secondary}") "\${request}" $(printf '%q' "${FTCTL_XML_BACKUP_DIR}/target-promotions")
+EOF
+)"
+  ftctl_blockcopy_remote_exec "${peer}" "${peer_user}" out err rc "${remote}" || true
+  if [[ "${rc}" != 0 ]]; then
+    printf '%s\n' '{"result":"failed","reason":"xcolo_cold_boot_unconfirmed"}'
+    ftctl_log_event failover cold-replica-boot fail "${vm}" "${rc}" "detail=${err}" >&2
+    return 1
+  fi
+  ftctl_state_set "${vm}" "xcolo_cold_generation=${generation}"
+  printf '%s\n' "${out}"
+)

@@ -61,13 +61,13 @@ def remove_arm(vm):
 
 
 def write_record(path, record):
-    with tempfile.NamedTemporaryFile(mode="w", dir=STATE, delete=False) as stream:
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
         try:
             json.dump(record, stream)
             stream.flush()
             os.fsync(stream.fileno())
             os.replace(stream.name, path)
-            descriptor = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY)
+            descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(descriptor)
             finally:
