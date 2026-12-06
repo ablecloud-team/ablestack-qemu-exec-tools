@@ -3,11 +3,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib' / 'ftctl'))
 
 from xcolo_cutback import QEMU, incoming_definition
+from xcolo_live import bound_compare_wait, migrate
 from xcolo_mirror import LiveMirrors
 from xcolo_release import ReleaseError, frontend_drive
 
@@ -55,6 +58,75 @@ class LiveMirrorTest(unittest.TestCase):
         self.assertNotIn(('job-dismiss', {'id': 'root'}), qmp.calls)
         mirrors.abort()
         self.assertFalse(qmp.active)
+
+
+class ResumeMonitor(Source):
+    def __init__(self, error=None):
+        super().__init__(error)
+        self.settings = {"compare_timeout": 3000, "expired_scan_cycle": 20}
+        self.migration = "none"
+        self.connected = set()
+
+    def graph(self):
+        return SimpleNamespace(children=lambda parent, edge: set(self.connected))
+
+    def qmp(self, command, **args):
+        result = super().qmp(command, **args)
+        if command == 'qom-list':
+            return [{"name": name} for name in self.settings]
+        if command == 'qom-get':
+            return self.settings[args['property']]
+        if command == 'qom-set' and args['path'] == '/objects/comp0':
+            self.settings[args['property']] = args['value']
+        if command == 'query-named-block-nodes':
+            return [{'node-name': 'replica', 'drv': 'nbd'}]
+        if command == 'query-migrate-parameters':
+            return {'downtime-limit': 300}
+        if command == 'migrate':
+            self.migration = 'pre-switchover'
+        if command == 'migrate-continue':
+            self.migration = 'colo'
+        if command == 'migrate_cancel':
+            self.migration = 'cancelled'
+        if command == 'query-migrate':
+            return {'status': self.migration}
+        if command == 'query-status':
+            return {'running': self.migration != 'pre-switchover'}
+        if command == 'x-blockdev-change':
+            assert self.migration == 'pre-switchover'
+            self.connected.add(args['node'])
+        return result
+
+
+class ResumeCutoverTest(unittest.TestCase):
+    def test_compare_bound_preserves_stricter_scan_setting(self):
+        monitor = ResumeMonitor()
+        bound_compare_wait(monitor)
+        self.assertEqual(monitor.settings, {'compare_timeout': 180, 'expired_scan_cycle': 20})
+
+    @patch('xcolo_live.verify_roots')
+    @patch('xcolo_live.trusted_disks')
+    def test_precopy_keeps_replica_detached_until_mirror_final_flush(self, trusted, verify):
+        disk = SimpleNamespace(target='sda', colo='quorum', nbd='replica')
+        trusted.return_value = [disk], {'definition': 'definition'}
+        monitor = ResumeMonitor()
+        migrate(SimpleNamespace(migration_uri='tcp:peer:9200'), monitor)
+        commands = [command for command, _ in monitor.calls]
+        chain = ['blockdev-mirror', 'migrate', 'block-job-cancel', 'job-dismiss',
+                 'x-blockdev-change', 'migrate-continue']
+        self.assertEqual([command for command in commands if command in chain], chain)
+        self.assertEqual(monitor.connected, {'replica'})
+
+    @patch('xcolo_live.verify_roots')
+    @patch('xcolo_live.trusted_disks')
+    def test_replica_flush_failure_cancels_precopy_without_attaching(self, trusted, verify):
+        disk = SimpleNamespace(target='sda', colo='quorum', nbd='replica')
+        trusted.return_value = [disk], {'definition': 'definition'}
+        monitor = ResumeMonitor('replica flush error')
+        with self.assertRaisesRegex(ReleaseError, 'reported an error'):
+            migrate(SimpleNamespace(migration_uri='tcp:peer:9200'), monitor)
+        self.assertEqual(monitor.migration, 'cancelled')
+        self.assertFalse(monitor.connected or monitor.active)
 
 
 class CutbackDefinitionTest(unittest.TestCase):

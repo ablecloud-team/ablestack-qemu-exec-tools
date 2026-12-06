@@ -11157,14 +11157,6 @@ ftctl_xcolo_execute_handshake_with_disk_plan() {
     fi
   done
 
-  if [[ "${live}" == yes ]]; then
-    ftctl_state_set "${vm}" "conversion_stage=live_disk_mirroring"
-    ftctl_xcolo_live_primary_graph "${vm}" synchronize "${disk_plan}" || {
-      ftctl_state_set "${vm}" "last_error=xcolo_live_disk_mirror_failed"
-      return 1
-    }
-    ftctl_log_event colo live_seed.mirror_attached ok "${vm}" "" ""
-  fi
   ftctl_xcolo_validate_pre_migrate_contract "${vm}" "${secondary_vm}" "${disk_plan}" "pre_migrate_contract" || return 1
   ftctl_xcolo_attach_primary_net_filters "${vm}" || return 1
   ftctl_xcolo_set_and_verify_migrate_capabilities "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" "${vm}" "primary" "primary" || return 1
@@ -11186,7 +11178,9 @@ ftctl_xcolo_execute_handshake_with_disk_plan() {
   fi
   ftctl_xcolo_wait_primary_premigrate_boot_ready "${vm}" "${secondary_vm}" "${disk_plan}" || return 1
   if [[ "${live}" == yes ]]; then
+    ftctl_state_set "${vm}" "conversion_stage=live_disk_mirroring"
     ftctl_xcolo_live_primary_graph "${vm}" migrate "${disk_plan}" || return 1
+    ftctl_log_event colo live_seed.mirror_attached ok "${vm}" "" "phase=pre_switchover"
   else
     ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" \
       "{\"execute\":\"migrate\",\"arguments\":{\"uri\":\"${FTCTL_PROFILE_XCOLO_MIGRATE_URI}\"}}" \

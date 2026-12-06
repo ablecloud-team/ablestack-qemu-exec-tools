@@ -201,46 +201,53 @@ def resume(args, primary):
         primary.qmp("cont")
 
 
-def synchronize(args, primary):
-    disks, receipt = trusted_disks(args, primary)
-    verify_roots(primary, disks, receipt["definition"])
+def verify_unattached_replicas(primary, disks):
     graph = primary.graph()
     nodes = named_nodes(primary)
     for disk in disks:
         if graph.children(disk.colo, "children.1") or nodes[disk.nbd].get("drv") != "nbd":
             raise ReleaseError(f"{disk.target}: expected an unattached replica export")
 
-    mirrors = LiveMirrors(primary)
-    paused = False
-    try:
-        for disk in disks:
-            mirrors.start(f"ftctl-live-seed-{disk.target}", disk.colo, disk.nbd)
-        mirrors.wait_ready(300)
-        pause_started = time.monotonic()
-        primary.pause()
-        paused = True
-        mirrors.finish()
-        for disk in disks:
-            primary.qmp("x-blockdev-change", parent=disk.colo, node=disk.nbd)
-        graph = primary.graph()
-        if any(graph.children(disk.colo, "children.1") != {disk.nbd} for disk in disks):
-            raise ReleaseError("replica children are unconfirmed after synchronization")
-    finally:
-        try:
-            if paused:
-                primary.qmp("cont")
-                print(f"xcolo_live_disk_barrier_ms={round(1000 * (time.monotonic() - pause_started))}", flush=True)
-        finally:
-            mirrors.abort()
-    print("xcolo_online_disk_mirrors_attached")
+
+def attach_replicas(primary, disks):
+    for disk in disks:
+        primary.qmp("x-blockdev-change", parent=disk.colo, node=disk.nbd)
+    graph = primary.graph()
+    if any(graph.children(disk.colo, "children.1") != {disk.nbd} for disk in disks):
+        raise ReleaseError("replica children are unconfirmed after synchronization")
+
+
+def bound_compare_wait(primary):
+    path = "/objects/comp0"
+    # A non-matching output should request an earlier COLO checkpoint.
+    # QEMU still releases queued output through its checkpoint protocol.
+    limits_ms = {"compare_timeout": 180, "expired_scan_cycle": 50}
+    properties = {item["name"] for item in primary.qmp("qom-list", path=path)}
+    if not limits_ms.keys() <= properties:
+        return
+    actual = {}
+    for name, limit in limits_ms.items():
+        current = primary.qmp("qom-get", path=path, property=name)
+        if current > limit:
+            primary.qmp("qom-set", path=path, property=name, value=limit)
+            current = primary.qmp("qom-get", path=path, property=name)
+            if current != limit:
+                raise ReleaseError(f"COLO comparator {name} did not adopt its limit")
+        actual[name] = current
+    print("xcolo_live_compare_timeout_ms={compare_timeout} "
+          "xcolo_live_compare_scan_ms={expired_scan_cycle}".format(**actual), flush=True)
 
 
 def migrate(args, primary):
     disks, receipt = trusted_disks(args, primary)
     verify_roots(primary, disks, receipt["definition"])
+    verify_unattached_replicas(primary, disks)
+    bound_compare_wait(primary)
     filters = ("redire0", "m0", "redire1")
     enabled = []
     released = False
+    migration_started = False
+    mirrors = LiveMirrors(primary)
     primary.qmp("migrate-set-capabilities", capabilities=[
         {"capability": "pause-before-switchover", "state": True},
     ])
@@ -255,17 +262,28 @@ def migrate(args, primary):
         return state == "pre-switchover"
 
     try:
+        for disk in disks:
+            mirrors.start(f"ftctl-live-seed-{disk.target}", disk.colo, disk.nbd)
+        mirrors.wait_ready(300)
+
+        # Keep the original disk authoritative while RAM is copied. A slow
+        # standby flush must not block guest writes during the precopy.
+        migration_started = True
         primary.qmp("migrate", uri=args.migration_uri)
         wait_for(at_boundary, "COLO precopy did not reach its filter barrier", 180, interval=0.05)
         start = time.monotonic()
         if primary.qmp("query-status").get("running") is not False:
-            raise ReleaseError("the guest is running at the COLO filter barrier")
+            raise ReleaseError("the guest is running at the COLO cutover barrier")
+        mirrors.finish()
+        attach_replicas(primary, disks)
+        network_started = time.monotonic()
+        print(f"xcolo_live_disk_barrier_ms={round(1000 * (network_started - start))}", flush=True)
         for name in filters:
             primary.qmp("qom-set", path=f"/objects/{name}", property="status", value="on")
             enabled.append(name)
         released = True
         primary.qmp("migrate-continue", state="pre-switchover")
-        print(f"xcolo_live_network_barrier_ms={round(1000 * (time.monotonic() - start))}", flush=True)
+        print(f"xcolo_live_network_barrier_ms={round(1000 * (time.monotonic() - network_started))}", flush=True)
 
         def resumed():
             state = primary.qmp("query-migrate").get("status")
@@ -281,8 +299,11 @@ def migrate(args, primary):
                 for name in reversed(enabled):
                     primary.qmp("qom-set", path=f"/objects/{name}", property="status", value="off")
             finally:
-                primary.qmp("migrate_cancel")
+                if migration_started:
+                    primary.qmp("migrate_cancel")
         raise
+    finally:
+        mirrors.abort()
 
 
 def retire_unstarted_peer(args, primary):
@@ -307,7 +328,7 @@ def retire_unstarted_peer(args, primary):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("capture", "recover", "attach", "resume", "synchronize", "migrate", "retire-peer"))
+    parser.add_argument("action", choices=("capture", "recover", "attach", "resume", "migrate", "retire-peer"))
     parser.add_argument("primary")
     parser.add_argument("receipt", type=Path)
     parser.add_argument("definition", type=Path)
@@ -322,7 +343,7 @@ def main():
         raise ReleaseError("invalid FT VM name")
     primary = LiveDomain("qemu:///system", args.primary)
     operations = {"capture": capture, "recover": recover, "attach": attach, "resume": resume,
-                  "synchronize": synchronize, "migrate": migrate, "retire-peer": retire_unstarted_peer}
+                  "migrate": migrate, "retire-peer": retire_unstarted_peer}
     operations[args.action](args, primary)
 
 
