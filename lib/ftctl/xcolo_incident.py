@@ -103,6 +103,8 @@ def boot_id():
 
 
 def hook(vm, operation, phase, reason):
+    if not VM_NAME.fullmatch(vm) or vm in {".", ".."}:
+        return 0
     path = state_path(vm)
     # An unregistered guest needs neither privileged state writes nor policy checks.
     if not path.exists():

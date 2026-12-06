@@ -69,6 +69,9 @@ class IncidentHookTest(unittest.TestCase):
                 self.assertEqual(self.release(reason, identity), 0)
                 self.assertFalse(incident.read_record(self.path).get("fenced"))
 
+    def test_hook_leaves_unmanaged_domain_names_alone(self):
+        self.assertEqual(incident.hook("guest name", "prepare", "begin", "-"), 0)
+
     def test_removal_cannot_clear_a_confirmed_fence(self):
         self.release("crashed")
         incident.remove_arm(VM)
