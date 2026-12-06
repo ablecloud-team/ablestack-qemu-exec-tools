@@ -159,7 +159,12 @@ def boot_xml(original, running, standby, disks, nvram):
             if element is not None:
                 disk.remove(element)
         disk.insert(1, ET.Element("source", {"dev" if rbd else "file": volume["path"]}))
-        disk.find("driver").set("type", volume["format"])
+        driver = disk.find("driver")
+        driver.set("type", volume["format"])
+        if volume["format"] != "qcow2":
+            metadata_cache = driver.find("metadata_cache")
+            if metadata_cache is not None:
+                driver.remove(metadata_cache)
     if names != disks.keys():
         raise ReleaseError("the source boot definition does not cover every registered standby disk")
 

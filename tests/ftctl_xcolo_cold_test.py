@@ -26,7 +26,8 @@ from xcolo_release import ReleaseError
 
 VM = """<domain type="kvm" id="1"><name>source</name><uuid>00000000-0000-0000-0000-000000000001</uuid>
 <os><type>hvm</type></os><devices>
-<disk type="file" device="disk"><driver name="qemu" type="qcow2"/><source file="/original"/>
+<disk type="file" device="disk"><driver name="qemu" type="qcow2"><metadata_cache><max_size unit="bytes">1048576</max_size></metadata_cache></driver>
+<source file="/original"/>
 <backingStore type="file"/><target dev="sda" bus="scsi"/></disk>
 <graphics type="vnc" listen="192.0.2.10" port="5901"><listen type="address" address="192.0.2.10"/></graphics>
 <interface type="bridge"><mac address="02:00:00:00:00:01"/><source bridge="original"/></interface>
@@ -69,6 +70,7 @@ class ColdBootTest(unittest.TestCase):
         boot = ET.fromstring(boot_xml(VM, PEER, "standby", disks, []))
         self.assertEqual("block", boot.find("devices/disk").get("type"))
         self.assertEqual("/dev/rbd/rbd/replica-disk", boot.find("devices/disk/source").get("dev"))
+        self.assertIsNone(boot.find("devices/disk/driver/metadata_cache"))
 
     def test_cold_recovery_requires_exact_committed_volume(self):
         plan = volume_plan("sda|/original|qcow2|file|/mnt/replica")
