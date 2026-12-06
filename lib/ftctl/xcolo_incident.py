@@ -35,6 +35,9 @@ HOOK = Path("/etc/libvirt/hooks/qemu.d/50-ablestack-ftctl-incident")
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 VM_NAME = re.compile(r"[A-Za-z0-9_.-]{1,120}\Z")
 GENERATION = re.compile(r"[A-Za-z0-9_.-]{1,170}\Z")
+PLAN_ACTIONS = {"stop", "switchover", "maintenance", "relocate"}
+PLAN_TERMINAL = {"completed", "aborted", "interrupted"}
+PLAN_LEASE = 900
 
 
 def state_path(vm):
@@ -123,6 +126,12 @@ def hook(vm, operation, phase, reason):
             if not permit:
                 logging.error("FT source %s is fenced for %s", vm, state["generation"])
                 return 1
+        plan = state.get("plan")
+        if plan and plan["phase"] == "stopped" and not state.get("fenced") and (
+                (operation, phase) in {("prepare", "begin"), ("start", "begin"), ("restore", "begin"),
+                                       ("migrate", "begin"), ("attach", "begin")}):
+            plan["phase"] = "interrupted"
+            write_record(path, state)
         if (operation, phase) == ("started", "begin") and state.get("cutback_until"):
             state["cutback_started"] = True
             write_record(path, state)
@@ -134,6 +143,12 @@ def hook(vm, operation, phase, reason):
                 if xml.findtext("uuid") == state["vm_uuid"]:
                     state["fenced"] = True
                     state["fence_id"] = str(uuid.uuid4())
+            elif plan and plan["phase"] == "prepared" and reason in {"shutdown", "destroyed"} \
+                    and plan["boot_id"] == boot_id() and state["stopped_at"] <= plan["expires_at"]:
+                xml = ET.parse(sys.stdin).getroot()
+                if xml.findtext("uuid") == state["vm_uuid"]:
+                    plan["phase"] = "stopped"
+                    plan["stop_reason"] = reason
             write_record(path, state)
     return 0
 
@@ -162,12 +177,19 @@ def qmp(vm, name):
     return {}
 
 
-def request_data(path, vm):
+def trusted_request(path):
     record = Path(path)
     stat = record.lstat()
     if os.geteuid() != 0 or record.is_symlink() or not record.is_file() or stat.st_uid != 0 or stat.st_mode & 0o077:
         raise ValueError("untrusted incident request")
-    request = read_record(record)
+    return read_record(record)
+
+
+def request_data(path, vm):
+    return request_identity(trusted_request(path), vm)
+
+
+def request_identity(request, vm):
     generation = request["generation"]
     if not GENERATION.fullmatch(generation) or not generation.startswith(f"protect-{vm}-"):
         raise ValueError("invalid protection generation")
@@ -186,6 +208,16 @@ def guest_signal(vm):
         return "not_configured"
     reply = virsh("qemu-agent-command", vm, '{"execute":"guest-ping"}', "--timeout", "2")
     return "responsive" if succeeded(reply) else "unresponsive"
+
+
+def fence_evidence(vm, identity, recorded):
+    return {
+        "state": "vm_stopped_fenced", "method": "libvirt_hook",
+        "source_host_uuid": identity["host_uuid"], "source_vm_uuid": identity["vm_uuid"],
+        "source_vm": vm, "generation": identity["generation"], "boot_id": recorded["boot_id"],
+        "fence_id": recorded["fence_id"], "observed_at": int(time.time()),
+        "stopped_at": recorded["stopped_at"],
+    }
 
 
 def observe(vm, request):
@@ -211,15 +243,11 @@ def observe(vm, request):
         # A release hook from this boot attests process termination and prevents all later starts.
         if recorded["boot_id"] != boot_id():
             return {**result, "fault": "vm_fence_previous_boot"}
+        plan = recorded.get("plan")
+        planned = plan and plan.get("fence_id") == recorded["fence_id"]
         return {
-            **result, "fault": "qemu_crashed",
-            "fence": {
-                "state": "vm_stopped_fenced", "method": "libvirt_hook",
-                "source_host_uuid": identity["host_uuid"], "source_vm_uuid": identity["vm_uuid"],
-                "source_vm": vm, "generation": identity["generation"], "boot_id": recorded["boot_id"],
-                "fence_id": recorded["fence_id"], "observed_at": int(time.time()),
-                "stopped_at": recorded["stopped_at"],
-            },
+            **result, "fault": "planned_stop_fenced" if planned else "qemu_crashed",
+            "fence": fence_evidence(vm, identity, recorded),
         }
 
     if not running:
@@ -239,8 +267,11 @@ def observe(vm, request):
             fcntl.flock(lock, fcntl.LOCK_EX)
             latest = read_record(path)
             # If the source exited during this query its hook owns the newer outcome.
-            if not latest.get("fenced") and latest == recorded and latest != current:
-                write_record(path, current)
+            if not latest.get("fenced") and latest == recorded:
+                if "plan" in latest and all(latest.get(key) == value for key, value in current.items()):
+                    current["plan"] = latest["plan"]
+                if latest != current:
+                    write_record(path, current)
     guest = guest_signal(vm) if status in {"running", "colo"} else "unmeasured"
     if status == "guest-panicked":
         fault = "guest_panicked"
@@ -266,10 +297,99 @@ def reset_guest(vm, request):
     return {"result": "ok", "reason": "guest_reset_accepted"}
 
 
+def plan_request(vm, path):
+    request = trusted_request(path)
+    identity = request_identity(request, vm)
+    action = request["operation"]
+    if action not in PLAN_ACTIONS:
+        raise ValueError("invalid planned operation")
+    target_host = str(uuid.UUID(request["target_host_uuid"]))
+    if target_host == identity["host_uuid"]:
+        raise ValueError("planned peer must be on another host")
+    plan = {
+        "operation_id": str(uuid.UUID(request["operation_id"])),
+        "operation": action,
+        "target_host_uuid": target_host,
+        "target_vm_uuid": str(uuid.UUID(request["target_vm_uuid"])),
+    }
+    return identity, plan
+
+
+def plan_response(vm, identity, state):
+    plan = dict(state["plan"])
+    if plan["phase"] not in PLAN_TERMINAL and "fence_id" not in plan:
+        if plan["boot_id"] != boot_id() or plan["expires_at"] < time.time():
+            plan["phase"] = "expired"
+    response = {"result": "ok", "version": 1, "vm": vm, "generation": identity["generation"], "plan": plan}
+    if state.get("fenced") and state.get("fence_id") == plan.get("fence_id") and state["boot_id"] == boot_id():
+        response["fence"] = fence_evidence(vm, identity, state)
+    return response
+
+
+def planned_operation(action, vm, request):
+    identity, requested = plan_request(vm, request)
+    path = state_path(vm)
+    if not path.is_file():
+        raise ValueError("source FT protection generation is not armed")
+    if action == "plan-fence":
+        active = virsh("list", "--uuid")
+        if not succeeded(active) or identity["vm_uuid"] in active.stdout.split():
+            raise ValueError("planned source stop is not confirmed")
+    if action == "plan-begin":
+        # The existing observe path validates the domain and refreshes its arm.
+        observation = observe(vm, request)
+    with (STATE / f"{vm}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = read_record(path)
+        if any(state.get(key) != value for key, value in identity.items()):
+            raise ValueError("planned request does not match the source protection generation")
+        plan = state.get("plan")
+        if action == "plan-begin" and (not plan or plan["operation_id"] != requested["operation_id"]):
+            if (state.get("fenced") or observation.get("colo_role") != "primary"
+                    or observation.get("qmp_state") not in {"running", "colo"}):
+                raise ValueError("planned operation requires an unfenced active COLO source")
+            if plan and plan["phase"] not in PLAN_TERMINAL:
+                raise ValueError("another planned operation must be finished or aborted")
+            state["plan"] = {**requested, "phase": "prepared", "boot_id": boot_id(),
+                             "expires_at": int(time.time()) + PLAN_LEASE}
+            write_record(path, state)
+            return plan_response(vm, identity, state)
+        if not plan or any(plan.get(key) != value for key, value in requested.items()):
+            raise ValueError("planned operation identity does not match")
+        phase = plan["phase"]
+        if action == "plan-begin" or action == "plan-status":
+            return plan_response(vm, identity, state)
+        if action == "plan-abort":
+            if phase == "aborted":
+                return plan_response(vm, identity, state)
+            if state.get("fenced") or phase == "completed":
+                raise ValueError("aborting cannot clear the confirmed fence or completed work")
+            plan["phase"] = "aborted"
+        elif action == "plan-fence":
+            if plan.get("fence_id") and plan.get("fence_id") == state.get("fence_id"):
+                return plan_response(vm, identity, state)
+            if (state.get("fenced") or phase != "stopped" or plan["operation"] != "switchover"
+                    or plan["boot_id"] != boot_id() or plan["expires_at"] < time.time()):
+                raise ValueError("planned stop evidence does not authorize fencing")
+            fence_id = str(uuid.uuid4())
+            state.update(fenced=True, fence_id=fence_id)
+            plan.update(phase="fenced", fence_id=fence_id)
+        elif action == "plan-complete":
+            if phase == "completed":
+                return plan_response(vm, identity, state)
+            expected_phase = "fenced" if plan["operation"] == "switchover" else "stopped"
+            if phase != expected_phase or plan["boot_id"] != boot_id():
+                raise ValueError("planned operation has no verified completion evidence")
+            plan["phase"] = "completed"
+        write_record(path, state)
+        return plan_response(vm, identity, state)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["observe", "reset-guest", "remove-arm", "hook", "allow-cutback",
-                                           "revoke-cutback", "complete-cutback"])
+                                           "revoke-cutback", "complete-cutback", "plan-begin", "plan-status",
+                                           "plan-fence", "plan-abort", "plan-complete"])
     parser.add_argument("vm")
     parser.add_argument("args", nargs="*")
     args = parser.parse_args()
@@ -281,6 +401,9 @@ def main():
             return 0
         if args.action in {"allow-cutback", "revoke-cutback", "complete-cutback"}:
             cutback(args.action, args.vm, *args.args)
+            return 0
+        if args.action.startswith("plan-"):
+            print(json.dumps(planned_operation(args.action, args.vm, *args.args)))
             return 0
         action = reset_guest if args.action == "reset-guest" else observe
         print(json.dumps(action(args.vm, *args.args)))
