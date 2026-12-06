@@ -34,7 +34,7 @@ class Source:
 
 
 class LiveMirrorTest(unittest.TestCase):
-    def test_cutover_finishes_every_synchronous_mirror_before_dismissing(self):
+    def test_cutover_flushes_every_background_mirror_before_dismissing(self):
         qmp = Source()
         mirrors = LiveMirrors(qmp)
         mirrors.start('a', 'source-a', 'target-a')
@@ -42,7 +42,7 @@ class LiveMirrorTest(unittest.TestCase):
         mirrors.wait_ready(1)
         mirrors.finish()
         writes = [(name, args) for name, args in qmp.calls if not name.startswith('query')]
-        self.assertTrue(all(args['copy-mode'] == 'write-blocking' and not args['auto-dismiss'] for _, args in writes[:2]))
+        self.assertTrue(all(args['copy-mode'] == 'background' and not args['auto-dismiss'] for _, args in writes[:2]))
         self.assertEqual(writes[2:4], [('block-job-cancel', {'device': disk, 'force': False}) for disk in ('a', 'b')])
         self.assertEqual(writes[4:], [('job-dismiss', {'id': disk}) for disk in ('a', 'b')])
 

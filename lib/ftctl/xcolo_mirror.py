@@ -14,11 +14,11 @@ class LiveMirrors:
     def start(self, job_id, source_node, target_node):
         if job_id in self.jobs():
             raise ReleaseError(f"{job_id}: a mirror already exists")
-        # Once caught up, every acknowledged write reaches the mirror before
-        # the next write. The source remains authoritative until cutover.
+        # The source stays authoritative during the copy. Keep its guest
+        # writes independent of replica latency until the final flush.
         self.source.qmp(
             "blockdev-mirror", device=source_node, target=target_node, sync="full",
-            **{"job-id": job_id, "copy-mode": "write-blocking", "on-source-error": "report",
+            **{"job-id": job_id, "copy-mode": "background", "on-source-error": "report",
                "on-target-error": "report", "auto-dismiss": False},
         )
         self.running.add(job_id)

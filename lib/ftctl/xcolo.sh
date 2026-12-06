@@ -14156,6 +14156,70 @@ ftctl_xcolo_using_live_reprotection() {
   [[ "$(ftctl_state_get "$1" xcolo_live_reprotect 2>/dev/null || true)" == "yes" ]]
 }
 
+# KVM's bitmap mode marks the whole slot dirty at startup. A new COLO
+# receiver can avoid that first full RAM-cache flush by logging via dirty rings.
+ftctl_xcolo_enable_live_standby_dirty_ring() {
+  local vm="$1" xml="$2" candidate host user out="" err="" rc=0
+  local probe
+  probe="$(cat <<'PROBE'
+python3 - <<'PYTHON'
+import fcntl
+import platform
+
+KVM_CHECK_EXTENSION = 0xAE03
+KVM_CAP_DIRTY_LOG_RING = 192
+KVM_CAP_DIRTY_LOG_RING_ACQ_REL = 223
+if platform.machine() != "x86_64":
+    raise SystemExit(1)
+with open("/dev/kvm", "rb") as kvm:
+    capacity = max(fcntl.ioctl(kvm, KVM_CHECK_EXTENSION, capability)
+                   for capability in (KVM_CAP_DIRTY_LOG_RING, KVM_CAP_DIRTY_LOG_RING_ACQ_REL))
+# Each of the requested 4096 entries is a 16-byte struct kvm_dirty_gfn.
+raise SystemExit(capacity < 4096 * 16)
+PYTHON
+PROBE
+)"
+  ftctl_blockcopy_remote_target_host_user host user || return 0
+  ftctl_blockcopy_remote_exec "${host}" "${user}" out err rc "${probe}" || true
+  [[ "${rc}" == 0 ]] || return 0
+
+  candidate="$(mktemp "${xml}.dirty-ring.XXXXXXXX")" || return 0
+  if python3 - "${xml}" "${candidate}" <<'PYTHON'
+import sys
+import xml.etree.ElementTree as ET
+
+ET.register_namespace("qemu", "http://libvirt.org/schemas/domain/qemu/1.0")
+tree = ET.parse(sys.argv[1])
+root = tree.getroot()
+machine = root.find("./os/type")
+if (root.get("type") != "kvm" or machine is None or machine.get("arch") != "x86_64"
+        or root.find("./features/kvm/dirty-ring") is not None
+        or root.find(".//hostdev") is not None
+        or root.find('./devices/interface[@type="hostdev"]') is not None):
+    sys.exit(1)
+features = root.find("features")
+if features is None:
+    features = ET.SubElement(root, "features")
+kvm = features.find("kvm")
+if kvm is None:
+    kvm = ET.SubElement(features, "kvm")
+ET.SubElement(kvm, "dirty-ring", state="on", size="4096")
+tree.write(sys.argv[2], encoding="utf-8")
+PYTHON
+  then
+    out=""
+    err=""
+    rc=0
+    ftctl_virsh 12 out err rc -- -c "${FTCTL_PROFILE_SECONDARY_URI}" domxml-to-native qemu-argv "${candidate}" || true
+    if [[ "${rc}" == 0 ]] && grep -Eq '(^|[ ,])dirty-ring-size=4096([ ,]|$)' <<<"${out}" &&
+        chmod --reference="${xml}" "${candidate}" && mv -f -- "${candidate}" "${xml}"; then
+      ftctl_log_event colo secondary.dirty_ring ok "${vm}" "" "size=4096"
+      return 0
+    fi
+  fi
+  rm -f -- "${candidate}"
+}
+
 ftctl_xcolo_live_source_size() {
   local vm="$1" target="$2" response="" status=0
   ftctl_xcolo_qmp "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" '{"execute":"query-named-block-nodes"}' response status
@@ -14476,6 +14540,9 @@ ftctl_xcolo_execute_block_cold_conversion() {
     ftctl_xcolo_rollback_startup_gate_failure "${vm}" "${startup_error}" || true
     return 1
   }
+  if [[ "${live}" == "yes" ]]; then
+    ftctl_xcolo_enable_live_standby_dirty_ring "${vm}" "${standby_generated_xml}"
+  fi
   ftctl_state_set "${vm}" "conversion_stage=startup_disk_graph_ready"
 
   ftctl_state_set "${vm}" "conversion_stage=primary_rbd_runtime_ownership_preparing"
