@@ -28,6 +28,7 @@ VM = """<domain type="kvm" id="1"><name>source</name><uuid>00000000-0000-0000-00
 <os><type>hvm</type></os><devices>
 <disk type="file" device="disk"><driver name="qemu" type="qcow2"/><source file="/original"/>
 <backingStore type="file"/><target dev="sda" bus="scsi"/></disk>
+<graphics type="vnc" listen="192.0.2.10" port="5901"><listen type="address" address="192.0.2.10"/></graphics>
 <interface type="bridge"><mac address="02:00:00:00:00:01"/><source bridge="original"/></interface>
 </devices></domain>"""
 PEER = VM.replace(">source<", ">standby<").replace('bridge="original"', 'bridge="replica"')
@@ -60,6 +61,8 @@ class ColdBootTest(unittest.TestCase):
         self.assertEqual("/mnt/replica", boot.find("devices/disk/source").get("file"))
         self.assertIsNone(boot.find("devices/disk/backingStore"))
         self.assertEqual("replica", boot.find("devices/interface/source").get("bridge"))
+        self.assertEqual("0.0.0.0", boot.find("devices/graphics/listen").get("address"))
+        self.assertEqual("-1", boot.find("devices/graphics").get("port"))
 
     def test_native_definition_maps_registered_rbd_as_raw_block(self):
         disks = {"sda": {"path": "/dev/rbd/rbd/replica-disk", "format": "raw", "size": 32768}}

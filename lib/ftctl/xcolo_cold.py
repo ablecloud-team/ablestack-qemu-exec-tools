@@ -194,10 +194,7 @@ def boot_xml(original, running, standby, disks, nvram):
     elif nvram:
         raise ReleaseError("unexpected replica NVRAM for BIOS guest")
 
-    for graphics in devices.findall("graphics"):
-        if graphics.get("type") == "vnc":
-            graphics.set("port", "-1")
-            graphics.set("autoport", "yes")
+    normalize_graphics(boot)
     for channel in devices.findall("channel"):
         source = channel.find("source")
         if source is not None and channel.get("type") == "unix":
@@ -206,6 +203,19 @@ def boot_xml(original, running, standby, disks, nvram):
         if label.get("type") == "dynamic":
             boot.remove(label)
     return ET.tostring(boot, encoding="unicode")
+
+
+def normalize_graphics(definition):
+    for graphics in definition.findall("devices/graphics"):
+        if graphics.get("type") != "vnc":
+            continue
+        # Match the regular standby's host-local console normalization.
+        graphics.set("port", "-1")
+        graphics.set("autoport", "yes")
+        graphics.set("listen", "0.0.0.0")
+        for listen in graphics.findall("listen"):
+            if listen.get("type") == "address":
+                listen.set("address", "0.0.0.0")
 
 
 def validate_paths(disks):
@@ -300,7 +310,10 @@ def start_cold(name, spec, directory):
         if stage.get("state") not in {"prepared", "starting"}:
             raise ReleaseError("no verified cold boot plan to resume")
         validate_paths(stage["disks"])
-        nvram_path = ET.parse(boot).getroot().findtext("os/nvram")
+        definition = ET.parse(boot).getroot()
+        normalize_graphics(definition)
+        write_boot(boot, ET.tostring(definition, encoding="unicode"))
+        nvram_path = definition.findtext("os/nvram")
         if nvram_path and not Path(nvram_path).exists():
             command("qemu-img", "convert", "-f", "qcow2", "-O", "qcow2", boot.with_suffix(".nvram"), nvram_path)
         write_record(marker, {**stage, "state": "starting"})
