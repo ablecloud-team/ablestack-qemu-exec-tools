@@ -268,6 +268,22 @@ ftctl_orchestrator_protect_start() {
   args+=("--json")
 
   (
+    # A live standby resume holds the VM lock while queuing its worker.
+    # Close the inherited handle so the worker can acquire its own lock.
+    exec 201>&-
+    if [[ "${FTCTL_REQUIRE_RELEASED_GRAPH:-0}" == 1 ]]; then
+      for ((attempt=0; attempt<50; attempt++)); do
+        if [[ "$(ftctl_state_get "${vm}" protect_job_id 2>/dev/null || true)" == "${job_id}" &&
+              "$(ftctl_state_get "${vm}" protect_job_state 2>/dev/null || true)" == accepted ]]; then
+          break
+        fi
+        sleep 0.1
+      done
+      if (( attempt == 50 )); then
+        printf '%s\n' 'Live standby protection job was not accepted' > "${job_log}"
+        exit 1
+      fi
+    fi
     export FTCTL_PROTECT_JOB_ID="${job_id}"
     export FTCTL_PROTECT_JOB_LOG="${job_log}"
     exec nohup "${args[@]}" > "${job_log}" 2>&1 < /dev/null

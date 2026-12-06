@@ -860,6 +860,18 @@ apply_common_config() {
     ftctl_ensure_runtime_dirs
   fi
   if ftctl_command_requires_lock "${CLI_COMMAND}" "${CLI_ACTION}"; then
+    if [[ "${CLI_COMMAND}" == protect && "${FTCTL_REQUIRE_RELEASED_GRAPH:-0}" == 1 &&
+          -n "${FTCTL_PROTECT_JOB_ID:-}" ]]; then
+      local attempt lock_rc
+      for ((attempt=0; attempt<6; attempt++)); do
+        lock_rc=0
+        ftctl_lock_acquire || lock_rc=$?
+        (( lock_rc != 0 )) || return 0
+        (( lock_rc == EXIT_LOCKED )) || exit "${lock_rc}"
+        sleep 1
+      done
+      exit "${EXIT_LOCKED}"
+    fi
     ftctl_lock_acquire || exit $?
   fi
 }
