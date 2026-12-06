@@ -172,6 +172,8 @@ ftctl_load_libs() {
     xcolo_release.py
     xcolo_live.py
     xcolo_promotion.sh
+    xcolo_incident.py
+    xcolo_cold.py
     fencing.sh
     failover.sh
     events.sh
@@ -303,6 +305,9 @@ Commands:
   dr-failback-commit Commit Cloud-owned source restoration to FTCTL authority state
   dr-failback-commit-status
                        Read the durable Cloud-owned failback commit outcome
+  incident-cold-boot  Boot the replica of a fenced original using committed volumes
+  incident-observe   Observe a local FT source and validate its VM fence
+  incident-reset-guest   Reset a verified unresponsive active FT guest
   promote-secondary  Promote a local FT secondary after a verified source fence
   dr-failback-abort  Abort Cloud-owned failback lifecycle and retain target authority
   dr-release         Release DR runtime state
@@ -436,7 +441,7 @@ parse_args() {
         print_version
         exit "${EXIT_OK}"
         ;;
-      protect|protect-start|status|reconcile|promote-secondary|failover|failover-prepare|failback|failback-sync|failback-finalize|failback-reprotect|unprotect|fence-confirm|fence-clear|pause-protection|resume-protection|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
+      protect|protect-start|status|reconcile|incident-cold-boot|incident-observe|incident-reset-guest|promote-secondary|failover|failover-prepare|failback|failback-sync|failback-finalize|failback-reprotect|unprotect|fence-confirm|fence-clear|pause-protection|resume-protection|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
         [[ -z "${CLI_COMMAND}" ]] || {
           echo "ERROR: multiple commands specified" >&2
           exit "${EXIT_USAGE}"
@@ -1148,6 +1153,31 @@ dispatch() {
       ftctl_dr_scheduler_reconcile_all "0" || true
       ftctl_orchestrator_reconcile "${CLI_VM}" "${CLI_JSON}"
       ;;
+    incident-cold-boot)
+      require_vm
+      if ! ftctl_xcolo_promotion_trusted_request "${CLI_PROMOTION_REQUEST}"; then
+        exit "${EXIT_USAGE}"
+      fi
+      if [[ "${FTCTL_DRY_RUN}" == "1" ]]; then
+        printf '%s\n' '{"result":"skip","reason":"dry_run"}'
+        return 0
+      fi
+      ftctl_profile_load_vm "${CLI_VM}"
+      ftctl_profile_validate "${CLI_VM}"
+      ftctl_xcolo_cold_boot "${CLI_VM}" "${CLI_PROMOTION_REQUEST}"
+      ;;
+    incident-observe|incident-reset-guest)
+      require_vm
+      if ! ftctl_xcolo_promotion_trusted_request "${CLI_PROMOTION_REQUEST}"; then
+        exit "${EXIT_USAGE}"
+      fi
+      if [[ "${FTCTL_DRY_RUN}" == "1" ]]; then
+        printf '%s\n' '{"result":"skip","reason":"dry_run"}'
+        return 0
+      fi
+      incident_action="${CLI_COMMAND#incident-}"
+      python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_incident.py" "${incident_action}" "${CLI_VM}" "${CLI_PROMOTION_REQUEST}"
+      ;;
     promote-secondary)
       require_vm
       ftctl_xcolo_promote_secondary "${CLI_VM}" "${CLI_PROMOTION_REQUEST}"
@@ -1229,6 +1259,9 @@ dispatch() {
       }
       ftctl_profile_load_vm "${CLI_VM}" 2>/dev/null || true
       ftctl_state_unprotect_vm "${CLI_VM}" "${CLI_JSON}" "${CLI_FORCE_CLEANUP}"
+      if [[ "${FTCTL_DRY_RUN}" != "1" ]]; then
+        python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_incident.py" remove-arm "${CLI_VM}"
+      fi
       ;;
     fence-confirm)
       require_vm

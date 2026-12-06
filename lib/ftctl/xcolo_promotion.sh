@@ -15,7 +15,7 @@
 # limitations under the License.
 # ---------------------------------------------------------------------
 
-# The privileged caller supplies the independently verified source-host fence.
+# The privileged caller supplies a verified source host or source VM fence.
 # This host only controls its local secondary and verifies its live generation.
 ftctl_xcolo_promotion_reply() {
   local result="${1}" reason="${2}" standby="${3}" operation="${4-}" role="${5-unknown}"
@@ -50,11 +50,17 @@ ftctl_xcolo_promote_secondary() (
     return 1
   fi
   if ! manifest="$(jq -sce '
+      def uuid: type == "string" and test("^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$");
       select(length == 1) | .[0]
-      | select(.fence.state == "confirmed_off" and .fence.method == "out_of_band" and
-        .fence.source_host_uuid == .source_host_uuid and (.fence.observed_at | type) == "number")
+      | select(.fence.source_host_uuid == .source_host_uuid and (.fence.observed_at | type) == "number")
+      | select(
+          (.fence.state == "confirmed_off" and .fence.method == "out_of_band") or
+          (.fence.state == "vm_stopped_fenced" and .fence.method == "libvirt_hook" and
+           .fence.source_vm == .source_vm and .fence.source_vm_uuid == .secondary_uuid and
+           .fence.generation == .generation and (.fence.boot_id | uuid) and (.fence.fence_id | uuid) and
+           (.fence.stopped_at | type) == "number" and .fence.stopped_at <= .fence.observed_at))
       | {source_vm, secondary_vm, secondary_uuid, source_host_uuid, generation, operation_id,
-          fence: (.fence | {state,method,source_host_uuid,observed_at})}
+          fence: (.fence | {state,method,source_host_uuid,observed_at,source_vm,source_vm_uuid,generation,boot_id,fence_id,stopped_at} | with_entries(select(.value != null)))}
       | select([.source_vm,.secondary_vm,.secondary_uuid,.source_host_uuid,.generation,.operation_id] |
         all(type=="string" and test("^[A-Za-z0-9_.-]{1,170}$")))
     ' "${request}")"; then
@@ -126,6 +132,17 @@ ftctl_xcolo_promote_secondary() (
     ' <<< "${qmp_reply}" >/dev/null 2>&1; then
     ftctl_xcolo_promotion_reply fail secondary_generation_mismatch "${standby}" "${operation}" "${role}"
     return 1
+  fi
+  local process=""
+  if process="$(PYTHONPATH="${BASH_SOURCE[0]%/*}" python3 - "${standby}" 2>/dev/null <<'PYTHON'
+import json
+import sys
+from xcolo_live import Domain, process_identity
+
+print(json.dumps(process_identity(Domain("qemu:///system", sys.argv[1]))))
+PYTHON
+)" && [[ -n "${process}" ]]; then
+    manifest="$(jq -c --argjson process "${process}" '.secondary_process=$process' <<< "${manifest}")" || return 1
   fi
   if ! install -d -m 0700 -- "${receipt_dir}" ||
       ! temp="$(mktemp -- "${receipt}.XXXXXXXX")" ||
