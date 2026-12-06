@@ -16263,12 +16263,16 @@ ftctl_xcolo_recover_promoted_failback_authority() {
   fi
 
   local operation cold_marker
-  operation="$(jq -er '.operation_id | select(test("^[0-9a-fA-F-]{36}$"))' <<< "${out}")" || return 1
-  cold_marker="${FTCTL_XML_BACKUP_DIR}/target-promotions/${operation}.cold.json"
-  ftctl_blockcopy_remote_exec "${peer}" "${peer_user}" out err rc "cat -- $(printf '%q' "${cold_marker}")" || true
-  if [[ "${rc}" == 0 ]] && jq -e --arg generation "${generation}"       '.state=="running" and .generation==$generation' <<< "${out}" >/dev/null; then
-    ftctl_state_set "${vm}" "xcolo_overlay_generation=${generation}" "xcolo_cold_generation=${generation}" || return 1
+  operation="$(jq -r '(.operation_id // "") | select(test("^[0-9a-fA-F-]{36}$"))' <<< "${out}")"
+  if [[ -n "${operation}" ]]; then
+    cold_marker="${FTCTL_XML_BACKUP_DIR}/target-promotions/${operation}.cold.json"
+    ftctl_blockcopy_remote_exec "${peer}" "${peer_user}" out err rc "cat -- $(printf '%q' "${cold_marker}")" || true
+    if [[ "${rc}" == 0 ]] && jq -e --arg generation "${generation}" \
+        '.state=="running" and .generation==$generation' <<< "${out}" >/dev/null; then
+      ftctl_state_set "${vm}" "xcolo_overlay_generation=${generation}" "xcolo_cold_generation=${generation}" || return 1
+    fi
   fi
+
   recovered_plan="$(ftctl_xcolo_failback_plan_from_definition "${primary_xml}")" || return 1
   ftctl_xcolo_resolve_promoted_disk_plan "${vm}" "${secondary}" "${recovered_plan}" "${primary_xml}" >/dev/null || return 1
   ftctl_state_set "${vm}" \
