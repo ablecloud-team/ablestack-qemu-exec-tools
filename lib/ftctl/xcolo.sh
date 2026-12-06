@@ -16379,7 +16379,7 @@ EOF
   ftctl_blockcopy_remote_exec "${peer}" "${peer_user}" out err rc "${remote}" || true
   if [[ "${rc}" != 0 ]]; then
     printf '%s\n' '{"result":"failed","reason":"xcolo_cold_boot_unconfirmed"}'
-    ftctl_log_event failover cold-replica-boot fail "${vm}" "${rc}" "detail=${err}" >&2
+    ftctl_log_event failover cold-replica-boot fail "${vm}" "${rc}" "detail=${err:-${out}}" >&2
     return 1
   fi
   ftctl_state_set "${vm}" "xcolo_cold_generation=${generation}"

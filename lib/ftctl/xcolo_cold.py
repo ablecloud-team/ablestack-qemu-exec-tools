@@ -27,11 +27,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from xml.etree import ElementTree as ET
 
 from xcolo_incident import read_record, write_record, STATE, boot_id
 from xcolo_release import Domain, ReleaseError, command
+from xcolo_live import process_identity
 
 
 QEMU_XML = "{http://libvirt.org/schemas/domain/qemu/1.0}"
@@ -76,7 +78,7 @@ def same_path(observed, expected):
     return isinstance(observed, str) and observed.startswith("/") and Path(observed).resolve() == Path(expected).resolve()
 
 
-def committed_volumes(domain, plan, generation, cold=False):
+def committed_volumes(domain, plan, cold=False):
     role = domain.qmp("query-colo-status")
     if role.get("mode") != "none" or (not cold and role.get("last-mode") != "secondary"):
         raise ReleaseError("target is not a promoted standby")
@@ -116,9 +118,6 @@ def committed_volumes(domain, plan, generation, cold=False):
             raise ReleaseError(f"replica disk {target} is not committed by COLO")
         layer = backing["file"]
         location = layer["file"]
-        active = nodes.get(f"ftctl-active-{target}", {})
-        if f"/xcolo/{generation}/" not in active.get("file", ""):
-            raise ReleaseError(f"replica disk {target} belongs to a different generation")
         rbd = ALLOWED_RBD.fullmatch(path)
         if rbd:
             matches = location.get("driver") == "rbd" and (location.get("pool"), location.get("image")) == rbd.groups()
@@ -231,8 +230,25 @@ def write_boot(path, definition):
             Path(stream.name).unlink(missing_ok=True)
 
 
+def check_promoted_process(domain, receipt, proof_path):
+    identity = process_identity(domain)
+    recorded = receipt.get("secondary_process")
+    if recorded is not None:
+        if recorded != identity:
+            raise ReleaseError("replica process differs from the promoted protection generation")
+        return
+
+    # Existing promotion receipts predate the explicit process identity. A later
+    # process cannot belong to that promotion, even if it uses the same domain UUID.
+    seconds_since_boot = float(Path("/proc/uptime").read_text().split()[0])
+    elapsed = seconds_since_boot - int(identity["start"]) / os.sysconf("SC_CLK_TCK")
+    if time.time() - elapsed > proof_path.stat().st_mtime:
+        raise ReleaseError("replica process started after its legacy promotion receipt")
+
+
 def start_cold(name, spec, directory):
-    trusted = read_record(directory / f"{canonical_uuid(spec['uuid'])}.json")
+    proof_path = directory / f"{canonical_uuid(spec['uuid'])}.json"
+    trusted = read_record(proof_path)
     for key in ("source_vm", "secondary_vm", "generation", "operation_id"):
         if spec[key] != trusted.get(key):
             raise ReleaseError("cold request differs from the retained promotion receipt")
@@ -248,19 +264,20 @@ def start_cold(name, spec, directory):
     if stage.get("state") == "running":
         if not active.active() or active.uuid() != spec["uuid"]:
             raise ReleaseError("previous cold boot is no longer active")
-        committed_volumes(active, plan, trusted["generation"], cold=True)
+        committed_volumes(active, plan, cold=True)
         return
     if active.active() and stage.get("state") == "starting":
         if active.uuid() != spec["uuid"]:
             raise ReleaseError("different VM owns the cold standby")
-        committed_volumes(active, plan, trusted["generation"], cold=True)
+        committed_volumes(active, plan, cold=True)
     else:
         if active.active():
             if active.uuid() != spec["uuid"]:
                 raise ReleaseError("different VM owns the promoted standby")
+            check_promoted_process(active, trusted, proof_path)
             active.pause()
             try:
-                disks, nvram = committed_volumes(active, plan, trusted["generation"])
+                disks, nvram = committed_volumes(active, plan)
                 definition = boot_xml(spec["definition"], active.virsh("dumpxml", "--security-info", name),
                                       name, disks, nvram)
                 validate_paths(disks)
@@ -290,7 +307,7 @@ def start_cold(name, spec, directory):
         active.virsh("create", boot)
         if active.uuid() != spec["uuid"]:
             raise ReleaseError("new replica identity differs from the promotion receipt")
-        committed_volumes(active, plan, trusted["generation"], cold=True)
+        committed_volumes(active, plan, cold=True)
     write_record(marker, {"state": "running", "generation": trusted["generation"]})
     boot.unlink(missing_ok=True)
     boot.with_suffix(".nvram").unlink(missing_ok=True)

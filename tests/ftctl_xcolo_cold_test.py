@@ -48,7 +48,6 @@ class Domain:
                 {"node-name": "ftctl-childs-sda", "image": {"virtual-size": 32768},
                  "file": 'json:{"driver":"replication","mode":"secondary","file":{"driver":"qcow2",'
                          '"file":{"driver":"file","filename":"/mnt/replica"}}}'},
-                {"node-name": "ftctl-active-sda", "file": f"/var/lib/xcolo/{GEN}/active.qcow2"},
             ]
         raise AssertionError(command)
 
@@ -68,13 +67,11 @@ class ColdBootTest(unittest.TestCase):
         self.assertEqual("block", boot.find("devices/disk").get("type"))
         self.assertEqual("/dev/rbd/rbd/replica-disk", boot.find("devices/disk/source").get("dev"))
 
-    def test_cold_recovery_requires_exact_committed_generation_and_volume(self):
+    def test_cold_recovery_requires_exact_committed_volume(self):
         plan = volume_plan("sda|/original|qcow2|file|/mnt/replica")
-        self.assertEqual((DISKS, []), committed_volumes(Domain(), plan, GEN))
+        self.assertEqual((DISKS, []), committed_volumes(Domain(), plan))
         with self.assertRaises(ReleaseError):
-            committed_volumes(Domain(), plan, "different-generation")
-        with self.assertRaises(ReleaseError):
-            committed_volumes(Domain(), {"sda": "/not-the-replica"}, GEN)
+            committed_volumes(Domain(), {"sda": "/not-the-replica"})
 
     def test_duplicate_mapping_is_rejected(self):
         with self.assertRaises(ReleaseError):

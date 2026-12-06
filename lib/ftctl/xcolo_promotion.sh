@@ -133,6 +133,17 @@ ftctl_xcolo_promote_secondary() (
     ftctl_xcolo_promotion_reply fail secondary_generation_mismatch "${standby}" "${operation}" "${role}"
     return 1
   fi
+  local process=""
+  if process="$(PYTHONPATH="${BASH_SOURCE[0]%/*}" python3 - "${standby}" 2>/dev/null <<'PYTHON'
+import json
+import sys
+from xcolo_live import Domain, process_identity
+
+print(json.dumps(process_identity(Domain("qemu:///system", sys.argv[1]))))
+PYTHON
+)" && [[ -n "${process}" ]]; then
+    manifest="$(jq -c --argjson process "${process}" '.secondary_process=$process' <<< "${manifest}")" || return 1
+  fi
   if ! install -d -m 0700 -- "${receipt_dir}" ||
       ! temp="$(mktemp -- "${receipt}.XXXXXXXX")" ||
       ! printf '%s\n' "${manifest}" > "${temp}" ||
