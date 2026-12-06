@@ -1093,6 +1093,52 @@ ftctl_standby_materialize_xml() {
     "path=${out_path}"
 }
 
+# QEMU's incoming COLO stream carries the original VM UUID even when Mold
+# assigns a distinct standby name. Remove an old libvirt definition on the
+# destination only when it is the stopped, non-autostarting original VM.
+ftctl_standby_clear_inactive_primary_definition() {
+  local vm="${1-}" generated_xml="${2-}" secondary_name="${3-}"
+  local uuid incoming_uuid names name info err rc unused
+  local -a peer=(-c "${FTCTL_PROFILE_SECONDARY_URI}")
+
+  if [[ "${FTCTL_PROFILE_MODE}" != "ft" ||
+        "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" != "cloud-managed" ||
+        "${FTCTL_DRY_RUN:-0}" == "1" ]]; then
+    return 0
+  fi
+  ftctl_virsh 10 uuid err rc -- -c "${FTCTL_PROFILE_PRIMARY_URI}" domuuid "${vm}" || true
+  [[ "${rc}" == "0" && "${uuid}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || return 1
+  incoming_uuid="$(python3 - "${generated_xml}" "${secondary_name}" <<'PY_XML'
+import sys
+from xml.etree import ElementTree
+domain = ElementTree.parse(sys.argv[1]).getroot()
+if domain.findtext("name") != sys.argv[2] or not domain.findtext("uuid"):
+    sys.exit(1)
+print(domain.findtext("uuid"))
+PY_XML
+  )" || return 1
+  # A separately assigned incoming UUID cannot collide with this definition.
+  [[ "${incoming_uuid}" == "${uuid}" ]] || return 0
+
+  ftctl_virsh 10 names err rc -- "${peer[@]}" list --all --uuid || true
+  [[ "${rc}" == "0" ]] || return 1
+  grep -Fxq -- "${uuid}" <<< "${names}" || return 0
+  ftctl_virsh 10 name err rc -- "${peer[@]}" domname "${uuid}" || true
+  [[ "${rc}" == "0" ]] || return 1
+  [[ "${name}" == "${secondary_name}" ]] && return 0
+  [[ "${name}" == "${vm}" && "${vm}" != "${secondary_name}" ]] || return 1
+
+  LC_ALL=C ftctl_virsh 10 info err rc -- "${peer[@]}" dominfo "${uuid}" || true
+  [[ "${rc}" == "0" ]] &&
+    grep -Eq '^State:[[:space:]]+shut off[[:space:]]*$' <<< "${info}" &&
+    grep -Eq '^Persistent:[[:space:]]+yes[[:space:]]*$' <<< "${info}" &&
+    grep -Eq '^Autostart:[[:space:]]+disable[[:space:]]*$' <<< "${info}" || return 1
+  # Preserve the original VM's guest firmware state and every storage volume.
+  ftctl_virsh 10 unused err rc -- "${peer[@]}" undefine "${uuid}" --keep-nvram || true
+  [[ "${rc}" == "0" ]] || return 1
+  ftctl_log_event standby standby.inactive_primary_definition_removed ok "${vm}" "" "uuid=${uuid}"
+}
+
 ftctl_standby_prepare() {
   local vm="${1-}"
   local out err rc generated_xml persistence
@@ -1129,6 +1175,10 @@ ftctl_standby_prepare() {
   out=""
   err=""
   rc=0
+  if ! ftctl_standby_clear_inactive_primary_definition "${vm}" "${generated_xml}" "$(ftctl_profile_secondary_vm_name_resolved "${vm}")"; then
+    ftctl_state_set "${vm}" "last_error=standby_uuid_conflict_unverified"
+    return 1
+  fi
   ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" out err rc -- -c "${FTCTL_PROFILE_SECONDARY_URI}" define "${generated_xml}" || true
   : "${out}${err}"
   if [[ "${rc}" != "0" ]]; then
@@ -1195,6 +1245,11 @@ ftctl_standby_activate() {
   out=""
   err=""
   rc=0
+  if ! ftctl_standby_clear_inactive_primary_definition "${vm}" "${generated_xml}" "${secondary_vm_name}"; then
+    ftctl_state_set "${vm}" "standby_state=activate-failed" "last_error=standby_uuid_conflict_unverified"
+    ftctl_log_event standby standby.uuid_conflict fail "${vm}" "" "secondary=${secondary_vm_name}"
+    return 1
+  fi
   if [[ "${persistence}" == "yes" ]]; then
     ftctl_virsh "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC}" out err rc -- -c "${FTCTL_PROFILE_SECONDARY_URI}" start "${secondary_vm_name}" || true
   else
@@ -1203,7 +1258,7 @@ ftctl_standby_activate() {
   : "${out}${err}"
   if [[ "${rc}" != "0" ]]; then
     case "$(printf '%s %s' "${out}" "${err}" | tr '[:upper:]' '[:lower:]')" in
-      *"already active"*|*"domain is already running"*|*"operation invalid"*"running"*|*"already exists with uuid"*)
+      *"already active"*|*"domain is already running"*|*"operation invalid"*"running"*)
         ftctl_state_set "${vm}" \
           "standby_state=running" \
           "active_side=secondary"
