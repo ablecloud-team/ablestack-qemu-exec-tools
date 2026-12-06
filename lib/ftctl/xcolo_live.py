@@ -244,6 +244,9 @@ def migrate(args, primary):
     primary.qmp("migrate-set-capabilities", capabilities=[
         {"capability": "pause-before-switchover", "state": True},
     ])
+    # Keep more work in the non-disruptive precopy phase.
+    downtime_limit = primary.qmp("query-migrate-parameters")["downtime-limit"]
+    primary.qmp("migrate-set-parameters", **{"downtime-limit": min(downtime_limit, 75)})
 
     def at_boundary():
         state = primary.qmp("query-migrate").get("status")
@@ -263,6 +266,15 @@ def migrate(args, primary):
         released = True
         primary.qmp("migrate-continue", state="pre-switchover")
         print(f"xcolo_live_network_barrier_ms={round(1000 * (time.monotonic() - start))}", flush=True)
+
+        def resumed():
+            state = primary.qmp("query-migrate").get("status")
+            if state in {"failed", "cancelled", "completed"}:
+                raise ReleaseError(f"COLO activation ended in {state}")
+            return state == "colo" and primary.qmp("query-status").get("running") is True
+
+        wait_for(resumed, "COLO source did not resume after the filter barrier", 45, interval=0.05)
+        print(f"xcolo_live_initial_resume_ms={round(1000 * (time.monotonic() - start))}", flush=True)
     except BaseException:
         if not released:
             try:
