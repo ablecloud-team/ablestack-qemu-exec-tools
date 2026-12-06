@@ -16042,9 +16042,22 @@ ftctl_xcolo_failback_block() (
      [[ "${secondary_status}" == "paused" ]]; then
     ftctl_xcolo_failback_resume_secondary "${vm}" "${secondary}" || return 1
   fi
+  local incident_lib="" incident_generation="" incident_state
+  incident_state="$(ftctl_state_get "${vm}" fencing_state 2>/dev/null || true)"
+  if [[ "${incident_state}" == "vm-fenced" ]]; then
+    incident_lib="${BASH_SOURCE[0]%/*}/xcolo_incident.py"
+    incident_generation="$(ftctl_state_get "${vm}" xcolo_overlay_generation 2>/dev/null || true)"
+    [[ -s "${incident_lib}" && -n "${incident_generation}" ]] || return 1
+  fi
   workdir="$(mktemp -d /var/tmp/ablestack-ftctl-failback-work.XXXXXXXX)" || return 1
   finish_cutback_attempt() {
     if [[ "${resume_secondary}" == "yes" ]]; then
+      if [[ -n "${incident_lib}" ]] &&
+          ! python3 "${incident_lib}" revoke-cutback "${vm}" "${incident_generation}"; then
+        ftctl_xcolo_failback_record_state "${vm}" "${policy}" fence-revoke-failed \
+          ft_failback_blocked xcolo_vm_fence_revoke_failed operator
+        return
+      fi
       stage="$(ftctl_state_get "${vm}" xcolo_failback_stage 2>/dev/null || true)"
       failure="$(ftctl_state_get "${vm}" last_error 2>/dev/null || true)"
       if ! ftctl_xcolo_failback_original_is_inactive "${vm}"; then
@@ -16117,6 +16130,9 @@ ftctl_xcolo_failback_block() (
     return 1
   fi
   ftctl_xcolo_failback_record_state "${vm}" "${policy}" primary-activate ft_cutback_switching ""
+  if [[ -n "${incident_lib}" ]]; then
+    python3 "${incident_lib}" allow-cutback "${vm}" "${incident_generation}" || return 1
+  fi
   if ftctl_primary_activate_from_backup "${vm}"; then
     for ((attempt = 1; attempt <= 40; attempt++)); do
       if ftctl_xcolo_query_guest_ping "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" boot_check; then
@@ -16147,6 +16163,9 @@ ftctl_xcolo_failback_block() (
     ftctl_xcolo_failback_record_state "${vm}" "${policy}" secondary-stop-failed \
       ft_failback_blocked xcolo_block_failback_secondary_stop_failed operator
     return 1
+  fi
+  if [[ -n "${incident_lib}" ]]; then
+    python3 "${incident_lib}" complete-cutback "${vm}" "${incident_generation}" || return 1
   fi
   ftctl_xcolo_reprotect_after_cutback "${vm}" "${secondary}"
 )
@@ -16206,9 +16225,16 @@ ftctl_xcolo_recover_promoted_failback_authority() {
   [[ "${rc}" == "0" && -n "${out}" ]] || return 1
   generation="$(jq -er --arg source "${vm}" --arg target "${secondary}" --arg uuid "${uuid}" '
     select(.source_vm==$source and .secondary_vm==$target and .secondary_uuid==$uuid and
-           .fence.state=="confirmed_off" and .fence.method=="out_of_band" and .source_host_uuid==.fence.source_host_uuid)
+           .source_host_uuid==.fence.source_host_uuid and
+           ((.fence.state=="confirmed_off" and .fence.method=="out_of_band") or
+            (.fence.state=="vm_stopped_fenced" and .fence.method=="libvirt_hook" and
+             .fence.source_vm_uuid==$uuid and .fence.source_vm==$source and .fence.generation==.generation)))
     | .generation | select(startswith("protect-"+$source+"-") and test("^[A-Za-z0-9_.-]{1,170}$"))
   ' <<< "${out}")" || return 1
+  local fence_state=ipmi-fenced
+  if jq -e '.fence.state=="vm_stopped_fenced"' <<< "${out}" >/dev/null; then
+    fence_state=vm-fenced
+  fi
 
   recovered_plan="$(ftctl_xcolo_failback_plan_from_definition "${primary_xml}")" || return 1
   ftctl_xcolo_resolve_promoted_disk_plan "${vm}" "${secondary}" "${recovered_plan}" "${primary_xml}" >/dev/null || return 1
@@ -16217,7 +16243,7 @@ ftctl_xcolo_recover_promoted_failback_authority() {
     "primary_xml_backup=${primary_xml}" "primary_persistence=no" "secondary_vm_name=${secondary}" \
     "standby_xml_seed=${backup_dir}/standby.xml" "xcolo_overlay_generation=${generation}" \
     "xcolo_disk_plan=${recovered_plan}" "conversion_policy=block-backed-cold-restart" \
-    "xcolo_runtime_recovery_required=false" "fencing_state=ipmi-fenced"
+    "xcolo_runtime_recovery_required=false" "fencing_state=${fence_state}"
 }
 
 ftctl_xcolo_failback() {
