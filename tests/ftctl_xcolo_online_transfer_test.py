@@ -130,6 +130,17 @@ class ResumeCutoverTest(unittest.TestCase):
 
 
 class CutbackDefinitionTest(unittest.TestCase):
+    def test_cutback_reports_the_bound_port(self):
+        from unittest.mock import Mock
+        from xcolo_cutback import reserve_incoming_migration
+
+        destination = Mock()
+        destination.qmp.side_effect = [{}, {"socket-address": [
+            {"type": "inet", "host": "192.0.2.10", "port": "35473", "ipv4": True}
+        ]}]
+        self.assertEqual(reserve_incoming_migration(destination, "192.0.2.10"), 35473)
+        destination.qmp.assert_any_call("migrate-incoming", uri="tcp:192.0.2.10:0")
+
     def test_only_the_managed_storage_alias_is_normalized(self):
         self.assertEqual(frontend_drive('ftctl-primary-parent-sda'), 'ftctl-colo-sda')
         self.assertEqual(frontend_drive('ftctl-colo-sdb'), 'ftctl-colo-sdb')

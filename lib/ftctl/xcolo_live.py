@@ -140,6 +140,20 @@ def verify_roots(primary, disks, definition, clean=False):
         raise ReleaseError("live FT plan does not cover all guest disks")
 
 
+def verify_released(args, primary):
+    receipt = load_receipt(args, primary)
+    if primary.qmp("query-status").get("status") != "running" or primary.qmp("query-colo-status").get("mode") != "none":
+        raise ReleaseError("the released FT VM is not running independently")
+    if primary.qmp("query-jobs") or primary.qmp("query-block-jobs"):
+        raise ReleaseError("the released FT VM has unfinished storage jobs")
+    if any(node.get("drv") in {"nbd", "quorum", "replication"} for node in named_nodes(primary).values()):
+        raise ReleaseError("the released FT VM still has a replication graph")
+    expected = source_disks(receipt["definition"], primary.name, receipt["identity"]["uuid"])
+    disks = [Disk(args.receipt.parent, f"{target}|{path}|{fmt}", args.nbd_prefix)
+             for target, (path, fmt, _) in expected.items()]
+    verify_roots(primary, disks, receipt["definition"], clean=True)
+
+
 def restore_unused_graph(primary, prepared):
     # No guest writes can have reached these temporary graphs during attachment.
     for disk in reversed(prepared):
@@ -328,7 +342,7 @@ def retire_unstarted_peer(args, primary):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("capture", "recover", "attach", "resume", "migrate", "retire-peer"))
+    parser.add_argument("action", choices=("capture", "recover", "attach", "resume", "migrate", "retire-peer", "verify-released"))
     parser.add_argument("primary")
     parser.add_argument("receipt", type=Path)
     parser.add_argument("definition", type=Path)
@@ -343,7 +357,7 @@ def main():
         raise ReleaseError("invalid FT VM name")
     primary = LiveDomain("qemu:///system", args.primary)
     operations = {"capture": capture, "recover": recover, "attach": attach, "resume": resume,
-                  "migrate": migrate, "retire-peer": retire_unstarted_peer}
+                  "migrate": migrate, "retire-peer": retire_unstarted_peer, "verify-released": verify_released}
     operations[args.action](args, primary)
 
 

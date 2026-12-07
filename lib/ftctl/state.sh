@@ -464,8 +464,13 @@ ftctl_state_cloud_ft_unprotect_blocker() (
   fi
   if jq -e 'any(.return[]; (."node-name" // "") | test("^ftctl-(colo|primary-active|primary-parent)-"))' \
       <<< "${nodes}" >/dev/null; then
-    printf '%s\n' primary_ft_disk_graph_present
-    return
+    # Planned standby maintenance can retain the verified bases without a COLO writer.
+    if [[ "$(ftctl_state_get "${vm}" transport_state 2>/dev/null || true)" != "standby_maintenance" ]] ||
+        ! python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_live.py" verify-released "${vm}" \
+          "$(ftctl_state_cloud_ft_released_definition "${vm}")" "$(ftctl_inventory_xml_backup_path "${vm}")/primary.xml" >/dev/null 2>&1; then
+      printf '%s\n' primary_ft_disk_graph_present
+      return
+    fi
   fi
   # A restarted VM can appear clean while a prior overlay still contains writes.
   shopt -s nullglob

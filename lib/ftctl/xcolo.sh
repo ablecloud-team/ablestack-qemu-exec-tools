@@ -4349,9 +4349,9 @@ ftctl_xcolo_post_migrate_secondary_failure_detected() {
     *) return 1 ;;
   esac
 
-  if [[ -n "${secondary_migrate}" && -n "${secondary_status}" &&
-        "${query_state}" != *"secondary_query_failed"* &&
-        "${query_transient}" != "yes" ]]; then
+  # Live status proves that the peer is present even if query-migrate
+  # or the chardev probe has not returned a complete sample yet.
+  if [[ -n "${secondary_status}" || -n "${secondary_migrate}" ]]; then
     return 1
   fi
 
@@ -16440,9 +16440,7 @@ ftctl_xcolo_recover_promoted_failback_authority() {
 ftctl_xcolo_failback_live() (
   local vm="${1}" policy="block-ft-live-cutback"
   local secondary generation disk_plan verified primary_xml template original_host peer_host user
-  local workdir nbd_host nbd_port migrate_host migrate_port state lib incident_status
-  local firewall_rule entry failure=""
-  local -a added=()
+  local workdir nbd_host nbd_port state lib incident_status failure=""
   [[ "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == cloud-managed &&
      "${FTCTL_PROFILE_PRIMARY_URI}" == qemu:///system ]] || return 1
   lib="${FTCTL_LIB_BASE}/ftctl"
@@ -16503,15 +16501,11 @@ ftctl_xcolo_failback_live() (
     ftctl_xcolo_failback_original_is_inactive "${vm}" || return 1
   original_host="$(ftctl_xcolo_primary_connect_host)" || return 1
   ftctl_xcolo_parse_tcp_endpoint "${FTCTL_PROFILE_XCOLO_NBD_ENDPOINT}" nbd_host nbd_port || return 1
-  ftctl_xcolo_parse_tcp_endpoint "${FTCTL_PROFILE_XCOLO_MIGRATE_URI}" migrate_host migrate_port || return 1
   ftctl_blockcopy_remote_target_host_user peer_host user || return 1
   ftctl_blockcopy_remote_nbd_host_only "${peer_host}" peer_host || return 1
   [[ "${original_host}" != "${peer_host}" && "${peer_host}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
   workdir="$(mktemp -d /var/tmp/ablestack-ftctl-live-cutback.XXXXXXXX)" || return 1
   clean_live_cutback() {
-    for entry in "${added[@]}"; do
-      firewall-cmd --quiet --remove-rich-rule="${entry}" >/dev/null 2>&1 || true
-    done
     rm -f -- "${workdir}/plan" "${workdir}/incoming.xml"
     rmdir -- "${workdir}"
   }
@@ -16519,15 +16513,6 @@ ftctl_xcolo_failback_live() (
   trap 'exit 130' INT
   trap 'exit 143' TERM
   umask 077
-  if command -v firewall-cmd >/dev/null && systemctl is-active --quiet firewalld; then
-    for entry in "${nbd_port}" "${migrate_port}"; do
-      firewall_rule="rule family=\"ipv4\" source address=\"${peer_host}/32\" port port=\"${entry}\" protocol=\"tcp\" accept"
-      if ! firewall-cmd --quiet --query-rich-rule="${firewall_rule}" >/dev/null 2>&1; then
-        firewall-cmd --quiet --add-rich-rule="${firewall_rule}" --timeout=900 >/dev/null || return 1
-        added+=("${firewall_rule}")
-      fi
-    done
-  fi
   printf '%s\n' "${verified}" > "${workdir}/plan"
   incident_status="$(ftctl_state_get "${vm}" fencing_state 2>/dev/null || true)"
   if [[ "${incident_status}" == vm-fenced ]]; then
@@ -16538,7 +16523,7 @@ ftctl_xcolo_failback_live() (
   if ! python3 "${lib}/xcolo_cutback.py" "${vm}" "${secondary}" "${FTCTL_PROFILE_SECONDARY_URI}" \
       "${primary_xml}" "${template}" "${workdir}/incoming.xml" \
       "$(ftctl_state_cloud_ft_released_definition "${vm}")" "${workdir}/plan" \
-      "${original_host}" "${nbd_port}" "${migrate_port}" 180; then
+      "${original_host}" "${nbd_port}" "${peer_host}" 180; then
     if ftctl_xcolo_failback_original_is_inactive "${vm}" &&
         ftctl_xcolo_query_status_name "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary}" state &&
         [[ "${state}" == running ]]; then
