@@ -110,11 +110,10 @@ def check_capacity(workdir, plan, remote_free):
             raise ReleaseError(f"insufficient local scratch or replacement space for cold failback at {path}")
 
 
-def prepare(root, vm, suffix, generation, definition, plan):
+def recovery_record(vm, suffix, generation, definition, plan):
     if not SUFFIX.fullmatch(suffix) or not generation.startswith("protect-" + vm + "-"):
         raise ReleaseError("invalid cold failback recovery generation")
     vm_id = uuid_of(ET.parse(definition).getroot().findtext("uuid"))
-    operation = str(uuid.uuid4())
     disks = {}
     for line in plan.splitlines():
         target, source, fmt, _, _, size = line.split("|")
@@ -129,12 +128,90 @@ def prepare(root, vm, suffix, generation, definition, plan):
                          "identity": identity(path)}
     if not disks:
         raise ReleaseError("empty failback recovery set")
-    record = {"operation_id": operation, "vm": vm, "source_vm_uuid": vm_id,
-              "generation": generation, "definition": Path(definition).read_text(),
-              "disks": disks, "completed_at": None, "state": "pending", "pinned": False}
+    return {"operation_id": str(uuid.uuid4()), "vm": vm, "source_vm_uuid": vm_id,
+            "generation": generation, "definition": Path(definition).read_text(),
+            "disks": disks, "completed_at": None, "state": "pending", "pinned": False}
+
+
+def prepare(root, vm, suffix, generation, definition, plan):
+    record = recovery_record(vm, suffix, generation, definition, plan)
+    operation = record["operation_id"]
     with ledger_lock(root):
         write_record(root / (operation + ".json"), record)
     return operation
+
+
+def capture_live(root, vm, suffix, generation, definition, plan):
+    """Save the stopped original before the live migration exports its disks for writes."""
+    if any(fmt != "qcow2" or source.startswith("/dev/")
+           for _, source, fmt, *_ in (line.split("|") for line in plan.splitlines())):
+        return ""  # Raw and mixed sets require a separate storage-native recovery contract.
+    proposed = recovery_record(vm, suffix, generation, definition, plan)
+    sources = {line.split("|")[0]: Path(line.split("|")[1]) for line in plan.splitlines()}
+    with ledger_lock(root):
+        matching = [r for r in records(root, proposed["source_vm_uuid"]) if
+                    r["generation"] == generation and r.get("origin") == "live"]
+        if len(matching) > 1:
+            raise ReleaseError("more than one live failback recovery set for this generation")
+        if matching:
+            record = matching[0]
+            if record["state"] != "pending" or record["disks"].keys() != sources.keys() or any(
+                    (str(sources[target]), proposed["disks"][target]["size"]) != (disk["source"], disk["size"])
+                    for target, disk in record["disks"].items()):
+                raise ReleaseError("live failback retry plan differs from the retained recovery set")
+        else:
+            record = proposed
+            record["origin"] = "live"
+            for target, disk in record["disks"].items():
+                disk.update(source=str(sources[target]), source_fingerprint=fingerprint(sources[target]), identity=None)
+        operation = record["operation_id"]
+        entry = root / (operation + ".json")
+        write_record(entry, record)
+        requested = {}
+        for disk in record["disks"].values():
+            source, backup = Path(disk["source"]), Path(disk["path"])
+            if disk["identity"] is not None:
+                if not identity_matches(backup, disk["identity"]):
+                    raise ReleaseError("live failback retry recovery member changed")
+                continue
+            if fingerprint(source) != disk["source_fingerprint"]:
+                raise ReleaseError("original disk changed before the live failback recovery copy was recorded")
+            device = source.stat()
+            total, _ = requested.get(device.st_dev, (0, source.parent))
+            requested[device.st_dev] = (total + device.st_blocks * 512, source.parent)
+        for demand, directory in requested.values():
+            if shutil.disk_usage(directory).free <= demand:
+                raise ReleaseError(f"insufficient space to retain original live failback disks at {directory}")
+        for disk in record["disks"].values():
+            if disk["identity"] is None:
+                save_live_member(disk)
+                write_record(entry, record)
+        return operation
+
+
+def save_live_member(disk):
+    source, backup = Path(disk["source"]), Path(disk["path"])
+    stage = backup.with_name(backup.name + ".partial")
+    if stage.exists() or stage.is_symlink():
+        staged_identity = identity(stage)
+        links = stage.stat().st_nlink
+        if links != 1 and (links != 2 or not backup.exists() or identity(backup) != staged_identity):
+            raise ReleaseError("untrusted intermediate live failback disk")
+        stage.unlink()
+    if not backup.exists():
+        fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+        try:
+            command("cp", "--reflink=auto", "--sparse=always", "--", str(source), str(stage), timeout=1200)
+            sync_path(stage)
+            os.link(stage, backup, follow_symlinks=False)
+        finally:
+            stage.unlink(missing_ok=True)
+        sync_path(backup.parent)
+    if fingerprint(source) != disk["source_fingerprint"] or not identity_matches(backup, identity(backup)):
+        raise ReleaseError("original or retained live failback disk changed during capture")
+    command("qemu-img", "compare", "-q", str(source), str(backup), timeout=1200)
+    disk["identity"] = identity(backup)
 
 
 def seal(root, operation, generation=None):
@@ -462,7 +539,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
     parser.add_argument("vm")
-    parser.add_argument("action", choices=["check-capacity", "prepare", "seal", "request"])
+    parser.add_argument("action", choices=["check-capacity", "prepare", "capture-live", "seal", "request"])
     parser.add_argument("values", nargs="+")
     args = parser.parse_args()
     try:
@@ -472,6 +549,8 @@ if __name__ == "__main__":
             check_capacity(*args.values)
         elif args.action == "prepare":
             print(prepare(args.root, args.vm, *args.values))
+        elif args.action == "capture-live":
+            print(capture_live(args.root, args.vm, *args.values))
         elif args.action == "seal":
             seal(args.root, *args.values)
         else:

@@ -76,3 +76,33 @@ class FailbackRetentionTest(unittest.TestCase):
             probe.assert_called_once_with(pool)
             self.assertEqual(result["result"], "ok")
             self.assertGreaterEqual(result["free_bytes"], 0)
+
+    def test_live_capture_reuses_recovery_bytes_when_original_was_written_on_first_attempt(self):
+        with TemporaryDirectory() as directory:
+            area = Path(directory)
+            root = area / "records"
+            vm = "i-2-1-VM"
+            vm_uuid = "ac8a06c4-e87f-4e83-8d89-0e33709d6e0a"
+            xml = area / "original.xml"
+            xml.write_text(f"<domain><name>{vm}</name><uuid>{vm_uuid}</uuid></domain>")
+            source = area / "original.qcow2"
+            source.write_bytes(b"before live transfer")
+            plan = f"sda|{source}|qcow2|replica|qcow2|1073741824"
+            generation = f"protect-{vm}-original"
+
+            def tool(name, *args, timeout):
+                if name == "cp":
+                    Path(args[-1]).write_bytes(Path(args[-2]).read_bytes())
+                return ""
+
+            with patch.object(retention, "command", side_effect=tool) as command:
+                operation = retention.capture_live(root, vm, "ftctl-before-failback-LIVE0001", generation, xml, plan)
+                source.write_bytes(b"partial live transfer data")
+                retry = retention.capture_live(root, vm, "ftctl-before-failback-LIVE0002", generation, xml, plan)
+            self.assertEqual(operation, retry)
+            self.assertEqual(2, command.call_count)
+            row = retention.records(root, vm_uuid)[0]
+            self.assertEqual("pending", row["state"])
+            self.assertEqual(b"before live transfer", Path(row["disks"]["sda"]["path"]).read_bytes())
+            retention.seal(root, operation, generation)
+            self.assertEqual("local", retention.records(root, vm_uuid)[0]["state"])
