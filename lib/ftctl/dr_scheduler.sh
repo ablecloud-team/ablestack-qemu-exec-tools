@@ -928,11 +928,16 @@ ftctl_dr_scheduler_control_generation() {
 
 ftctl_dr_scheduler_control_set() {
   local plan="${1-}" command="${2-}" reason="${3-operator}" owner_run="${4-}" resume_after_cleanup="${5-false}"
-  local control_path generation
+  local expected_generation="${6-}" control_path generation
   control_path="$(ftctl_dr_scheduler_control_path "${plan}")"
   ftctl_ensure_dir "$(dirname "${control_path}")" "0755"
   ftctl_dr_scheduler_lock_acquire "${plan}" "plan" 204 "${FTCTL_DR_TRANSITION_LOCK_TIMEOUT_SEC}" "control:${command}:${owner_run}" || return $?
-  generation=$(( $(ftctl_dr_scheduler_control_generation "${plan}") + 1 ))
+  generation="$(ftctl_dr_scheduler_control_generation "${plan}")"
+  if [[ -n "${expected_generation}" && "${generation}" != "${expected_generation}" ]]; then
+    ftctl_dr_scheduler_lock_release "${plan}" "plan" 204
+    return 120
+  fi
+  generation=$((generation + 1))
   if ! ftctl_state_write_kv_all "${control_path}" \
     "version=${FTCTL_DR_CONTROL_PROTOCOL_VERSION}" \
     "generation=${generation}" \
