@@ -45,12 +45,15 @@ class FakeRbd:
             self.metadata.pop(args[4])
             return ""
         if args[:3] == ("rbd", "snap", "unprotect"):
-            name = args[3].split("@", 1)[1]
+            assert args[args.index("--image-id") + 1] == self.image_id
+            name = args[args.index("--snap") + 1]
             self.destructive.append(("unprotect", name))
             self.snapshots[name]["protected"] = False
             return ""
         if args[:3] == ("rbd", "snap", "rm"):
-            name = args[3].split("@", 1)[1]
+            assert args[args.index("--image-id") + 1] == self.image_id
+            snapshot_id = int(args[args.index("--snap-id") + 1])
+            name = next(name for name, snap in self.snapshots.items() if snap["id"] == snapshot_id)
             self.destructive.append(("rm", name))
             self.snapshots.pop(name)
             return ""
@@ -86,11 +89,12 @@ class SnapshotOwnershipTest(unittest.TestCase):
         self.assertNotIn(metadata_key("owned"), self.ceph.metadata)
 
     def test_same_name_recreated_under_stale_owner_is_not_removed(self):
-        self.store.create(self.ceph.image, "owned", self.match)
+        receipt = self.store.create(self.ceph.image, "owned", self.match)
         del self.ceph.snapshots["owned"]
         self.ceph("rbd", "snap", "create", "rbd/guest@owned")
-        with self.assertRaisesRegex(SnapshotOwnershipError, "OWNERSHIP_UNPROVEN"):
-            self.store.prune(self.ceph.image, "owned", self.match)
+        for expected in (self.match, receipt):
+            with self.assertRaisesRegex(SnapshotOwnershipError, "OWNERSHIP_UNPROVEN"):
+                self.store.prune(self.ceph.image, "owned", expected)
         self.assertEqual([], self.ceph.destructive)
 
     def test_wrong_disk_or_generation_cannot_remove_owned_snapshot(self):

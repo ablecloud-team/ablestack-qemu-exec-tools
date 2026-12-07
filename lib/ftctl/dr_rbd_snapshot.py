@@ -69,7 +69,8 @@ class RbdSnapshot:
         except (ValueError, RuntimeError) as exc:
             raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_OWNERSHIP_UNPROVEN") from exc
         actual = self.identity(image, snapshot, found)
-        if not isinstance(stored, dict) or any(stored.get(k) != v for k, v in {**actual, **expected}.items()):
+        if not isinstance(stored, dict) or any(stored.get(k) != v for fields in (actual, expected)
+                                               for k, v in fields.items()):
             raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_OWNERSHIP_UNPROVEN")
         return stored
 
@@ -94,13 +95,16 @@ class RbdSnapshot:
         if found is None:
             return False
         owned = self.read(image, snapshot, expected, found)
+        location = image.split("/")
+        image_args = ("--pool", location[0], "--image-id", owned["imageId"])
+        if len(location) == 3:
+            image_args += ("--namespace", location[1])
         if found.get("protected") in (True, "true", "True"):
             check()
-            self.command("rbd", "snap", "unprotect", image + "@" + snapshot)
-        # Reject reuse of the name after the first identity check.
+            self.command("rbd", "snap", "unprotect", *image_args, "--snap", snapshot)
         self.read(image, snapshot, owned)
         check()
-        self.command("rbd", "snap", "rm", image + "@" + snapshot)
+        self.command("rbd", "snap", "rm", *image_args, "--snap-id", str(owned["snapshotId"]))
         self.command("rbd", "image-meta", "remove", image, metadata_key(snapshot))
         return True
 
