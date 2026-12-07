@@ -15,7 +15,7 @@ from qcow2_bitmap_backup import BackupError, QmpClient, bitmap_details, resolve_
 
 COMMAND = "dr-source-migration-check"
 CONTRACT = "dr-source-migration-v1"
-PHASES = {"DRAINED", "CAPTURE", "VERIFY", "RETIRE"}
+PHASES = {"QUIESCE", "DRAINED", "CAPTURE", "VERIFY", "RETIRE"}
 
 
 class MigrationError(ValueError):

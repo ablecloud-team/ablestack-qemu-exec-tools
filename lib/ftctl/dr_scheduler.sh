@@ -2421,6 +2421,10 @@ ftctl_dr_scheduler_worker() {
       sleep 1
       continue
     fi
+    if [[ "$(ftctl_dr_scheduler_control_generation "${plan}")" != "${control_generation}" ]]; then
+      ftctl_dr_scheduler_lock_release "${plan}" "cycle" 202
+      continue
+    fi
     if ! ftctl_dr_scheduler_slot_acquire "${plan}" "${profile_file}" "${cycle_type}" 203; then
       ftctl_dr_scheduler_lock_release "${plan}" "cycle" 202
       ftctl_dr_scheduler_update_state "${state_path}" "${status_path}" \
