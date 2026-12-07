@@ -6,6 +6,7 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+from xml.etree import ElementTree as ET
 import re
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from xml.etree import ElementTree as ET
 import time
 
 from xcolo_incident import read_record, trusted_request, write_record
-from xcolo_memory import MEMORY_NODE, memory_checkpoint, memory_writers, resume_after_capture, save_vmstate
+from xcolo_memory import MEMORY_NODE, memory_checkpoint, memory_writers, recovery_template, resume_after_capture, save_vmstate
 from xcolo_shape import guest_shape
 from xcolo_release import ReleaseError, command, named_nodes, process_identity, wait_for
 
@@ -202,7 +203,7 @@ def capture(primary, plan, plan_path, target_root, request, resolve_writers, rec
     if memory is not None:
         memory["nvram"] = result.pop("_nvram", None)
         memory["pause_ms"] = attempt.get("pause_ms")
-        memory["vm_definition"] = recovery_definition
+        memory["vm_definition"] = ET.tostring(recovery_template(recovery_definition), encoding="unicode")
         memory["guest_abi"] = checkpoint_abi
         manifest["memory"] = memory
     write_record(directory / "manifest.json", manifest)

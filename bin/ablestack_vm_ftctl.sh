@@ -1325,7 +1325,7 @@ PYTHON
     planned-change-restore-memory)
       require_vm
       ftctl_xcolo_promotion_trusted_request "${CLI_PROMOTION_REQUEST}" || exit "${EXIT_USAGE}"
-      python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_memory.py" "${CLI_VM}" "$(dirname -- "${FTCTL_XML_BACKUP_DIR}")/planned-snapshots" "${CLI_PROMOTION_REQUEST}"
+      python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_memory.py" "${CLI_VM}" "$(dirname -- "${FTCTL_XML_BACKUP_DIR}")/planned-snapshots" "${CLI_PROMOTION_REQUEST}" --isolated
       ;;
     planned-change-restore)
       require_vm

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import sys
 import uuid
@@ -22,11 +23,40 @@ MEMORY_NODE = "fts-memory-state"
 MEMORY_TAG = "mold-ft-memory"
 
 
+def recovery_template(definition):
+    root = ET.fromstring(definition)
+    devices = root.find("devices")
+    if devices is None or any("}" in child.tag and child.tag != "metadata" for child in root):
+        raise ReleaseError("memory recovery requires a standalone libvirt definition")
+    if any(devices.find(kind) is not None for kind in ("hostdev", "filesystem", "tpm", "shmem", "redirdev")):
+        raise ReleaseError("guest devices cannot be safely isolated for memory recovery")
+    for disk in devices.findall("disk"):
+        if disk.get("device") == "cdrom" and disk.find("source") is None:
+            continue
+        driver = disk.find("driver")
+        if (disk.get("device") != "disk" or disk.get("type") != "file" or driver is None
+                or driver.get("type") != "qcow2" or disk.find("readonly") is not None):
+            raise ReleaseError("memory recovery requires writable file-based qcow2 disks and empty CD-ROMs")
+    for interface in devices.findall("interface"):
+        if interface.get("type") not in {"bridge", "network"}:
+            raise ReleaseError("guest network devices cannot be isolated for memory recovery")
+    for channel in devices.findall("channel"):
+        target = channel.find("target")
+        if channel.get("type") != "unix" or target is None or target.get("name") != "org.qemu.guest_agent.0":
+            raise ReleaseError("memory recovery supports only the QEMU guest agent channel")
+    for entry in devices.findall("graphics"):
+        if entry.get("type") != "vnc":
+            raise ReleaseError("memory recovery requires local VNC display settings")
+        entry.attrib.pop("passwd", None)
+        entry.attrib.pop("passwdValidTo", None)
+    metadata = root.find("metadata")
+    if metadata is not None:
+        root.remove(metadata)
+    return root
+
+
 def memory_writers(primary, definition):
-    firmware = ET.fromstring(definition)
-    devices = firmware.find("devices")
-    if devices is None or devices.find("hostdev") is not None or devices.find("filesystem") is not None:
-        raise ReleaseError("memory capture requires migratable guest devices")
+    firmware = recovery_template(definition)
     entries = {node.get("qdev"): node.get("inserted") or {} for node in primary.qmp("query-block")}
     flash = entries.get("/machine/system.flash1")
     loader = firmware.find("os/loader")
@@ -195,14 +225,120 @@ def restore_checkpoint(root, domain, request):
     return {"result":"ok","snapshot_id":op_id,"destination_vm_uuid":vm_id,"restored_memory":True}
 
 
+def clone_artifact(source, destination):
+    if source.is_symlink() or not source.is_file():
+        raise ReleaseError("a required recovery artifact is missing")
+    command("cp", "--sparse=always", "--reflink=auto", "--", str(source), str(destination), timeout=120)
+
+
+def isolated_definition(archive, manifest, destination, vm_name, vm_id, net_name):
+    memory = manifest["memory"]
+    root = recovery_template(memory["vm_definition"])
+    root.attrib.pop("id", None)
+    root.find("name").text = vm_name
+    root.find("uuid").text = vm_id
+    uuid_record = root.find("./sysinfo/system/entry[@name='uuid']")
+    if uuid_record is not None:
+        uuid_record.text = vm_id
+    for disk in root.findall("devices/disk[@device='disk']"):
+        target = disk.find("target").get("dev")
+        if target not in manifest["images"] or not target.isalnum():
+            raise ReleaseError("the recovery definition is missing a captured guest disk")
+        clone = destination / f"{target}.qcow2"
+        clone_artifact(archive / clone.name, clone)
+        for label in ("source", "backingStore", "mirror"):
+            element = disk.find(label)
+            if element is not None:
+                disk.remove(element)
+        ET.SubElement(disk, "source", file=str(clone))
+    if memory.get("nvram"):
+        clone = destination / "nvram.qcow2"
+        clone_artifact(archive / "_nvram.qcow2", clone)
+        root.find("os/nvram").text = str(clone)
+    devices = root.find("devices")
+    for interface in devices.findall("interface"):
+        interface.set("type", "network")
+        for label in ("source", "target", "actual", "virtualport", "filterref", "vlan", "bandwidth", "link"):
+            element = interface.find(label)
+            if element is not None:
+                interface.remove(element)
+        ET.SubElement(interface, "source", network=net_name)
+        ET.SubElement(interface, "link", state="down")
+    for element in devices:
+        if element.tag in {"serial", "console", "channel"}:
+            for source in element.findall("source"):
+                element.remove(source)
+            element.attrib.pop("tty", None)
+        if element.tag == "graphics":
+            for source in element.findall("listen"):
+                element.remove(source)
+            element.attrib.clear()
+            element.attrib.update(type="vnc", port="-1", autoport="yes", listen="127.0.0.1")
+    return root
+
+
+def restore_isolated(root, request, workspace=Path("/var/lib/libvirt/images")):
+    op_id = str(uuid.UUID(request["snapshot_id"]))
+    vm_id = str(uuid.UUID(request["destination_vm_uuid"]))
+    source_vm_id = str(uuid.UUID(request["source_vm_uuid"]))
+    archive = root / op_id
+    if root.is_symlink() or archive.is_symlink() or vm_id == source_vm_id:
+        raise ReleaseError("invalid isolated recovery location or identity")
+    manifest = trusted_request(archive / "manifest.json")
+    if (manifest.get("operation_id") != op_id or manifest.get("source_vm_uuid") != source_vm_id
+            or not manifest.get("memory")):
+        raise ReleaseError("the protected VM does not own this memory snapshot")
+    vm_name = f"ft-memory-restore-{vm_id}"
+    net_name = f"ft-isolated-{vm_id}"
+    destination = workspace / vm_name
+    domain = LiveDomain("qemu:///system", vm_name)
+    result_path = destination / "result.json"
+    if destination.exists() and not destination.is_symlink():
+        saved = trusted_request(result_path)
+        if saved["snapshot_id"] == op_id and saved["destination_vm_uuid"] == vm_id and domain.active() and domain.uuid() == vm_id:
+            return saved
+        raise ReleaseError("the isolated recovery request already has a workspace")
+    destination.mkdir(mode=0o711)
+    network_created = False
+    vm_created = False
+    try:
+        definition = isolated_definition(archive, manifest, destination, vm_name, vm_id, net_name)
+        if definition.findall("devices/interface"):
+            network = ET.Element("network")
+            ET.SubElement(network, "name").text = net_name
+            ET.SubElement(network, "uuid").text = vm_id
+            network_xml = destination / "network.xml"
+            network_xml.write_bytes(ET.tostring(network))
+            domain.virsh("net-create", str(network_xml))
+            network_created = True
+        domain_xml = destination / "domain.xml"
+        domain_xml.write_bytes(ET.tostring(definition))
+        domain.virsh("create", str(domain_xml), "--paused")
+        vm_created = True
+        result = restore_checkpoint(root, domain, dict(request, destination_directory=str(destination)))
+        result["destination_vm_name"] = vm_name
+        write_record(result_path, result)
+        return result
+    except Exception:
+        if vm_created:
+            domain.virsh("destroy", vm_id)
+        if network_created:
+            domain.virsh("net-destroy", vm_id)
+        shutil.rmtree(destination)
+        raise
+
+
 if __name__ == "__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("vm")
     parser.add_argument("snapshot_directory", type=Path)
     parser.add_argument("request", type=Path)
+    parser.add_argument("--isolated", action="store_true")
     args=parser.parse_args()
     try:
-        result=restore_checkpoint(args.snapshot_directory,LiveDomain("qemu:///system",args.vm),trusted_request(args.request))
+        request = trusted_request(args.request)
+        result = (restore_isolated(args.snapshot_directory, request) if args.isolated else
+                  restore_checkpoint(args.snapshot_directory, LiveDomain("qemu:///system", args.vm), request))
         print(json.dumps(result))
     except (ReleaseError,OSError,ValueError,KeyError,TypeError,ET.ParseError,subprocess.TimeoutExpired) as error:
         print(json.dumps({"result":"fail","reason":str(error)}))
