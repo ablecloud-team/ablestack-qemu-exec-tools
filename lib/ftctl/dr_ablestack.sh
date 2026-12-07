@@ -1352,22 +1352,29 @@ ftctl_dr_ablestack_probe_offline_qcow2_sources() {
 }
 
 ftctl_dr_ablestack_initialize_qcow2_source_baselines() {
-  local plan="${1-}" sequence="${2-}" disk_map="${3-}" reset="${4-0}"
-  local root="" disk_json device source_path bitmap baseline tmp rc=0
+  local plan="${1-}" sequence="${2-}" disk_map="${3-}" reset="${4-0}" replace_inconsistent="${5-0}"
+  local root="" disk_json device source_path bitmap baseline tmp rc=0 result
   local -a reset_args=()
   : "${sequence}"
   [[ "${reset}" == "1" ]] && reset_args+=(--reset)
+  [[ "${replace_inconsistent}" == "1" ]] && reset_args+=(--replace-inconsistent)
   ftctl_dr_ablestack_qcow2_source_root "${disk_map}" root || return 113
   while IFS= read -r disk_json; do
     device="$(ftctl_dr_ablestack_disk_json_field "${disk_json}" device)"
     source_path="$(ftctl_dr_ablestack_disk_json_field "${disk_json}" sourcePath)"
     bitmap="$(ftctl_dr_ablestack_qcow2_bitmap_name "${plan}" "${device}")"
     rc=0
-    python3 "${FTCTL_LIB_BASE}/ftctl/qcow2_bitmap_baseline.py" \
+    if [[ "${replace_inconsistent}" == "1" ]]; then
+      ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
+    fi
+    result="$(python3 "${FTCTL_LIB_BASE}/ftctl/qcow2_bitmap_baseline.py" \
       --path "${source_path}" --storage-root "${root}" --bitmap "${bitmap}" \
-      --granularity "${FTCTL_DR_QCOW2_BITMAP_GRANULARITY:-65536}" "${reset_args[@]}" \
-      >/dev/null || rc=$?
+      --granularity "${FTCTL_DR_QCOW2_BITMAP_GRANULARITY:-65536}" "${reset_args[@]}")" || rc=$?
     [[ "${rc}" == "0" ]] || return "${rc}"
+    if [[ "${replace_inconsistent}" == "1" ]] && jq -e '.replacedInconsistent == true' <<< "${result}" >/dev/null; then
+      ftctl_log_event "dr-runtime" "dr.ablestack.qcow2_bitmap_replaced" "ok" "" "" \
+        "plan=${plan} device=${device} bitmap=${bitmap}"
+    fi
     baseline="$(ftctl_dr_ablestack_qcow2_bitmap_baseline_path "${plan}" "${device}")"
     tmp="${baseline}.tmp.$$"
     printf '%s\n' "${bitmap}" > "${tmp}" || return 2
@@ -2465,6 +2472,8 @@ if str(changed_bytes).isdigit():
     checkpoint["transferPayloadBytes"] = int(changed_bytes)
 if reseed_reason:
     checkpoint["reseedReason"] = reseed_reason
+    if requested_mode == "CBT_INCREMENTAL" and effective_mode == "FULL_SEED":
+        checkpoint["automaticReseed"] = True
 if str(cycle_sequence).isdigit():
     sequence = int(cycle_sequence)
     plan = str(checkpoint.get("planUuid") or "")
@@ -2646,7 +2655,7 @@ ftctl_dr_ablestack_full_seed_once() (
     else
       ftctl_dr_ablestack_probe_offline_qcow2_sources "${disk_map}" || return $?
       ftctl_dr_ablestack_initialize_qcow2_source_baselines \
-        "${plan}" "${cycle_sequence:-${run}}" "${disk_map}" 1 || return $?
+        "${plan}" "${cycle_sequence:-${run}}" "${disk_map}" 1 1 || return $?
       qcow2_transfer_mode="offline"
     fi
   elif [[ "${site_agent_transport}" == "1" ]]; then
@@ -2810,15 +2819,37 @@ ftctl_dr_ablestack_remote_rbd_command() {
 }
 
 ftctl_dr_ablestack_rbd_snapshot() {
-  local action="$1" rc=0
+  local action="$1" rc=0 result
   shift
   ftctl_dr_ablestack_check_cycle_write "${3-}" || return $?
-  python3 "${BASH_SOURCE[0]%/*}/dr_rbd_snapshot.py" "${action}" "$@" || rc=$?
+  local -a report_args=()
+  [[ "${action}" == "prune" ]] && report_args+=(--report-pruned)
+  result="$(python3 "${BASH_SOURCE[0]%/*}/dr_rbd_snapshot.py" "${action}" "$@" "${report_args[@]}")" || rc=$?
   if [[ "${rc}" != 0 ]]; then
     ftctl_log_event "dr-runtime" "dr.ablestack.snapshot_ownership" "warn" "" "${rc}" \
       "action=${action} plan=${3-} device=${4-} snapshot=${2-}"
+  elif [[ "${action}" == "prune" && "${result}" == "pruned" ]]; then
+    ftctl_log_event "dr-runtime" "dr.ablestack.rbd_snapshot_pruned" "ok" "" "" \
+      "plan=${3-} device=${4-} image=${1-} snapshot=${2-} role=${5-}"
+  elif [[ -n "${result}" ]]; then
+    printf '%s\n' "${result}"
   fi
   return "${rc}"
+}
+
+ftctl_dr_ablestack_create_rbd_cycle_snapshot() {
+  local plan="$1" run="$2" sequence="$3" source_spec="$4" device="$5" previous="$6"
+  local candidate alternate_suffix current
+  candidate="$(ftctl_dr_ablestack_snapshot_name "${plan}" "${sequence}")"
+  alternate_suffix="$(printf '%s' "${run}:${dr_write_authority:-0}" | sha256sum | cut -c1-16)"
+  current="$(ftctl_dr_ablestack_rbd_snapshot create-cycle "${source_spec}" "${candidate}" "${plan}" "${device}" \
+    source "ftctl:${plan}:${run}:${sequence}" "${dr_write_authority:-0}" \
+    --previous "${previous}" --alternate "${candidate}-${alternate_suffix}")" || return $?
+  if [[ "${current}" != "${candidate}" ]]; then
+    ftctl_log_event "dr-runtime" "dr.ablestack.rbd_snapshot_collision_recovered" "ok" "" "" \
+      "plan=${plan} device=${device} sequence=${sequence} occupied=${candidate} snapshot=${current}"
+  fi
+  printf '%s\n' "${current}"
 }
 
 ftctl_dr_ablestack_remote_snapshot_command() {
@@ -2926,7 +2957,6 @@ ftctl_dr_ablestack_incremental_once() {
   ssh_port_args=""
   [[ -z "${ssh_port}" ]] || printf -v ssh_port_args -- '-p %q ' "${ssh_port}"
   ftctl_blockcopy_dr_ssh_identity_args identity_args "$(ftctl_dr_ablestack_json_field "${disk_map}" source.instanceName)" || true
-  current="$(ftctl_dr_ablestack_snapshot_name "${plan}" "${sequence}")"
   started_at="$(ftctl_now_iso8601)"
   while IFS= read -r disk_json; do
     device="$(ftctl_dr_ablestack_disk_json_field "${disk_json}" device)"
@@ -2938,7 +2968,8 @@ ftctl_dr_ablestack_incremental_once() {
     [[ -s "${baseline}" ]] || return 91
     previous="$(head -n 1 "${baseline}")"
     ftctl_dr_ablestack_rbd_snapshot verify-if-recorded "${source_spec}" "${previous}" "${plan}" "${device}" source || return $?
-    ftctl_dr_ablestack_rbd_snapshot create "${source_spec}" "${current}" "${plan}" "${device}" source "ftctl:${plan}:${FTCTL_DR_PRODUCER_RUN_UUID:-${run}}:${sequence}" "${dr_write_authority:-0}" || return $?
+    current="$(ftctl_dr_ablestack_create_rbd_cycle_snapshot "${plan}" "${FTCTL_DR_PRODUCER_RUN_UUID:-${run}}" \
+      "${sequence}" "${source_spec}" "${device}" "${previous}")" || return $?
     changed_bytes="$(rbd diff --from-snap "${previous}" --format json "${source_spec}@${current}" 2>/dev/null | python3 -c 'import json,sys; print(sum(int(x.get("length",0)) for x in json.load(sys.stdin)))' 2>/dev/null || printf '0')"
     total_changed_bytes="$((total_changed_bytes + changed_bytes))"
     ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
@@ -3032,7 +3063,8 @@ ftctl_dr_ablestack_qcow2_incremental_once() {
 ftctl_dr_ablestack_site_agent_incremental_once() (
   local plan="${1-}" run="${2-}" profile_file="${3-}" disk_map="${4-}" manifest_path="${5-}" checkpoint_path="${6-}" sequence="${7-}" cycle_type="${8-}"
   local disk_json device source_path source_spec baseline previous current host port name diff_json changed_bytes total_changed_bytes="0" started_at completed_at disk_count effective_mode
-  local -A previous_snapshots=() source_images=() baseline_paths=()
+  local diff_rc baseline_rc
+  local -A previous_snapshots=() source_images=() baseline_paths=() uncommitted_snapshots=()
   # Provider dispatch must use the same live source mapping as the transfer.
   # A canceled KVM failover may leave an immutable profile pointing at a
   # deleted overlay while QEMU has resumed on the durable SharedMountPoint
@@ -3045,11 +3077,9 @@ ftctl_dr_ablestack_site_agent_incremental_once() (
       "${manifest_path}" "${checkpoint_path}" "${sequence}"
     return $?
   fi
-  current="$(ftctl_dr_ablestack_snapshot_name "${plan}" "${sequence}")"
-  local -A uncommitted_snapshots=()
   trap '
     for device in "${!uncommitted_snapshots[@]}"; do
-      ftctl_dr_ablestack_rbd_snapshot prune "${uncommitted_snapshots[${device}]}" "${current}" "${plan}" "${device}" source || true
+      ftctl_dr_ablestack_rbd_snapshot prune "${source_images[${device}]}" "${uncommitted_snapshots[${device}]}" "${plan}" "${device}" source || true
     done
   ' EXIT
   started_at="$(ftctl_now_iso8601)"
@@ -3068,10 +3098,20 @@ ftctl_dr_ablestack_site_agent_incremental_once() (
     [[ -n "${host}" && "${port}" =~ ^[0-9]+$ && -n "${name}" ]] || return 100
     ftctl_dr_ablestack_target_export_reachable "${host}" "${port}" || return 100
     ftctl_dr_ablestack_rbd_snapshot verify-if-recorded "${source_spec}" "${previous}" "${plan}" "${device}" source || return $?
-    ftctl_dr_ablestack_rbd_snapshot create "${source_spec}" "${current}" "${plan}" "${device}" source "ftctl:${plan}:${FTCTL_DR_PRODUCER_RUN_UUID:-${run}}:${sequence}" "${dr_write_authority:-0}" || return $?
-    uncommitted_snapshots["${device}"]="${source_spec}"
+    current="$(ftctl_dr_ablestack_create_rbd_cycle_snapshot "${plan}" "${FTCTL_DR_PRODUCER_RUN_UUID:-${run}}" \
+      "${sequence}" "${source_spec}" "${device}" "${previous}")" || return $?
+    source_images["${device}"]="${source_spec}"
+    uncommitted_snapshots["${device}"]="${current}"
     diff_json="$(ftctl_dr_ablestack_checkpoint_dir "${plan}")/diff-$(ftctl_dr_runtime_key "${device}")-${sequence}.json"
-    rbd diff --from-snap "${previous}" --format json "${source_spec}@${current}" > "${diff_json}" || return $?
+    diff_rc=0
+    rbd diff --from-snap "${previous}" --format json "${source_spec}@${current}" > "${diff_json}" || diff_rc=$?
+    if [[ "${diff_rc}" != "0" ]]; then
+      rm -f -- "${diff_json}"
+      baseline_rc=0
+      ftctl_dr_ablestack_rbd_snapshot verify-if-recorded "${source_spec}" "${previous}" "${plan}" "${device}" source || baseline_rc=$?
+      [[ "${baseline_rc}" != "91" ]] || return 91
+      return "${diff_rc}"
+    fi
     changed_bytes="$(python3 -c 'import json,sys; print(sum(int(x.get("length",0)) for x in json.load(open(sys.argv[1]))))' "${diff_json}")"
     total_changed_bytes="$((total_changed_bytes + changed_bytes))"
     local apply_rc=0
@@ -3086,7 +3126,6 @@ ftctl_dr_ablestack_site_agent_incremental_once() (
     fi
     rm -f "${diff_json}"
     previous_snapshots["${device}"]="${previous}"
-    source_images["${device}"]="${source_spec}"
     baseline_paths["${device}"]="${baseline}"
     ftctl_log_event "dr-runtime" "dr.ablestack.incremental_disk" "ok" "" "" \
       "plan=${plan} run=${run} device=${device} from=${previous} to=${current} bytes=${changed_bytes} transport=site-agent-nbd"
@@ -3096,12 +3135,13 @@ ftctl_dr_ablestack_site_agent_incremental_once() (
   trap - EXIT
   for device in "${!baseline_paths[@]}"; do
     baseline="${baseline_paths[${device}]}"
+    current="${uncommitted_snapshots[${device}]}"
     printf '%s\n' "${current}" > "${baseline}.${current}" || return $?
     mv -f -- "${baseline}.${current}" "${baseline}" || return $?
   done
   for device in "${!baseline_paths[@]}"; do
     previous="${previous_snapshots[${device}]}"
-    if [[ "${previous}" != "${current}" ]]; then
+    if [[ "${previous}" != "${uncommitted_snapshots[${device}]}" ]]; then
       ftctl_dr_ablestack_rbd_snapshot prune "${source_images[${device}]}" "${previous}" "${plan}" "${device}" source || true
     fi
   done
@@ -3164,17 +3204,25 @@ ftctl_dr_ablestack_replication_cycle() {
   elif ftctl_dr_ablestack_cycle_incremental_capable "${normalized_cycle_type}" &&
      { ftctl_dr_ablestack_site_agent_transport_load "${disk_map}" 2>/dev/null ||
        ftctl_dr_ablestack_remote_transport_load "${disk_map}" 2>/dev/null; }; then
-    local incremental_rc=0
+    local incremental_rc=0 fallback_reason=""
     if ftctl_dr_ablestack_site_agent_transport_load "${disk_map}" 2>/dev/null; then
       ftctl_dr_ablestack_site_agent_incremental_once "${plan}" "${cycle_run}" "${profile_file}" "${disk_map}" "${manifest_path}" "${checkpoint_path}" "${sequence}" "${normalized_cycle_type}" || incremental_rc=$?
     else
       ftctl_dr_ablestack_incremental_once "${plan}" "${cycle_run}" "${profile_file}" "${disk_map}" "${manifest_path}" "${checkpoint_path}" "${sequence}" || incremental_rc=$?
     fi
-    if [[ "${incremental_rc}" == "91" ]]; then
-      ftctl_log_event "dr-runtime" "dr.ablestack.incremental_fallback" "warn" "" "" \
-        "plan=${plan} run=${cycle_run} reason=baseline_unavailable"
+    case "${incremental_rc}" in
+      91) fallback_reason=baseline_unavailable ;;
+      116)
+        if [[ "${normalized_cycle_type}" != "FAILOVER_FINAL" ]]; then
+          fallback_reason=qcow2_baseline_inconsistent
+        fi
+        ;;
+    esac
+    if [[ -n "${fallback_reason}" ]]; then
+      ftctl_log_event "dr-runtime" "dr.ablestack.incremental_fallback" "warn" "" "${incremental_rc}" \
+        "plan=${plan} run=${cycle_run} reason=${fallback_reason}"
       ftctl_dr_ablestack_full_seed_once "${plan}" "${cycle_run}" "${profile_file}" "${disk_map}" \
-        "${manifest_path}" "${checkpoint_path}" CBT_INCREMENTAL FULL_SEED baseline_unavailable "${sequence}" || return $?
+        "${manifest_path}" "${checkpoint_path}" CBT_INCREMENTAL FULL_SEED "${fallback_reason}" "${sequence}" || return $?
     elif [[ "${incremental_rc}" != "0" ]]; then
       ftctl_log_event "dr-runtime" "dr.ablestack.incremental" "fail" "" "${incremental_rc}" \
         "plan=${plan} run=${cycle_run} reason=incremental_transfer_failed"
