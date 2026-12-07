@@ -53,6 +53,11 @@ def read_disk(location):
         return info["size"], identity
     path = location[5:]
     identity = backing_identity(path)
+    # statfs can report the same anonymous filesystem ID on separate GFS2
+    # mounts. A shared volume's filesystem UUID is stable across workers.
+    fs_uuid = run("findmnt", "-n", "-T", path, "-o", "UUID")
+    if fs_uuid:
+        identity = [*identity, fs_uuid]
     info = json.loads(run("qemu-img", "info", "--force-share", "--output=json", path))
     return info["virtual-size"], identity
 
@@ -100,7 +105,7 @@ def capture(mapping, *, inspect=read_disk, active=active_disks, check_size=False
     if nodes is not None:
         require(len(nodes) == len(disks), "The writable source disk count has changed")
     records = []
-    source_locations, target_locations = set(), set()
+    source_locations, target_locations, source_identities = set(), set(), set()
     for disk in sorted(disks, key=lambda item: item["device"]):
         key = disk["device"]
         size = disk["sizeBytes"]
@@ -120,6 +125,9 @@ def capture(mapping, *, inspect=read_disk, active=active_disks, check_size=False
                     f"Live disk mapping or capacity changed for {key}")
         actual_size, identity = inspect(src)
         require(actual_size == size, f"Source virtual capacity changed for {key}")
+        backing = tuple(identity)
+        require(backing not in source_identities, "A physical source backing is mapped twice")
+        source_identities.add(backing)
         if check_size:
             try:
                 info = json.loads(run("qemu-img", "info", "--output=json", "-f", "raw", target["uri"]))
@@ -168,7 +176,9 @@ def verify_target_exports(envelope, root, manifest):
     for item in exports:
         kind = item["targetType"]
         observed[item["device"]] = locator(kind, item["targetPath"])
-    require(len(exports) == len(mapped) and observed == mapped, "Current exports do not match the sealed mapping")
+    fingerprints = {item.get("backingFingerprint") for item in exports}
+    require(len(exports) == len(mapped) == len(fingerprints) and None not in fingerprints
+            and observed == mapped, "Current exports do not match the complete, unique sealed mapping")
     running(root, manifest)
 
 

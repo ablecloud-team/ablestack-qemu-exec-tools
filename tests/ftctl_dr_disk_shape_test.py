@@ -44,6 +44,8 @@ class DiskShapeTest(unittest.TestCase):
             shape.capture(spec, inspect=inspect({}), active=lambda _: [{"file": "rbd:source/disk-0"}])
         with self.assertRaisesRegex(shape.ShapeError, "Source virtual capacity"):
             shape.capture(spec, inspect=inspect({"rbd:source/disk-0": 8192}), active=lambda _: None)
+        with self.assertRaisesRegex(shape.ShapeError, "physical source backing"):
+            shape.capture(spec, inspect=lambda _: (4096, ["rbd", "shared"]), active=lambda _: None)
         spec["transport"]["exports"][1]["exportGeneration"] = 9
         with self.assertRaisesRegex(shape.ShapeError, "different sets") as exc:
             capture(spec)
