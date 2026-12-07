@@ -59,4 +59,16 @@ ftctl_dr_source_migration_check "$plan" "$run" "$TMP/retire.json" | jq -e '.read
 rc=0
 ftctl_dr_scheduler_control_set "$plan" run stale-controller old-run false "$generation" >/dev/null || rc=$?
 [[ "$rc" == 120 && "$(ftctl_dr_scheduler_control_command "$plan")" == stop ]]
+# A canceled migration restores only the pause belonging to its own Run.
+generation="$(ftctl_dr_scheduler_control_set "$plan" pause source-migration pause-run false)"
+ftctl_dr_scheduler_active_worker_valid() { return 0; }
+jq '.phase="ABORT" | .pauseRunUuid="stale-owner"' "$artifact" > "$TMP/abort-stale.json"
+rc=0
+result="$(ftctl_dr_source_migration_check "$plan" "$run" "$TMP/abort-stale.json")" || rc=$?
+[[ "$rc" == 79 && "$(ftctl_dr_scheduler_control_command "$plan")" == pause ]]
+jq -e '.error_code=="DR_MIGRATION_AUTHORITY_CHANGED"' <<< "$result" >/dev/null
+jq '.phase="ABORT"' "$artifact" > "$TMP/abort.json"
+ftctl_dr_source_migration_check "$plan" "$run" "$TMP/abort.json" | jq -e '.ready and .evidence.resumed' >/dev/null
+[[ "$(ftctl_dr_scheduler_control_command "$plan")" == run ]]
+[[ "$(ftctl_dr_runtime_state_get_from_path "$status" latest_completed_checkpoint_ref)" == "$point" ]]
 echo 'FTCTL DR migration worker ownership smoke: PASS'

@@ -42,6 +42,30 @@ ftctl_dr_source_migration_worker() (
   fi
 
   generation="$(ftctl_dr_scheduler_control_generation "$plan")"
+  if [[ "$phase" == ABORT ]]; then
+    if [[ "$(ftctl_dr_scheduler_control_command "$plan")" == run ]]; then
+      evidence='{"resumed":true}'
+    elif [[ "$(ftctl_dr_scheduler_control_command "$plan")" == pause \
+        && "$(ftctl_dr_scheduler_control_value "$plan" reason)" == source-migration \
+        && "$(ftctl_dr_scheduler_control_value "$plan" owner_run)" == "$expected_pause" ]] \
+        && ftctl_dr_scheduler_active_worker_valid "$plan" ""; then
+      new_generation="$(ftctl_dr_scheduler_control_set "$plan" run \
+        source-migration-aborted "$expected_pause" false "$generation")" || {
+        ftctl_dr_source_migration_error "$plan" "$run" "$phase" DR_MIGRATION_AUTHORITY_CHANGED true \
+          "The migration pause was superseded before it could be released"
+        return $?
+      }
+      evidence="$(jq -nc --argjson generation "$new_generation" '{controlGeneration:$generation,resumed:true}')"
+    else
+      ftctl_dr_source_migration_error "$plan" "$run" "$phase" DR_MIGRATION_AUTHORITY_CHANGED false \
+        "The requested Run does not own a resumable migration pause"
+      return $?
+    fi
+    jq -nc --arg plan "$plan" --arg run "$run" --argjson evidence "$evidence" \
+      '{command:"dr-source-migration-check",schemaVersion:1,contractVersion:"dr-source-migration-v1",
+        planUuid:$plan,runUuid:$run,phase:"ABORT",result:"ok",ready:true,retryable:false,evidence:$evidence}'
+    return $?
+  fi
   if [[ "$phase" == QUIESCE && "$(ftctl_dr_scheduler_control_command "$plan")" == run ]]; then
     if ! ftctl_dr_scheduler_active_worker_valid "$plan" "" \
         || ! ftctl_dr_scheduler_lock_acquire "$plan" cycle 202 0 "source-migration:$run"; then
@@ -139,7 +163,7 @@ ftctl_dr_source_migration_check() (
     return $?
   fi
   case "$phase" in
-    QUIESCE|DRAINED|RETIRE)
+    QUIESCE|DRAINED|RETIRE|ABORT)
       python3 "$tool" "$plan" "$run" "$artifact" validate || return $?
       ftctl_dr_source_migration_worker "$plan" "$run" "$artifact" "$phase"
       return $?
