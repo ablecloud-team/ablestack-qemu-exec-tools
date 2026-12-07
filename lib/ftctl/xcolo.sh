@@ -16112,11 +16112,28 @@ ftctl_xcolo_reconcile_reprotect_retry() {
   ftctl_log_event failback reprotect.retry_available ok "${vm}" "" "generation=${generation}"
 }
 
+ftctl_xcolo_seal_failback_retention() {
+  local vm="$1"
+  local retention_operation retention_root from_generation
+  retention_operation="$(ftctl_state_get "${vm}" xcolo_failback_retention_operation 2>/dev/null || true)"
+  from_generation="$(ftctl_state_get "${vm}" xcolo_failback_from_generation 2>/dev/null || true)"
+  if [[ -n "${retention_operation}" && "${from_generation}" == "protect-${vm}-"* ]]; then
+    retention_root="$(dirname -- "${FTCTL_XML_BACKUP_DIR}")/failback-retention"
+    if python3 "${BASH_SOURCE[0]%/*}/xcolo_retention.py" "${retention_root}" "${vm}" seal \
+      "${retention_operation}" "${from_generation}"; then
+      ftctl_state_set "${vm}" "xcolo_failback_retention_operation="
+    else
+      ftctl_log_event failback recovery.ledger_pending warn "${vm}" "" "operation=${retention_operation}"
+    fi
+  fi
+}
+
 ftctl_xcolo_complete_cutback_reprotection() {
   local vm="$1" generation="$2"
   ftctl_state_set "${vm}" \
     "active_side=primary" "protection_state=colo_running" "transport_state=mirroring" "fencing_state=clear" \
     "last_error=" "xcolo_failback_stage=complete" "xcolo_failback_retry=" || return 1
+  ftctl_xcolo_seal_failback_retention "${vm}"
   ftctl_log_event failback xcolo.failback.block ok "${vm}" "" "reason=cutback_complete generation=${generation}"
 }
 
@@ -16260,6 +16277,33 @@ ftctl_xcolo_failback_block() (
   trap 'exit 130' INT
   trap 'exit 143' TERM
   recovery_id="ftctl-before-failback-${workdir##*.}"
+  local retention_operation="" retention_root
+  if [[ "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == cloud-managed ]]; then
+    local remote_host remote_user remote_free capacity_error
+    if ! ftctl_blockcopy_remote_target_host_user remote_host remote_user ||
+       ! ftctl_blockcopy_remote_exec "${remote_host}" "${remote_user}" remote_free err rc \
+         "df -PB1 /var/tmp | awk 'NR == 2 {print \$4}'" || [[ "${rc}" != 0 || ! "${remote_free}" =~ ^[0-9]+$ ]]; then
+      ftctl_xcolo_failback_record_state "${vm}" "${policy}" capacity-unconfirmed \
+        colo_failover xcolo_failback_scratch_capacity_unconfirmed cutback
+      return 1
+    fi
+    if ! capacity_error="$(python3 "${BASH_SOURCE[0]%/*}/xcolo_retention.py" "${workdir}" "${vm}" check-capacity \
+      "${workdir}" "${verified_plan}" "${remote_free}")"; then
+      ftctl_log_event failback recovery.capacity fail "${vm}" "" "${capacity_error}"
+      ftctl_xcolo_failback_record_state "${vm}" "${policy}" capacity-insufficient \
+        colo_failover xcolo_failback_scratch_capacity_unavailable cutback
+      return 1
+    fi
+    retention_root="$(dirname -- "${FTCTL_XML_BACKUP_DIR}")/failback-retention"
+    retention_operation="$(python3 "${BASH_SOURCE[0]%/*}/xcolo_retention.py" "${retention_root}" "${vm}" prepare \
+      "${recovery_id}" "$(ftctl_state_get "${vm}" xcolo_overlay_generation)" \
+      "$(ftctl_state_get "${vm}" primary_xml_backup)" "${verified_plan}")" || {
+      ftctl_xcolo_failback_record_state "${vm}" "${policy}" recovery-ledger-failed \
+        colo_failover xcolo_failback_recovery_ledger_unavailable cutback
+      return 1
+    }
+    ftctl_state_set "${vm}" "xcolo_failback_retention_operation=${retention_operation}" || return 1
+  fi
   mapfile -t disk_records <<< "${verified_plan}"
   ftctl_xcolo_failback_record_state "${vm}" "${policy}" secondary-quiesce ft_reverse_syncing ""
   resume_secondary=yes
@@ -16347,7 +16391,8 @@ ftctl_xcolo_failback_block() (
   if [[ -n "${incident_lib}" ]]; then
     python3 "${incident_lib}" complete-cutback "${vm}" "${incident_generation}" || return 1
   fi
-  ftctl_xcolo_reprotect_after_cutback "${vm}" "${secondary}"
+  ftctl_xcolo_reprotect_after_cutback "${vm}" "${secondary}" || return $?
+  return 0
 )
 
 ftctl_xcolo_failback_plan_from_definition() {
@@ -16472,8 +16517,9 @@ ftctl_xcolo_failback_live() (
   secondary="$(ftctl_state_get "${vm}" secondary_vm_name 2>/dev/null || true)"
   if [[ "$(ftctl_state_get "${vm}" active_side 2>/dev/null || true)" == primary ]]; then
     if [[ "$(ftctl_state_get "${vm}" xcolo_failback_stage 2>/dev/null || true)" == complete ]]; then
-      ftctl_xcolo_failback_pair_is_mirroring "${vm}" "${secondary}"
-      return $?
+      ftctl_xcolo_failback_pair_is_mirroring "${vm}" "${secondary}" || return $?
+      ftctl_xcolo_seal_failback_retention "${vm}"
+      return 0
     fi
     if [[ "$(ftctl_state_get "${vm}" xcolo_failback_retry 2>/dev/null || true)" == reprotect &&
           "$(ftctl_state_get "${vm}" xcolo_failback_policy 2>/dev/null || true)" == "${policy}" ]] &&
@@ -16514,6 +16560,16 @@ ftctl_xcolo_failback_live() (
   trap 'exit 143' TERM
   umask 077
   printf '%s\n' "${verified}" > "${workdir}/plan"
+  local retention_root retention_operation
+  retention_root="$(dirname -- "${FTCTL_XML_BACKUP_DIR}")/failback-retention"
+  if ! retention_operation="$(python3 "${lib}/xcolo_retention.py" "${retention_root}" "${vm}" capture-live \
+    "ftctl-before-failback-${workdir##*.}" "${generation}" "${primary_xml}" "${verified}")"; then
+    ftctl_log_event failback recovery.capture fail "${vm}" "" "${retention_operation}"
+    ftctl_xcolo_failback_record_state "${vm}" "${policy}" recovery-capture-failed \
+      colo_failover xcolo_failback_recovery_capture_failed cutback
+    return 1
+  fi
+  ftctl_state_set "${vm}" "xcolo_failback_retention_operation=${retention_operation}" || return 1
   incident_status="$(ftctl_state_get "${vm}" fencing_state 2>/dev/null || true)"
   if [[ "${incident_status}" == vm-fenced ]]; then
     python3 "${lib}/xcolo_incident.py" allow-cutback "${vm}" "${generation}" || return 1
@@ -16554,8 +16610,9 @@ ftctl_xcolo_failback() {
   retry="$(ftctl_state_get "${vm}" xcolo_failback_retry 2>/dev/null || true)"
   secondary="$(ftctl_state_get "${vm}" secondary_vm_name 2>/dev/null || true)"
   if [[ "${side}" == "primary" && "${stage}" == "complete" ]]; then
-    ftctl_xcolo_failback_pair_is_mirroring "${vm}" "${secondary}"
-    return $?
+    ftctl_xcolo_failback_pair_is_mirroring "${vm}" "${secondary}" || return $?
+    ftctl_xcolo_seal_failback_retention "${vm}"
+    return 0
   fi
   if [[ "${side}" == "primary" && "${retry}" == "reprotect" && -n "${secondary}" ]]; then
     if ftctl_xcolo_cutback_primary_can_reprotect "${vm}" "${secondary}"; then
