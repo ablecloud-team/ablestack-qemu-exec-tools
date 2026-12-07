@@ -2,6 +2,7 @@
 """Create a recoverable set of guest disks using one QEMU backup transaction."""
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,8 @@ from xml.etree import ElementTree as ET
 import time
 
 from xcolo_incident import read_record, trusted_request, write_record
+from xcolo_memory import MEMORY_NODE, memory_checkpoint, memory_writers, resume_after_capture, save_vmstate
+from xcolo_shape import guest_shape
 from xcolo_release import ReleaseError, command, named_nodes, process_identity, wait_for
 
 
@@ -52,7 +55,7 @@ def release_targets(primary, targets):
             primary.qmp("blockdev-del", **{"node-name": name})
 
 
-def capture(primary, plan, plan_path, target_root, request, resolve_writers):
+def capture(primary, plan, plan_path, target_root, request, resolve_writers, recovery_definition=None):
     if plan["operation"] != "snapshot" or plan["phase"] != "standalone":
         raise ReleaseError("snapshot work requires a verified standalone original")
     selected = request.get("disk_targets")
@@ -61,7 +64,12 @@ def capture(primary, plan, plan_path, target_root, request, resolve_writers):
             not isinstance(selected, list) or len(selected) != 1 or not isinstance(selected[0], str)
             or not re.fullmatch(r"[a-zA-Z0-9_-]{1,10}", selected[0]))):
         raise ReleaseError("invalid snapshot disk selection")
+    include_memory = request.get("include_memory", False)
+    if not isinstance(include_memory, bool) or include_memory and (selected is not None or freeze or recovery_definition is None):
+        raise ReleaseError("memory capture requires all disks and a verified standalone definition")
     selection = {"disk_targets": selected, "quiesce_guest": freeze}
+    if include_memory:
+        selection["include_memory"] = True
     attempt = plan.get("disk_snapshot")
     if attempt and any(attempt.get(key) != value for key, value in selection.items()):
         raise ReleaseError("snapshot inputs changed for the same operation")
@@ -77,6 +85,8 @@ def capture(primary, plan, plan_path, target_root, request, resolve_writers):
     if attempt:
         # An interrupted attempt owns only these QEMU jobs and fresh output files.
         names = attempt["names"]
+        if attempt.get("resume_required"):
+            resume_after_capture(primary, plan, plan_path)
         resolve_writers(idle=False)
         if attempt.get("thaw_required"):
             if guest_fs(primary, "status") == "frozen":
@@ -85,6 +95,10 @@ def capture(primary, plan, plan_path, target_root, request, resolve_writers):
                 raise ReleaseError("the previous guest filesystem thaw is unconfirmed")
         stop_jobs(primary, {value["job"] for value in names.values()})
         release_targets(primary, [value["node"] for value in names.values()])
+        if attempt.get("memory_job"):
+            stop_jobs(primary, {attempt["memory_job"]})
+            release_targets(primary, [MEMORY_NODE])
+            (directory / "memory.qcow2").unlink(missing_ok=True)
         for target in names:
             (directory / f"{target}.qcow2").unlink(missing_ok=True)
     writers = resolve_writers()
@@ -92,6 +106,10 @@ def capture(primary, plan, plan_path, target_root, request, resolve_writers):
         if selected[0] not in writers:
             raise ReleaseError("snapshot target is absent from the standalone VM")
         writers = {selected[0]: writers[selected[0]]}
+    checkpoint_abi = None
+    if include_memory:
+        checkpoint_abi = guest_shape(primary, recovery_definition)
+        writers.update(memory_writers(primary, recovery_definition))
     names = {target: {"job": f"fts-{token}-{n}", "node": f"fts-target-{n}"}
              for n, target in enumerate(writers)}
     if set(v["node"] for v in names.values()) & named_nodes(primary).keys():
@@ -105,52 +123,60 @@ def capture(primary, plan, plan_path, target_root, request, resolve_writers):
     directory.chmod(0o711)
 
     attempt = dict(selection, state="pending", names=names, thaw_required=False)
+    if include_memory:
+        attempt["memory_job"] = f"fts-ram-{token}"
     plan["disk_snapshot"] = attempt
     write_record(plan_path, plan)
     owner = Path(f"/proc/{plan['process']['pid']}").stat()
     actions = []
-    try:
-        for target, (source, size) in writers.items():
-            path = directory / f"{target}.qcow2"
-            if path.exists() or path.is_symlink():
-                raise ReleaseError("snapshot destination already exists")
-            command("qemu-img", "create", "-q", "-f", "qcow2", str(path), str(size))
-            os.chmod(path, 0o600)
-            os.chown(path, owner.st_uid, owner.st_gid)
-            name = names[target]
-            primary.qmp("blockdev-add", driver="qcow2", file={"driver": "file", "filename": str(path)},
-                        **{"node-name": name["node"]})
-            actions.append({"type": "blockdev-backup", "data": {
-                "device": source, "target": name["node"], "job-id": name["job"], "sync": "full",
-                "auto-finalize": True, "auto-dismiss": False,
-                "on-source-error": "report", "on-target-error": "report"}})
-        if freeze:
-            if guest_fs(primary, "status") != "thawed":
-                raise ReleaseError("guest filesystems were already frozen")
-            attempt["thaw_required"] = True
-            write_record(plan_path, plan)
-            guest_fs(primary, "freeze")
-        primary.qmp("transaction", actions=actions, properties={"completion-mode": "grouped"})
-    finally:
-        if attempt["thaw_required"]:
-            if guest_fs(primary, "status") == "frozen":
-                guest_fs(primary, "thaw")
-            if guest_fs(primary, "status") != "thawed":
-                raise ReleaseError("guest filesystem thaw is unconfirmed")
-            attempt["thaw_required"] = False
-            write_record(plan_path, plan)
+    for target, (source, size) in writers.items():
+        path = directory / f"{target}.qcow2"
+        if path.exists() or path.is_symlink():
+            raise ReleaseError("snapshot destination already exists")
+        command("qemu-img", "create", "-q", "-f", "qcow2", str(path), str(size))
+        os.chmod(path, 0o600)
+        os.chown(path, owner.st_uid, owner.st_gid)
+        name = names[target]
+        primary.qmp("blockdev-add", driver="qcow2", file={"driver": "file", "filename": str(path)},
+                    **{"node-name": name["node"]})
+        actions.append({"type": "blockdev-backup", "data": {
+            "device": source, "target": name["node"], "job-id": name["job"], "sync": "full",
+            "auto-finalize": True, "auto-dismiss": False,
+            "on-source-error": "report", "on-target-error": "report"}})
+    memory = None
+    pause = memory_checkpoint(primary, plan, plan_path) if include_memory else nullcontext()
+    with pause:
+        try:
+            if freeze:
+                if guest_fs(primary, "status") != "thawed":
+                    raise ReleaseError("guest filesystems were already frozen")
+                attempt["thaw_required"] = True
+                write_record(plan_path, plan)
+                guest_fs(primary, "freeze")
+            primary.qmp("transaction", actions=actions, properties={"completion-mode": "grouped"})
+        finally:
+            if attempt["thaw_required"]:
+                if guest_fs(primary, "status") == "frozen":
+                    guest_fs(primary, "thaw")
+                if guest_fs(primary, "status") != "thawed":
+                    raise ReleaseError("guest filesystem thaw is unconfirmed")
+                attempt["thaw_required"] = False
+                write_record(plan_path, plan)
 
-    requested_jobs = {name["job"] for name in names.values()}
+        requested_jobs = {name["job"] for name in names.values()}
 
-    def completed():
-        current = jobs(primary, requested_jobs)
-        if set(current) != requested_jobs:
-            raise ReleaseError("a group snapshot job is missing")
-        if any(job.get("error") for job in current.values()):
-            raise ReleaseError("QEMU could not complete all snapshot disks")
-        return all(job["status"] == "concluded" for job in current.values())
+        def completed():
+            current = jobs(primary, requested_jobs)
+            if set(current) != requested_jobs:
+                raise ReleaseError("a group snapshot job is missing")
+            if any(job.get("error") for job in current.values()):
+                raise ReleaseError("QEMU could not complete all snapshot disks")
+            return all(job["status"] == "concluded" for job in current.values())
 
-    wait_for(completed, "QEMU snapshot copy timed out", 600, interval=1)
+        wait_for(completed, "QEMU snapshot copy timed out", 600, interval=1)
+        if include_memory:
+            memory = save_vmstate(primary, directory, owner, names, attempt["memory_job"])
+
     stop_jobs(primary, requested_jobs)
     release_targets(primary, [name["node"] for name in names.values()])
     resolve_writers()
@@ -171,9 +197,18 @@ def capture(primary, plan, plan_path, target_root, request, resolve_writers):
         finally:
             os.close(fd)
     captured_at = int(time.time())
-    write_record(directory / "manifest.json", {"operation_id": plan["operation_id"], "source_vm_uuid": plan["vm_uuid"],
-                                                "images": result, "captured_at": captured_at})
+    manifest = {"operation_id": plan["operation_id"], "source_vm_uuid": plan["vm_uuid"],
+                "images": result, "captured_at": captured_at}
+    if memory is not None:
+        memory["nvram"] = result.pop("_nvram", None)
+        memory["pause_ms"] = attempt.get("pause_ms")
+        memory["vm_definition"] = recovery_definition
+        memory["guest_abi"] = checkpoint_abi
+        manifest["memory"] = memory
+    write_record(directory / "manifest.json", manifest)
     plan["disk_snapshot"] = dict(selection, state="ready", images=result, captured_at=captured_at)
+    if memory is not None:
+        plan["disk_snapshot"]["memory"] = {key: value for key, value in memory.items() if key not in {"vm_definition", "guest_abi"}}
     return plan
 
 

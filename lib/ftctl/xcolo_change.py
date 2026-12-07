@@ -62,6 +62,8 @@ def request_plan(request, vm):
     }
     if operation != "snapshot":
         plan["expected_shape"] = expected_shape(request)
+    elif request.get("include_memory"):
+        plan["include_memory"] = request["include_memory"]
     return plan
 
 
@@ -225,8 +227,10 @@ def run(args, primary, peer):
             raise ReleaseError("the hardware change altered the guest machine, firmware or CPU model")
         record.update(phase="shape_verified", applied_process=process_identity(primary))
     elif args.action == "snapshot":
+        definition = load_receipt(args, primary)["definition"] if plan.get("include_memory") else None
         record = capture(primary, record, args.plan, args.plan.parents[2] / "planned-snapshots", request,
-                         lambda idle=True: standalone_writers(args, primary, peer, record, idle=idle))
+                         lambda idle=True: standalone_writers(args, primary, peer, record, idle=idle),
+                         recovery_definition=definition)
     elif args.action == "complete":
         if record.get("disk_snapshot", {}).get("state") == "pending":
             raise ReleaseError("snapshot has unconfirmed work; retry the same snapshot request")
