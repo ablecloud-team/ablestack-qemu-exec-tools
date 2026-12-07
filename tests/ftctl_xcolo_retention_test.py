@@ -106,3 +106,12 @@ class FailbackRetentionTest(unittest.TestCase):
             self.assertEqual(b"before live transfer", Path(row["disks"]["sda"]["path"]).read_bytes())
             retention.seal(root, operation, generation)
             self.assertEqual("local", retention.records(root, vm_uuid)[0]["state"])
+
+    def test_read_only_inventory_does_not_acquire_the_mutation_lock(self):
+        with TemporaryDirectory() as d:
+            root = Path(d) / "ledger"
+            with patch.object(retention, "ledger_lock", side_effect=AssertionError("unexpected mutation lock")):
+                result = retention.run(root, "i-2-1-VM", {
+                    "source_vm_uuid": "ac8a06c4-e87f-4e83-8d89-0e33709d6e0a", "action": "list"})
+            self.assertEqual([], result["copies"])
+            self.assertFalse(root.exists())

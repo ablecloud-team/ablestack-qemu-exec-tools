@@ -1338,6 +1338,10 @@ PYTHON
         printf '%s\n' '{"result":"skip","reason":"dry_run"}'
         return 0
       fi
+      case "$(jq -r '.action' "${CLI_PROMOTION_REQUEST}")" in
+        list|probe) ;;
+        *) ftctl_lock_acquire || exit $? ;;
+      esac
       python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_retention.py" \
         "$(dirname -- "${FTCTL_XML_BACKUP_DIR}")/failback-retention" "${CLI_VM}" request "${CLI_PROMOTION_REQUEST}"
       ;;

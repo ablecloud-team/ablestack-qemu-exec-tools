@@ -67,11 +67,15 @@ def digest(path):
     return result.hexdigest()
 
 
+def validate_ledger(root):
+    if root.resolve(strict=True) != root or not root.is_dir() or root.stat().st_uid or root.stat().st_mode & 0o022:
+        raise ReleaseError("untrusted failback retention ledger")
+
+
 @contextmanager
 def ledger_lock(root):
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
-    if root.resolve(strict=True) != root or root.stat().st_uid or root.stat().st_mode & 0o022:
-        raise ReleaseError("untrusted failback retention ledger")
+    validate_ledger(root)
     fd = os.open(root / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -443,7 +447,6 @@ def expire(record, root, peers):
     if record["state"] != "expiring":
         manifest = validate_manifest(final, record)
         paths = [Path(d["path"]) for d in manifest["images"].values()]
-        guard(paths, peers)
         expected = {"manifest.json", *[p.name for p in paths]}
         expected.update(p.name for p in final.glob("restore-*.json")
                         if re.fullmatch(r"restore-[0-9a-f-]{36}\.json", p.name)
@@ -473,6 +476,28 @@ def expire(record, root, peers):
     write_record(root / (record["operation_id"] + ".json"), record)
 
 
+def list_copies(root, vm, vm_id, age, count):
+    # Journals are published with atomic renames. Reads can report pending
+    # or expiring without waiting for long QEMU and shared-filesystem operations.
+    if root.exists() or root.is_symlink():
+        validate_ledger(root)
+    rows = records(root, vm_id)
+    if any(r["vm"] != vm for r in rows):
+        raise ReleaseError("failback retention VM identity does not match")
+    expired = eligible_ids(rows, age, count, int(time.time()))
+    views = [{"id": r["operation_id"], "state": r["state"], "generation": r["generation"],
+              "completed_at": r["completed_at"], "pinned": r["pinned"],
+              "archive_pool": r.get("archive_pool"),
+              "cleanup_pending": r["state"] == "archived" and not r.get("local_removed"),
+              "eligible": r["operation_id"] in expired and bool(r.get("local_removed")),
+              "references": [d["path"] for d in r["disks"].values() if "path" in d],
+              "archive_directory": r.get("archive_directory"),
+              "disks": [{"target": key, "size": value["size"]} for key, value in r["disks"].items()
+                        if value.get("format") == "qcow2" and key != "nvram"]} for r in rows if r["state"] != "expired"]
+    disk = shutil.disk_usage(root if root.exists() else root.parent)
+    return {"result": "ok", "copies": views, "local_used_percent": disk.used * 100 // disk.total}
+
+
 def run(root, vm, request):
     vm_id = uuid_of(request["source_vm_uuid"])
     action = request["action"]
@@ -484,6 +509,8 @@ def run(root, vm, request):
     if not isinstance(peers, list) or len(peers) > 100:
         raise ReleaseError("invalid FT peer observations")
     peers = sorted({peer_uri(p) for p in peers})
+    if action == "list":
+        return list_copies(root, vm, vm_id, age, count)
     if action == "probe":
         archive = archive_root(request["archive_pool"])
         disk = shutil.disk_usage(archive)
@@ -495,18 +522,6 @@ def run(root, vm, request):
         if any(r["vm"] != vm for r in rows):
             raise ReleaseError("failback retention VM identity does not match")
         expired = eligible_ids(rows, age, count, int(time.time()))
-        if action == "list":
-            views = [{"id": r["operation_id"], "state": r["state"], "generation": r["generation"],
-                      "completed_at": r["completed_at"], "pinned": r["pinned"],
-                      "archive_pool": r.get("archive_pool"),
-                      "cleanup_pending": r["state"] == "archived" and not r.get("local_removed"),
-                      "eligible": r["operation_id"] in expired and bool(r.get("local_removed")),
-                      "references": [d["path"] for d in r["disks"].values() if "path" in d],
-                      "archive_directory": r.get("archive_directory"),
-                      "disks": [{"target": key, "size": value["size"]} for key, value in r["disks"].items()
-                                if value.get("format") == "qcow2" and key != "nvram"]} for r in rows if r["state"] != "expired"]
-            disk = shutil.disk_usage(root)
-            return {"result": "ok", "copies": views, "local_used_percent": disk.used * 100 // disk.total}
         operation = uuid_of(request["id"])
         row = next((r for r in rows if r["operation_id"] == operation), None)
         if row is None:
