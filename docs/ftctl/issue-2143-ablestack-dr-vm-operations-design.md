@@ -1,0 +1,51 @@
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+
+# ABLESTACK 양방향 DR 운영 작업의 FTCTL 계약
+
+[Cloud Epic #2143](https://github.com/ablecloud-team/ablestack-cloud/issues/2143) · 기준 코드 `41e57114996` · 2026-12-07
+
+## 현재 경계
+
+- RBD 복제의 스냅샷 이름은 계획에서 계산한 식별자와 실행 순번을 사용한다. 증분은 기록된 기준 스냅샷과 현재 DR 스냅샷을 기준으로 계산한다. qcow2 경로는 디스크별 영속 비트맵의 기록 가능 여부와 체크포인트를 사용한다. 체크포인트 봉인에서 외부 backing을 평탄화한다는 사실은 사용자 VM 스냅샷이 변경하는 활성 체인의 동시 사용을 보장하지 않는다.
+- Cloud의 원본 브로커는 VM의 최신 위치와 활성 FTCTL 런타임 소유자를 고려한다. 그 자체로 실행 중인 QMP 작업·오래된 워커·신규 위치 간의 인계를 보장하지 않는다.
+- 이 설계는 Cloud의 정책·권한 판단을 운영 작업 진입점으로 사용한다. FTCTL은 호스트와 저장소에서만 확인할 수 있는 전송·디스크·권한 증거를 반환하고 환경이 바뀌면 실제 쓰기 또는 지점 게시 직전에 다시 검증한다.
+
+[RBD 스냅샷 이름 및 기준점](https://github.com/ablecloud-team/ablestack-qemu-exec-tools/blob/41e5711499627014eb38cd8030c78462a0f81ba0/lib/ftctl/dr_ablestack.sh#L2788-L2825) · [qcow2 비트맵 확인](https://github.com/ablecloud-team/ablestack-qemu-exec-tools/blob/41e5711499627014eb38cd8030c78462a0f81ba0/lib/ftctl/dr_ablestack.sh#L1247-L1329) · [불변 체크포인트 복사](https://github.com/ablecloud-team/ablestack-qemu-exec-tools/blob/41e5711499627014eb38cd8030c78462a0f81ba0/lib/ftctl/qcow2_checkpoint.py#L324-L341)
+
+## P1 호스트 이동과 전원
+
+1. 계획·VM·세대 및 쓰기 권한을 재확인한다. 공유 스토리지의 같은 디스크에서 진행 가능한 호스트 이동과 디스크를 옮기는 작업을 구분한다. 복제 주기와 QMP 블록 작업은 이동 전 안전한 경계까지 마무리하거나 경합 사유를 반환한다.
+2. 이동 이후 VM의 실제 위치, 디스크 식별자, 스토리지 접근 가능성과 작업 소유권을 새로 확인한다. RBD는 기존 이미지·스냅샷과 기준점의 동일성을, qcow2는 파일·활성 노드·영속 비트맵의 동일성과 유효성을 확인한다. 같은 디스크 경로 문자열만으로 증분을 재개하지 않는다.
+3. 증분의 연속성을 입증하면 기존 기준점을 사용한다. 증거가 부족하면 이전에 게시된 READY 지점과 참조를 유지하고 재시드 필요 상태를 반환한다. 지연 작업이 새 세대에 쓰거나 지점을 게시할 수 없어야 한다.
+4. 안정적 권한 측의 정상 전원 작업과 저장소 기반 오프라인 복제를 지원한다. 권한 전환 중 전원 작업은 기존 DR 실행에서만 허용한다. 원본 단절 시 대상의 검증된 복구 지점과 격리 계약으로 복구할 수 있어야 하며, 원본 재접속 시 오래된 워커와 전원 작업의 권한을 다시 검증한다. 유지보수와 정리에서도 동일한 자원 소유권 확인을 사용한다.
+
+## P2 사용자 스냅샷과 디스크 형상
+
+- 사용자 VM 디스크·디스크+메모리·볼륨 스냅샷의 사용 가능 여부를 볼륨 형식, 활성 블록 작업, 현재 기준점과 실제 소유권으로 판단한다. 처음에는 RBD 일반 볼륨 스냅샷 생성·삭제와 DR 증분의 공존을 검증한다. qcow2 체인 변경 및 메모리 상태는 QMP 블록 노드·비트맵·복구 결과가 검증된 조합에 한해 지원을 확대한다.
+- 체크포인트 보존 정책은 DR의 계획·지점·디스크·세대 증거로 확인한 아티팩트에만 적용한다. 이름 접두사나 스토리지 전체의 나열 결과로 소유권을 추정하지 않는다. DR 기준점은 사용자 작업이 삭제·되돌리지 못하게 하고 사용자 스냅샷은 DR 정리에서 보존한다.
+- CPU·메모리 변경은 Cloud의 실행별 사양 계약에 따른다. 디스크 형상이 달라질 때 기존 매핑으로 쓰지 말고 검증 가능한 사유를 반환한다. 향후 확장 경로는 새 매핑·세대 및 필요시 전체 재시드를 적용한 뒤 검증된 세트만 게시한다. 부분 변경 또는 실패에서 직전 정상 지점과 저장소 소유권이 유지돼야 한다.
+
+## 검증 계획
+
+- 31 GFS2/qcow2와 32 RBD의 양방향에서 호스트 이동, 정지 VM의 파일 복제, QMP 경합, 원본 격리 및 복귀, 권한 전환, 정상 증분과 안전한 재시드를 검증한다. 다중 디스크와 중간 디스크 실패가 있어도 부분 지점을 게시하지 않아야 한다.
+- 사용자 스냅샷을 생성·삭제하는 동안 DR의 원본 기준점과 대상 READY 지점이 유지되는지 확인한다. 스토리지별로 사용자 스냅샷과 DR 지점을 독립 조회하고 마지막 READY 지점에서 실제 복구를 검증한다.
+- VMware→RBD, RBD→RBD, SharedMountPoint qcow2→qcow2, 원본 사이트 단절, 복제 일시중지, 테스트 복구·정리, 페일오버·페일백과 release tombstone 회귀를 유지한다. 실행 증거와 사용자에게 반환하는 사유는 Cloud 설계와 같은 Epic에서 변경한다.
+
+이번 PR은 설계와 재현 범위를 기록한다. 실 장비에서의 인수 조건은 제품 구현 뒤 검증한다.
