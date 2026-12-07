@@ -2524,12 +2524,24 @@ print(positive if positive is not None else nonnegative if nonnegative is not No
   printf '%s\n' "${transferred_bytes}"
 }
 
+ftctl_dr_ablestack_verify_disk_shape() {
+  local disk_map="$1" plan="$2" detail="" rc=0
+  [[ -n "${disk_shape_journal:-}" ]] || return 0
+  detail="$(python3 "${BASH_SOURCE[0]%/*}/dr_disk_shape.py" verify "${disk_map}" "${disk_shape_journal}" \
+    "${plan}" "${FTCTL_DR_PRODUCER_RUN_UUID}" "${disk_shape_sequence}" false "${disk_shape_epoch}" 2>&1)" || rc=$?
+  if (( rc != 0 )); then
+    ftctl_log_event "dr-runtime" "dr.ablestack.disk_shape" "fail" "" "${rc}" "plan=${plan} reason=${detail}"
+  fi
+  return "${rc}"
+}
+
 ftctl_dr_ablestack_prepare_targets() {
   local plan="${1-}" run="${2-}" profile_file="${3-}" disk_map="${4-}" manifest_path="${5-}" checkpoint_path="${6-}"
   local records_path count disk_json device source_path target_path source_format target_format size_bytes source_type target_type resolved_size
   local source_at remote_transport="0" backend persist_dir
 
   ftctl_dr_ablestack_prepare_cycle_disk_map "${plan}" "${profile_file}" "${disk_map}" || return $?
+  ftctl_dr_ablestack_verify_disk_shape "${disk_map}" "${plan}" || return $?
   if ftctl_dr_ablestack_remote_transport_load "${disk_map}" ||
      ftctl_dr_ablestack_site_agent_transport_load "${disk_map}"; then
     remote_transport="1"
@@ -2647,8 +2659,8 @@ ftctl_dr_ablestack_full_seed_once() (
         ftctl_dr_ablestack_rbd_snapshot prune "${seed_sources[${device}]}" "${seed_snapshot}" "${plan}" "${device}" source || true
         baseline="${seed_baselines[${device}]}"
         rm -f -- "${baseline}.${seed_snapshot}"
-        if [[ "${rbd_copy_started}" == "1" ]]; then
-          # A partial seed has changed the target. Force a full retry.
+        if [[ "${rbd_copy_started}" == "1" && -z "${disk_shape_journal:-}" ]]; then
+          # Legacy transfers use missing baselines to force a full retry.
           rm -f -- "${baseline}"
           if [[ -n "${previous_seeds[${device}]}" ]]; then
             ftctl_dr_ablestack_rbd_snapshot prune "${seed_sources[${device}]}" "${previous_seeds[${device}]}" "${plan}" "${device}" source || true
@@ -2756,6 +2768,7 @@ ftctl_dr_ablestack_full_seed_once() (
   if [[ "${source_epoch}" =~ ^[0-9]+$ && "${target_epoch}" =~ ^[0-9]+$ && "${target_epoch}" -ge "${source_epoch}" ]]; then
     rpo="$((target_epoch - source_epoch))"
   fi
+  ftctl_dr_ablestack_verify_disk_shape "${disk_map}" "${plan}" || return $?
   for device in "${!seed_baselines[@]}"; do
     baseline="${seed_baselines[${device}]}"
     mv -f -- "${baseline}.${seed_snapshot}" "${baseline}" || return $?
@@ -3016,14 +3029,16 @@ ftctl_dr_ablestack_qcow2_incremental_once() {
     "${sequence}" "${disk_count}" "${disk_count}" || return $?
 }
 
-ftctl_dr_ablestack_site_agent_incremental_once() {
+ftctl_dr_ablestack_site_agent_incremental_once() (
   local plan="${1-}" run="${2-}" profile_file="${3-}" disk_map="${4-}" manifest_path="${5-}" checkpoint_path="${6-}" sequence="${7-}" cycle_type="${8-}"
   local disk_json device source_path source_spec baseline previous current host port name diff_json changed_bytes total_changed_bytes="0" started_at completed_at disk_count effective_mode
+  local -A previous_snapshots=() source_images=() baseline_paths=()
   # Provider dispatch must use the same live source mapping as the transfer.
   # A canceled KVM failover may leave an immutable profile pointing at a
   # deleted overlay while QEMU has resumed on the durable SharedMountPoint
   # volume. Classifying the stale canonical map first misroutes qcow2 to RBD.
   ftctl_dr_ablestack_prepare_cycle_disk_map "${plan}" "${profile_file}" "${disk_map}" "${cycle_type}" || return $?
+  ftctl_dr_ablestack_verify_disk_shape "${disk_map}" "${plan}" || return $?
   ftctl_dr_ablestack_site_agent_transport_load "${disk_map}" || return 90
   if ftctl_dr_ablestack_qcow2_push_provider "${disk_map}"; then
     ftctl_dr_ablestack_qcow2_incremental_once "${plan}" "${run}" "${profile_file}" "${disk_map}" \
@@ -3031,6 +3046,12 @@ ftctl_dr_ablestack_site_agent_incremental_once() {
     return $?
   fi
   current="$(ftctl_dr_ablestack_snapshot_name "${plan}" "${sequence}")"
+  local -A uncommitted_snapshots=()
+  trap '
+    for device in "${!uncommitted_snapshots[@]}"; do
+      ftctl_dr_ablestack_rbd_snapshot prune "${uncommitted_snapshots[${device}]}" "${current}" "${plan}" "${device}" source || true
+    done
+  ' EXIT
   started_at="$(ftctl_now_iso8601)"
   while IFS= read -r disk_json; do
     device="$(ftctl_dr_ablestack_disk_json_field "${disk_json}" device)"
@@ -3048,6 +3069,7 @@ ftctl_dr_ablestack_site_agent_incremental_once() {
     ftctl_dr_ablestack_target_export_reachable "${host}" "${port}" || return 100
     ftctl_dr_ablestack_rbd_snapshot verify-if-recorded "${source_spec}" "${previous}" "${plan}" "${device}" source || return $?
     ftctl_dr_ablestack_rbd_snapshot create "${source_spec}" "${current}" "${plan}" "${device}" source "ftctl:${plan}:${FTCTL_DR_PRODUCER_RUN_UUID:-${run}}:${sequence}" "${dr_write_authority:-0}" || return $?
+    uncommitted_snapshots["${device}"]="${source_spec}"
     diff_json="$(ftctl_dr_ablestack_checkpoint_dir "${plan}")/diff-$(ftctl_dr_runtime_key "${device}")-${sequence}.json"
     rbd diff --from-snap "${previous}" --format json "${source_spec}@${current}" > "${diff_json}" || return $?
     changed_bytes="$(python3 -c 'import json,sys; print(sum(int(x.get("length",0)) for x in json.load(open(sys.argv[1]))))' "${diff_json}")"
@@ -3056,7 +3078,6 @@ ftctl_dr_ablestack_site_agent_incremental_once() {
     ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
     ftctl_dr_ablestack_apply_incremental_nbd "${source_spec}" "${previous}" "${current}" "${host}" "${port}" "${name}" "${diff_json}" || apply_rc=$?
     if [[ "${apply_rc}" != "0" ]]; then
-      ftctl_dr_ablestack_rbd_snapshot prune "${source_spec}" "${current}" "${plan}" "${device}" source || true
       rm -f "${diff_json}"
       case "${apply_rc}" in
         97|100|119|120) return "${apply_rc}" ;;
@@ -3064,11 +3085,26 @@ ftctl_dr_ablestack_site_agent_incremental_once() {
       esac
     fi
     rm -f "${diff_json}"
-    ftctl_dr_ablestack_rbd_snapshot prune "${source_spec}" "${previous}" "${plan}" "${device}" source || true
-    printf '%s\n' "${current}" > "${baseline}"
+    previous_snapshots["${device}"]="${previous}"
+    source_images["${device}"]="${source_spec}"
+    baseline_paths["${device}"]="${baseline}"
     ftctl_log_event "dr-runtime" "dr.ablestack.incremental_disk" "ok" "" "" \
       "plan=${plan} run=${run} device=${device} from=${previous} to=${current} bytes=${changed_bytes} transport=site-agent-nbd"
   done < <(ftctl_dr_ablestack_disk_rows "${disk_map}")
+  ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
+  ftctl_dr_ablestack_verify_disk_shape "${disk_map}" "${plan}" || return $?
+  trap - EXIT
+  for device in "${!baseline_paths[@]}"; do
+    baseline="${baseline_paths[${device}]}"
+    printf '%s\n' "${current}" > "${baseline}.${current}" || return $?
+    mv -f -- "${baseline}.${current}" "${baseline}" || return $?
+  done
+  for device in "${!baseline_paths[@]}"; do
+    previous="${previous_snapshots[${device}]}"
+    if [[ "${previous}" != "${current}" ]]; then
+      ftctl_dr_ablestack_rbd_snapshot prune "${source_images[${device}]}" "${previous}" "${plan}" "${device}" source || true
+    fi
+  done
   completed_at="$(ftctl_now_iso8601)"
   disk_count="$(ftctl_dr_ablestack_disk_count "${disk_map}")" || return $?
   effective_mode="$(ftctl_dr_ablestack_incremental_effective_mode "${total_changed_bytes}")"
@@ -3077,7 +3113,7 @@ ftctl_dr_ablestack_site_agent_incremental_once() {
   ftctl_dr_ablestack_write_checkpoint "${disk_map}" "${manifest_path}" "${checkpoint_path}" "TARGET_READY" \
     "${started_at}" "${completed_at}" "0" CBT_INCREMENTAL "${effective_mode}" true "${total_changed_bytes}" "" \
     "${sequence}" "${disk_count}" "${disk_count}" || return $?
-}
+)
 
 ftctl_dr_ablestack_normalize_cycle_type() {
   local cycle_type="${1-}"
@@ -3094,7 +3130,8 @@ ftctl_dr_ablestack_cycle_incremental_capable() {
 
 ftctl_dr_ablestack_replication_cycle() {
   local plan="${1-}" run="${2-}" profile_file="${3-}" sequence="${4-}" cycle_type="${5-}"
-  local disk_map manifest_path checkpoint_path cycle_run normalized_cycle_type
+  local disk_map manifest_path checkpoint_path cycle_run normalized_cycle_type rc=0 shape_state=""
+  local disk_shape_journal="" disk_shape_sequence="${sequence}" disk_shape_epoch=0
   # The scheduler producer survives profile/control Run changes during a cycle.
   local -x FTCTL_DR_PRODUCER_RUN_UUID="${run}"
 
@@ -3104,13 +3141,27 @@ ftctl_dr_ablestack_replication_cycle() {
   manifest_path="$(ftctl_dr_ablestack_manifest_path "${plan}" "${cycle_run}")"
   checkpoint_path="$(ftctl_dr_ablestack_checkpoint_path "${plan}" "${cycle_run}")"
   normalized_cycle_type="$(ftctl_dr_ablestack_normalize_cycle_type "${cycle_type}")"
-  if ftctl_dr_ablestack_cycle_incremental_capable "${normalized_cycle_type}"; then
+  if ftctl_dr_checkpoint_enabled "${profile_file}" || ftctl_dr_ablestack_cycle_incremental_capable "${normalized_cycle_type}"; then
     # Worker-local disk maps are disposable placement cache. Rebuild the map
     # from the recovery profile before choosing the post-relocation transport.
     ftctl_dr_ablestack_prepare_cycle_disk_map "${plan}" "${profile_file}" "${disk_map}" \
       "${normalized_cycle_type}" || return $?
   fi
-  if ftctl_dr_ablestack_cycle_incremental_capable "${normalized_cycle_type}" &&
+  if ftctl_dr_checkpoint_enabled "${profile_file}" && ftctl_dr_ablestack_site_agent_transport_load "${disk_map}"; then
+    disk_shape_journal="$(dirname "$(ftctl_dr_checkpoint_pending_path "${plan}")")/disk-shape-transfer.json"
+    disk_shape_epoch="$(awk -F= '$1=="epoch" {print $2}' <<< "${dr_write_snapshot:-}")"
+    disk_shape_epoch="${disk_shape_epoch:-0}"
+    shape_state="$(python3 "${BASH_SOURCE[0]%/*}/dr_disk_shape.py" begin "${disk_map}" "${disk_shape_journal}" \
+      "${plan}" "${run}" "${sequence}" "${FTCTL_DR_EXPLICIT_SHAPE_RESEED:-false}" "${disk_shape_epoch}" 2>&1)" || rc=$?
+    if (( rc != 0 )); then
+      ftctl_log_event "dr-runtime" "dr.ablestack.disk_shape" "fail" "" "${rc}" "plan=${plan} reason=${shape_state}"
+      return "${rc}"
+    fi
+  fi
+  if [[ "${shape_state}" == "reseed" ]]; then
+    ftctl_dr_ablestack_full_seed_once "${plan}" "${cycle_run}" "${profile_file}" "${disk_map}" \
+      "${manifest_path}" "${checkpoint_path}" FULL_SEED FULL_SEED incomplete_disk_set "${sequence}" || return $?
+  elif ftctl_dr_ablestack_cycle_incremental_capable "${normalized_cycle_type}" &&
      { ftctl_dr_ablestack_site_agent_transport_load "${disk_map}" 2>/dev/null ||
        ftctl_dr_ablestack_remote_transport_load "${disk_map}" 2>/dev/null; }; then
     local incremental_rc=0
@@ -3133,6 +3184,7 @@ ftctl_dr_ablestack_replication_cycle() {
     ftctl_dr_ablestack_full_seed_once "${plan}" "${cycle_run}" "${profile_file}" "${disk_map}" \
       "${manifest_path}" "${checkpoint_path}" FULL_SEED FULL_SEED "" "${sequence}" || return $?
   fi
+  ftctl_dr_ablestack_verify_disk_shape "${disk_map}" "${plan}" || return $?
   printf '%s\t%s\n' "${manifest_path}" "${checkpoint_path}"
 }
 

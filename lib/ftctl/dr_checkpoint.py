@@ -167,7 +167,7 @@ class Backend:
         atomic_json(paths[0].parent / "checkpoint-set.json", manifest)
 
 
-def publish(request, directory, backend=None, *, nutanix_baseline=None):
+def publish(request, directory, backend=None, *, nutanix_baseline=None, disk_shape=None):
     contract = identity(request)
     backend = backend or Backend()
     directory = Path(directory)
@@ -181,6 +181,11 @@ def publish(request, directory, backend=None, *, nutanix_baseline=None):
             store = Store(contract)
             if store.record(store.gc_key(contract["checkpointRef"])):
                 raise CheckpointError("DR_CHECKPOINT_EXPIRED")
+        shape_generation = None
+        if disk_shape is not None:
+            from dr_disk_shape import target_validate
+            target_validate(disk_shape, contract)
+            shape_generation = disk_shape["generation"]
         result = backend.shared_manifest(contract)
         promote_baseline = False
         if nutanix_baseline is not None:
@@ -193,6 +198,8 @@ def publish(request, directory, backend=None, *, nutanix_baseline=None):
                 raise CheckpointError("DR_CHECKPOINT_MANIFEST_INVALID: manifest digest mismatch")
             if result.get("contract") != contract or result.get("contractSha256") != digest(contract):
                 raise CheckpointError("DR_CHECKPOINT_IDENTITY_MISMATCH: committed identity differs")
+            if result.get("diskShapeGeneration") != shape_generation:
+                raise CheckpointError("DR_CHECKPOINT_IDENTITY_MISMATCH: disk mapping generation differs")
             if len(result.get("records", [])) != len(contract["disks"]):
                 raise CheckpointError("DR_CHECKPOINT_ARTIFACT_MISSING: incomplete committed set")
             for record in result["records"]:
@@ -212,6 +219,8 @@ def publish(request, directory, backend=None, *, nutanix_baseline=None):
         result = {"state": "COMMITTED", "createdEpoch": time.time(), "contract": contract, "contractSha256": digest(contract), "records": records}
         if nutanix_baseline is not None:
             result["nutanixBaseline"] = nutanix_baseline
+        if shape_generation is not None:
+            result["diskShapeGeneration"] = shape_generation
         result["manifestSha256"] = digest(result)
         backend.shared_manifest(contract, result)
         if promote_baseline:
@@ -334,9 +343,10 @@ def main():
             result = restore(request, args.directory)
         else:
             result = publish(request.get("request", request), args.directory,
-                             nutanix_baseline=request.get("nutanixBaseline"))
+                             nutanix_baseline=request.get("nutanixBaseline"), disk_shape=request.get("diskShape"))
         print(json.dumps(result, separators=(",", ":")))
-    except (CheckpointError, SnapshotOwnershipError, qcow.CheckpointError, OSError, ValueError, KeyError) as exc:
+    except (CheckpointError, SnapshotOwnershipError, qcow.CheckpointError, OSError,
+            ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(json.dumps({"errorCode": "DR_CHECKPOINT_PUBLICATION_FAILED", "errorMessage": str(exc)}))
         raise SystemExit(1)
 

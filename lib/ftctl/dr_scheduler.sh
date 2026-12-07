@@ -2520,6 +2520,7 @@ ftctl_dr_scheduler_worker() {
     else
     output="$(FTCTL_DR_TRANSFER_PROGRESS_PATH="${transfer_progress_path}" \
       FTCTL_DR_BANDWIDTH_LIMIT_MBPS="${bandwidth_limit_mbps}" \
+      FTCTL_DR_EXPLICIT_SHAPE_RESEED="$([[ "${cycle_request_bound}" == "true" && "${cycle_request_mode}" == "FULL_RESEED" ]] && printf true || printf false)" \
       FTCTL_DR_AUTOMATIC_RESEED_REASON="$([[ "${pending_reseed_sequence}" == "${sequence}" ]] && printf '%s' "${pending_reseed_reason}")" \
       ftctl_dr_scheduler_run_cycle "${plan}" "${cycle_run}" "${profile_file}" "${sequence}" "${cycle_type}")" || rc=$?
     fi
@@ -2783,6 +2784,8 @@ ftctl_dr_scheduler_worker() {
         118) error_code="DR_VMWARE_SNAPSHOT_CREATE_FAILED" ;;
         119) error_code="DR_TARGET_ARTIFACT_CHANGED" ;;
         120) error_code="DR_WORKER_LEASE_LOST" ;;
+        124) error_code="DR_DISK_SHAPE_INVALID" ;;
+        125) error_code="DR_DISK_SHAPE_RESEED_REQUIRED" ;;
         66) error_code="DR_UNSUPPORTED_DIRECTION" ;;
         *) error_code="DR_REPLICATION_CYCLE_FAILED" ;;
       esac
@@ -2809,6 +2812,11 @@ ftctl_dr_scheduler_worker() {
           error_message="Disk data was copied, but the local cycle metadata commit failed"
           data_commit_state="LOCAL_COMMIT_FAILED"
           cycle_retry_mode="RESEED_REQUIRED"
+          ;;
+        DR_DISK_SHAPE_INVALID|DR_DISK_SHAPE_RESEED_REQUIRED)
+          error_message="The complete disk mapping could not be verified. Inspect the shape evidence before an explicit full reseed."
+          data_commit_state="BLOCKED"
+          cycle_retry_mode="OPERATOR_REPAIR_REQUIRED"
           ;;
         DR_TARGET_ARTIFACT_CHANGED|DR_WORKER_LEASE_LOST)
           error_message="DR write rejected because the target backing or active ownership changed"
