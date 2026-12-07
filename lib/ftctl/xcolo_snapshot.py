@@ -24,9 +24,16 @@ def jobs(primary, names):
 
 
 def stop_jobs(primary, names):
-    for name, job in jobs(primary, names).items():
-        if job["status"] != "concluded":
-            primary.qmp("job-cancel", id=name, force=True)
+    for name in names:
+        job = jobs(primary, {name}).get(name)
+        if job and job["status"] not in {"aborting", "concluded"}:
+            try:
+                primary.qmp("job-cancel", id=name)
+            except ReleaseError:
+                # Cancelling one member may concurrently abort the rest of the group.
+                current = jobs(primary, {name}).get(name)
+                if current and current["status"] not in {"aborting", "concluded"}:
+                    raise
     wait_for(lambda: all(j["status"] == "concluded" for j in jobs(primary, names).values()),
              "snapshot backup cancellation was not confirmed", 15)
     for name in jobs(primary, names):

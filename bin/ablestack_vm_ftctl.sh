@@ -448,7 +448,7 @@ parse_args() {
         print_version
         exit "${EXIT_OK}"
         ;;
-      protect|protect-start|status|reconcile|incident-cold-boot|incident-observe|incident-reset-guest|incident-plan-begin|incident-plan-status|incident-plan-fence|incident-plan-abort|incident-plan-complete|promote-secondary|failover|failover-prepare|failback|failback-live|failback-sync|failback-finalize|failback-reprotect|unprotect|planned-standby-maintenance|planned-change-begin|planned-change-status|planned-change-standalone|planned-change-snapshot|planned-change-complete|planned-change-abort|fence-confirm|fence-clear|pause-protection|resume-protection|resume-standby-live|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
+      protect|protect-start|status|reconcile|incident-cold-boot|incident-observe|incident-reset-guest|incident-plan-begin|incident-plan-status|incident-plan-fence|incident-plan-abort|incident-plan-complete|promote-secondary|failover|failover-prepare|failback|failback-live|failback-sync|failback-finalize|failback-reprotect|unprotect|planned-standby-maintenance|planned-change-capabilities|planned-change-begin|planned-change-status|planned-change-standalone|planned-change-snapshot|planned-change-complete|planned-change-abort|fence-confirm|fence-clear|pause-protection|resume-protection|resume-standby-live|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
         [[ -z "${CLI_COMMAND}" ]] || {
           echo "ERROR: multiple commands specified" >&2
           exit "${EXIT_USAGE}"
@@ -1291,6 +1291,22 @@ dispatch() {
       ftctl_state_unprotect_vm "${CLI_VM}" "${CLI_JSON}" "${CLI_FORCE_CLEANUP}"
       if [[ "${FTCTL_DRY_RUN}" != "1" ]]; then
         python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_incident.py" remove-arm "${CLI_VM}"
+      fi
+      ;;
+    planned-change-capabilities)
+      require_vm
+      local capabilities="" rc=0
+      ftctl_profile_load_vm "${CLI_VM}" || exit "${EXIT_USAGE}"
+      [[ "${FTCTL_PROFILE_MODE:-}" == ft && "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == cloud-managed ]] || exit "${EXIT_USAGE}"
+      ftctl_xcolo_qmp "${FTCTL_PROFILE_PRIMARY_URI}" "${CLI_VM}" '{"execute":"query-commands"}' capabilities rc || true
+      if [[ "${rc}" == 0 ]] && jq -e '
+        .return | map(.name) as $commands
+        | ["blockdev-backup", "blockdev-add", "blockdev-del", "job-cancel", "job-dismiss", "query-jobs", "transaction", "x-debug-query-block-graph"]
+        | all(. as $required | $commands | index($required) != null)
+      ' <<< "${capabilities}" >/dev/null; then
+        printf '%s\n' '{"result":"ok","snapshot":true}'
+      else
+        printf '%s\n' '{"result":"ok","snapshot":false}'
       fi
       ;;
     planned-change-begin|planned-change-status|planned-change-standalone|planned-change-snapshot|planned-change-complete|planned-change-abort)

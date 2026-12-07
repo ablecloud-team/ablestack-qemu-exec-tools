@@ -78,6 +78,17 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(len(self.transactions), 2)
         self.assertEqual(self.running_jobs, {})
 
+    def test_cancelling_a_backup_uses_the_generic_qmp_job_id(self):
+        self.running_jobs["disk"] = {"id": "disk", "status": "running"}
+        def cancel(command, **args):
+            if command == "job-cancel":
+                self.assertEqual(args, {"id": "disk"})
+                self.running_jobs["disk"]["status"] = "concluded"
+            return self.qmp(command, **args)
+        self.domain.qmp.side_effect = cancel
+        snapshot.stop_jobs(self.domain, {"disk"})
+        self.assertEqual(self.running_jobs, {})
+
     def test_selected_disk_must_be_an_actual_writer(self):
         with self.assertRaisesRegex(ReleaseError, "target is absent"):
             self.take(disk_targets=["sdc"])
