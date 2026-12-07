@@ -401,8 +401,7 @@ ftctl_dr_scheduler_reconcile_plan() {
   profile_file="$(ftctl_dr_runtime_profile_path "${plan}")"
   status_path="$(ftctl_dr_runtime_status_path "${plan}")"
   [[ -f "${profile_file}" && -f "${status_path}" ]] || return 0
-  if ftctl_dr_runtime_remote_source_transition "${profile_file}" \
-      && [[ "$(ftctl_dr_runtime_local_worker_role "${plan}")" == "target" ]]; then
+  if ftctl_dr_runtime_remote_target_worker "${plan}" "${profile_file}"; then
     if [[ "$(ftctl_dr_scheduler_control_command "${plan}")" != "stop" ]]; then
       ftctl_dr_scheduler_control_set "${plan}" "stop" "remote-source-target-suppressed" "" "false" >/dev/null || true
     fi
@@ -3299,6 +3298,7 @@ ftctl_dr_scheduler_start() {
 
 ftctl_dr_scheduler_control_action() {
   local action="${1-}" plan="${2-}" run_path="${3-}" status_path="${4-}" profile_file="${5-}"
+  local baseline="${6-}" minimum="${7-}" run sequence_path
   local command expected_state now generation canceled_run
   case "${action}" in
     dr-sync-pause) command="pause"; expected_state="PAUSED" ;;
@@ -3307,7 +3307,18 @@ ftctl_dr_scheduler_control_action() {
     *) return 0 ;;
   esac
   if [[ "${action}" == "dr-sync-resume" ]]; then
-    ftctl_dr_scheduler_ensure_running "${plan}" "$(ftctl_dr_runtime_state_get_from_path "${run_path}" run)" \
+    run="$(ftctl_dr_runtime_state_get_from_path "${run_path}" run)"
+    if [[ -n "${baseline}${minimum}" ]]; then
+      [[ "${baseline}" =~ ^[0-9]+$ && "${minimum}" =~ ^[0-9]+$ ]] || return 2
+      (( minimum > baseline )) || return 2
+      sequence_path="$(ftctl_dr_scheduler_sequence_path "${plan}")"
+      if [[ "$(ftctl_state_read_kv "${sequence_path}" immediate_cycle_owner_run 2>/dev/null)" != "${run}" ||
+            "$(ftctl_state_read_kv "${sequence_path}" resume_baseline_checkpoint_sequence 2>/dev/null)" != "${baseline}" ||
+            "$(ftctl_state_read_kv "${sequence_path}" minimum_completed_checkpoint_sequence 2>/dev/null)" != "${minimum}" ]]; then
+        ftctl_dr_scheduler_seed_resume_checkpoint "${plan}" "${baseline}" "${minimum}" "${run}" || return $?
+      fi
+    fi
+    ftctl_dr_scheduler_ensure_running "${plan}" "${run}" \
       "${profile_file}" "${run_path}" "${status_path}" || return $?
   fi
   if [[ "${action}" == "dr-cancel" ]]; then

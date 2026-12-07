@@ -567,8 +567,9 @@ commit_run="run-remote-failback-commit"
 commit_session="session-remote-failback-commit"
 commit_plan_dir="$(ftctl_dr_runtime_plan_dir "${commit_plan}")"
 ftctl_dr_runtime_ensure_plan_dirs "${commit_plan}"
-jq --arg plan "${commit_plan}" '.planUuid=$plan' "${plan_owner_profile}" > "${commit_plan_dir}/profile.json"
-ftctl_dr_runtime_record_worker_role "${commit_plan}" target
+jq --arg plan "${commit_plan}" '.planUuid=$plan | del(.workers.source)' \
+  "${plan_owner_profile}" > "${commit_plan_dir}/profile.json"
+ftctl_dr_runtime_record_worker_role "${commit_plan}" coordinator
 commit_run_path="$(ftctl_dr_runtime_run_path "${commit_plan}" "${commit_run}")"
 commit_status_path="$(ftctl_dr_runtime_status_path "${commit_plan}")"
 commit_journal_path="$(ftctl_dr_runtime_failback_commit_state_path "${commit_plan}" "${commit_run}")"
@@ -602,6 +603,32 @@ ftctl_dr_runtime_reconcile_failback_commit "${commit_plan}" "${commit_run}" "${c
 [[ "$(ftctl_dr_runtime_state_get_from_path "${commit_run_path}" active_side)" == "SOURCE" ]]
 [[ "$(ftctl_dr_runtime_state_get_from_path "${commit_run_path}" scheduler_health)" == "SUPPRESSED" ]]
 [[ "$(ftctl_dr_runtime_state_get_from_path "${commit_run_path}" failback_phase)" == "PROTECTION_RESUMING" ]]
+
+# The source worker must reserve the resume floor before a write. Replaying
+# an already consumed resume command must not set immediate_cycle_pending again.
+(
+  source "${ROOT}/lib/ftctl/state.sh"
+  resume_plan=plan-source-failback-resume
+  ftctl_dr_runtime_ensure_plan_dirs "${resume_plan}"
+  resume_state="$(ftctl_dr_runtime_run_path "${resume_plan}" source-resume-run)"
+  resume_status="$(ftctl_dr_runtime_status_path "${resume_plan}")"
+  sequence_state="$(ftctl_dr_scheduler_sequence_path "${resume_plan}")"
+  printf 'run=source-resume-run\n' > "${resume_state}"
+  ftctl_dr_scheduler_request_and_wait() { printf '3\n'; }
+  ftctl_dr_scheduler_update_state() { :; }
+  expected_pending=true
+  ftctl_dr_scheduler_ensure_running() {
+    [[ "$(ftctl_state_read_kv "${sequence_state}" plan_cycle_sequence)" -ge 135 &&
+       "$(ftctl_state_read_kv "${sequence_state}" minimum_completed_checkpoint_sequence)" == 136 &&
+       "$(ftctl_state_read_kv "${sequence_state}" immediate_cycle_pending)" == "${expected_pending}" ]]
+  }
+  ftctl_dr_scheduler_control_action dr-sync-resume "${resume_plan}" "${resume_state}" \
+    "${resume_status}" "${plan_owner_profile}" 135 136
+  ftctl_state_set_path "${sequence_state}" "immediate_cycle_pending=false"
+  expected_pending=false
+  ftctl_dr_scheduler_control_action dr-sync-resume "${resume_plan}" "${resume_state}" \
+    "${resume_status}" "${plan_owner_profile}" 135 136
+)
 
 invalid_profile="${TMP}/invalid-plan-owner-profile.json"
 jq '.request.checkpointPlanUuid="wrong-plan"' "${plan_owner_profile}" > "${invalid_profile}"
