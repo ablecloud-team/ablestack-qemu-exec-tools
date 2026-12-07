@@ -1490,6 +1490,14 @@ ftctl_dr_runtime_inherit_resume_checkpoint() {
 }
 
 ftctl_dr_runtime_publish_latest_completed_checkpoint() {
+  if [[ -n "${dr_write_plan:-}" ]]; then
+    ftctl_dr_scheduler_with_write_fence "${1-}" ftctl_dr_runtime_publish_checkpoint_unlocked "$@"
+  else
+    ftctl_dr_runtime_publish_checkpoint_unlocked "$@"
+  fi
+}
+
+ftctl_dr_runtime_publish_checkpoint_unlocked() {
   local plan="${1-}" run="${2-}" sequence="${3-}" cycle_type="${4-}"
   local manifest_path="${5-}" checkpoint_path="${6-}" run_path="${7-}" status_path="${8-}"
   local checkpoint_ref source_at target_at rpo requested_mode effective_mode mode_decision_code
@@ -1902,7 +1910,9 @@ ftctl_dr_runtime_reverse_checkpoint() {
   local baseline_generation baseline_state="" tracker_state writer_state target_written write_verified guest_compatibility_state
   local operation_intent="REPROTECT" requested_mode="AUTO" effective_mode="" mode_decision_code="" initial_seed_required=false decision
 
+  local dr_write_plan dr_write_profile dr_write_authority dr_write_snapshot
   command -v ftctl_dr_scheduler_run_cycle >/dev/null 2>&1 || return 0
+  ftctl_dr_scheduler_capture_write_fence "${plan}" "${profile_file}" || return $?
   restore_points_path="$(ftctl_dr_runtime_reverse_restore_points_path "${plan}")"
   sequence="$(ftctl_dr_runtime_failover_next_sequence "${status_path}" "${restore_points_path}")"
   source_provider="$(ftctl_dr_scheduler_profile_provider "${profile_file}" source)"
@@ -1950,6 +1960,7 @@ ftctl_dr_runtime_reverse_checkpoint() {
   write_verified="$(ftctl_dr_scheduler_checkpoint_value "${checkpoint_path}" "writeVerified" "boolean" || true)"
   guest_compatibility_state="$(jq -r '.guestCompatibility.state // ""' "${profile_file}" 2>/dev/null || true)"
   ftctl_dr_scheduler_append_restore_point "${restore_points_path}" "${plan}" "${run}-${phase}" "${sequence}" "${cycle_type}" "${driver}" "${manifest_path}" "${checkpoint_path}" || return $?
+  ftctl_dr_scheduler_write_fence "${plan}" || return $?
   now="$(ftctl_now_iso8601)"
   ftctl_dr_runtime_path_set "${run_path}" \
     "state=RUNNING" \
@@ -1987,7 +1998,9 @@ ftctl_dr_runtime_failover_final_checkpoint() {
   local nutanix=false floor pending proof
   local source_at target_at rpo source_provider target_provider driver now final_restore_point_ref
 
+  local dr_write_plan dr_write_profile dr_write_authority dr_write_snapshot
   command -v ftctl_dr_scheduler_run_cycle >/dev/null 2>&1 || return 0
+  ftctl_dr_scheduler_capture_write_fence "${plan}" "${profile_file}" || return $?
   restore_points_path="$(ftctl_dr_runtime_default_restore_points_path "${plan}" "${status_path}")"
   [[ -n "${restore_points_path}" ]] || return 0
   sequence="$(ftctl_dr_runtime_failover_next_sequence "${status_path}" "${restore_points_path}")"
@@ -2856,7 +2869,7 @@ else:
             existing_only = request.get("checkpointExistingSealRequired") is True
             clone_image = f"{image}-ftctl-test-{suffix}"
             clone_spec = f"{pool}/{clone_image}"
-            snap_spec = f"{source_rbd}@{snapshot}"
+            snap_spec = f"{source_rbd}${snapshot}"
             try:
                 sys.path.insert(0, os.path.dirname(checkpoint_tool))
                 from dr_checkpoint_store import storage_lock

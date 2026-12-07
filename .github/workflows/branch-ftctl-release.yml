@@ -114,6 +114,7 @@ jobs:
           tests/ftctl_dr_release_tombstone_smoke.sh
           bash tests/ftctl_dr_status_terminal_fallback_smoke.sh
           bash tests/ftctl_dr_reprotect_authority_contract_smoke.sh
+          bash tests/ftctl_dr_write_authority_smoke.sh
           bash tests/ftctl_dr_reprotect_terminal_smoke.sh
           bash tests/ftctl_dr_failover_final_checkpoint_smoke.sh
           bash tests/ftctl_dr_qcow2_cutover_quiesce_smoke.sh
