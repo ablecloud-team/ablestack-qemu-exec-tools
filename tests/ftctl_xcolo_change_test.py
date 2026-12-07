@@ -42,6 +42,37 @@ class FtChangeTest(unittest.TestCase):
         self.args.action = action
         return change.run(self.args, self.primary, self.secondary)
 
+    def test_standalone_rbd_writer_matches_krbd_slash_variants(self):
+        vm_uuid = self.request["source_vm_uuid"]
+        self.args.transport = "standby_maintenance"
+        self.args.fencing = "clear"
+        self.secondary.active.return_value = False
+        self.primary.uuid.return_value = vm_uuid
+        self.primary.graph.return_value = SimpleNamespace(roots={"ftctl-primary-parent-sda"})
+        self.primary.qmp.side_effect = {
+            "query-status": {"status": "running"},
+            "query-colo-status": {"mode": "none"},
+            "query-block": [{"qdev": "scsi0-0-0-0", "inserted": {
+                "drv": "raw", "node-name": "ftctl-primary-parent-sda",
+                "image": {"filename": 'json:{"file":{"driver":"rbd","pool":"rbd","image":"original"}}',
+                          "virtual-size": 4096}
+            }}],
+        }.__getitem__
+        self.primary.name = "i-2-100-VM"
+        definition = f"""<domain><name>{self.primary.name}</name><uuid>{vm_uuid}</uuid><devices>
+          <disk type="block" device="disk"><driver type="raw"/><source dev="/dev/rbd//rbd/original"/>
+          <target dev="sda"/></disk></devices></domain>"""
+        process = {"pid": 8}
+        with patch.object(change, "load_receipt", return_value={"definition": definition, "identity": process}), \
+                patch.object(change, "named_nodes", return_value={}):
+            plan = {"vm_uuid": vm_uuid, "process": process}
+            self.assertEqual(change.standalone_writers(self.args, self.primary, self.secondary, plan, idle=False),
+                             {"sda": ("ftctl-primary-parent-sda", 4096)})
+            bad = definition.replace("/original", "/other")
+            with patch.object(change, "load_receipt", return_value={"definition": bad, "identity": process}):
+                with self.assertRaisesRegex(ReleaseError, "do not match"):
+                    change.standalone_writers(self.args, self.primary, self.secondary, plan, idle=False)
+
     def test_retries_and_changed_generation_after_observed_standalone(self):
         self.assertEqual(self.perform("begin")["phase"], "prepared")
         self.assertEqual(self.perform("begin"), self.perform("status"))

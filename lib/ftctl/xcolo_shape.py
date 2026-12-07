@@ -54,9 +54,11 @@ def image_path(filename):
     if filename.startswith("json:"):
         options = json.loads(filename[5:]).get("file", {})
         if options.get("driver") == "rbd":
-            return f"/dev/rbd/{options.get('pool')}/{options.get('image')}"
-    if filename.startswith("rbd:"):
-        return "/dev/rbd/" + filename[4:].split(":", 1)[0]
+            filename = f"/dev/rbd/{options.get('pool')}/{options.get('image')}"
+    elif filename.startswith("rbd:"):
+        filename = "/dev/rbd/" + filename[4:].split(":", 1)[0]
+    if filename.startswith("/dev/rbd/"):
+        return re.sub(r"/+", "/", filename)
     return filename
 
 
@@ -266,6 +268,6 @@ def verify_requested_primary(primary, old_definition, requested):
     observed = guest_shape(primary, new_definition, paths)
     verify_requested_guest(observed, requested)
     for target, expected in requested["disks"].items():
-        if paths[target] != expected["source_path"]:
+        if image_path(paths[target]) != image_path(expected["source_path"]):
             raise ReleaseError(f"{target}: active source device points to an unexpected volume")
     return observed

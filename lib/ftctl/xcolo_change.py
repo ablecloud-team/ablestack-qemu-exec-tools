@@ -109,15 +109,6 @@ def standalone_writers(args, primary, peer, plan, *, idle=True):
     firmware = {f"/machine/system.flash{index}": xml.findtext(f"os/{name}")
                 for index, name in enumerate(("loader", "nvram"))}
 
-    def image_key(driver, filename):
-        if driver == "raw" and filename.startswith("json:"):
-            driver_options = json.loads(filename[5:]).get("file", {})
-            if driver_options.get("driver") == "rbd":
-                filename = f"/dev/rbd/{driver_options.get('pool')}/{driver_options.get('image')}"
-        if driver == "raw" and filename.startswith("rbd:"):
-            filename = "/dev/rbd/" + filename[4:].split(":", 1)[0]
-        return driver, filename
-
     graph = primary.graph()
     nodes = named_nodes(primary)
     if any(node.get("drv") in {"nbd", "quorum", "replication"} for node in nodes.values()):
@@ -132,14 +123,15 @@ def standalone_writers(args, primary, peer, plan, *, idle=True):
             continue
         if disk.get("node-name") not in graph.roots:
             raise ReleaseError("standalone writer is not a guest disk root")
-        identity = image_key(disk.get("drv"), filename)
+        identity = disk.get("drv"), image_path(filename)
         size = disk.get("image", {}).get("virtual-size")
         if identity in actual or disk.get("ro") or not isinstance(size, int) or size <= 0:
             raise ReleaseError("standalone disk writer is ambiguous")
         actual[identity] = (disk["node-name"], size)
-    if set(actual) != {(fmt, path) for path, fmt, _ in expected.values()} or len(actual) != len(expected):
+    approved_writers = {target: (fmt, image_path(path)) for target, (path, fmt, _) in expected.items()}
+    if set(actual) != set(approved_writers.values()) or len(actual) != len(expected):
         raise ReleaseError("standalone disks do not match the released definition")
-    return {target: actual[(fmt, path)] for target, (path, fmt, _) in sorted(expected.items())}
+    return {target: actual[identity] for target, identity in sorted(approved_writers.items())}
 
 
 def verify_standalone(args, primary, peer, plan):
@@ -168,7 +160,7 @@ def requested_guest_proof(args, primary, peer, plan, expected):
             image = backing.get("image", {})
             if (backing.get("drv") != expected_disk.get("standby_format", expected_disk["guest"]["format"])
                     or image.get("virtual-size") != expected_disk["guest"]["virtual_size"]
-                    or image_path(image.get("filename", "")) != expected_disk["standby_path"]):
+                    or image_path(image.get("filename", "")) != image_path(expected_disk["standby_path"])):
                 raise ReleaseError(f"{target}: actual standby backing disk differs from the approved mapping")
     return platform
 
