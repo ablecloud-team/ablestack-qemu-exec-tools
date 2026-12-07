@@ -20,7 +20,8 @@ class SnapshotTest(unittest.TestCase):
         self.ledger = self.root / "operation.json"
         self.outputs = self.root / "artifacts"
         self.plan = {"operation": "snapshot", "phase": "standalone", "process": {"pid": os.getpid()},
-                     "operation_id": "8bdf6363-3b4e-400e-b6bf-0487a5a14eba"}
+                     "operation_id": "8bdf6363-3b4e-400e-b6bf-0487a5a14eba",
+                     "vm_uuid": "f92446a8-f151-4c3a-bbe9-17ea987a08df"}
         self.domain = Mock()
         self.writers = Mock(return_value={"sda": ("root", 4096), "sdb": ("data", 4096)})
         self.running_jobs = {}
@@ -88,6 +89,38 @@ class SnapshotTest(unittest.TestCase):
         self.domain.qmp.side_effect = cancel
         snapshot.stop_jobs(self.domain, {"disk"})
         self.assertEqual(self.running_jobs, {})
+
+    def test_restores_a_new_copy_without_replacing_an_existing_volume(self):
+        self.take(disk_targets=["sda"])
+        archive = self.outputs / self.plan["operation_id"]
+        pool = self.root / "pool"
+        pool.mkdir()
+        identifier = "d59198aa-c62c-4d54-9c83-cfcb319da24f"
+        pool_id = "7d7fb4ca-219b-401a-ae81-05afb34f20f2"
+        request = {"snapshot_id": self.plan["operation_id"], "source_vm_uuid": self.plan["vm_uuid"],
+                   "disk_target": "sda", "restore_id": identifier, "pool_uuid": pool_id}
+        storage = f'<pool type="dir"><uuid>{pool_id}</uuid><target><path>{pool}</path></target></pool>'
+        snapshot.command.return_value = storage
+        snapshot.command.side_effect = None
+        existing = pool / f"{identifier}.qcow2"
+        existing.write_bytes(b"existing")
+        with patch.object(snapshot, "trusted_request", return_value=json.loads((archive / "manifest.json").read_text())):
+            with self.assertRaisesRegex(ReleaseError, "already in use"):
+                snapshot.restore(self.outputs, request)
+            self.assertEqual(existing.read_bytes(), b"existing")
+            existing.unlink()
+
+            def tool(program, operation, *args, timeout=20):
+                if program == "virsh":
+                    return storage
+                if operation == "convert":
+                    Path(args[-1]).write_bytes(Path(args[-2]).read_bytes())
+                return ""
+            snapshot.command.side_effect = tool
+            first = snapshot.restore(self.outputs, request)
+            self.assertEqual(first, snapshot.restore(self.outputs, request))
+            self.assertEqual(existing.read_bytes(), (archive / "sda.qcow2").read_bytes())
+            self.assertEqual(first["state"], "completed")
 
     def test_selected_disk_must_be_an_actual_writer(self):
         with self.assertRaisesRegex(ReleaseError, "target is absent"):

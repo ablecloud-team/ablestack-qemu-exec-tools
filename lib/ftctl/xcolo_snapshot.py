@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Create a recoverable set of guest disks using one QEMU backup transaction."""
 
+import argparse
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
+import uuid
+from xml.etree import ElementTree as ET
 import time
 
-from xcolo_incident import write_record
+from xcolo_incident import read_record, trusted_request, write_record
 from xcolo_release import ReleaseError, command, named_nodes, process_identity, wait_for
 
 
@@ -165,5 +170,90 @@ def capture(primary, plan, plan_path, target_root, request, resolve_writers):
             os.fsync(fd)
         finally:
             os.close(fd)
-    plan["disk_snapshot"] = dict(selection, state="ready", images=result, captured_at=int(time.time()))
+    captured_at = int(time.time())
+    write_record(directory / "manifest.json", {"operation_id": plan["operation_id"], "source_vm_uuid": plan["vm_uuid"],
+                                                "images": result, "captured_at": captured_at})
+    plan["disk_snapshot"] = dict(selection, state="ready", images=result, captured_at=captured_at)
     return plan
+
+
+
+def restore(root, request):
+    operation = str(uuid.UUID(request["snapshot_id"]))
+    restore_id = str(uuid.UUID(request["restore_id"]))
+    source_uuid = str(uuid.UUID(request["source_vm_uuid"]))
+    target = request["disk_target"]
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,10}", target):
+        raise ReleaseError("invalid recovery disk")
+    directory = root / operation
+    if root.is_symlink() or directory.is_symlink():
+        raise ReleaseError("untrusted recovery snapshot directory")
+    manifest_path = directory / "manifest.json"
+    manifest = trusted_request(manifest_path)
+    source = directory / f"{target}.qcow2"
+    image = manifest.get("images", {}).get(target, {})
+    if (manifest.get("operation_id") != operation or manifest.get("source_vm_uuid") != source_uuid
+            or image.get("path") != str(source) or image.get("format") != "qcow2"
+            or not source.is_file() or source.is_symlink()):
+        raise ReleaseError("the requested recovery disk does not match the snapshot")
+    pool_uuid = str(uuid.UUID(request["pool_uuid"]))
+    storage = ET.fromstring(command("virsh", "-c", "qemu:///system", "pool-dumpxml", pool_uuid))
+    if storage.findtext("uuid") != pool_uuid or storage.get("type") not in {"dir", "fs", "netfs"}:
+        raise ReleaseError("the selected recovery pool is not a file-based libvirt storage pool")
+    path = Path(storage.findtext("target/path") or "")
+    if not path.is_absolute() or not path.is_dir():
+        raise ReleaseError("the selected recovery storage path is unavailable")
+    pool = path.resolve(strict=True)
+    if pool == root.resolve() or root.resolve() in pool.parents:
+        raise ReleaseError("recovery output cannot overwrite the snapshot archive")
+    destination = pool / f"{restore_id}.qcow2"
+    receipt = directory / f"restore-{restore_id}.json"
+    if receipt.is_symlink() or destination.is_symlink():
+        raise ReleaseError("untrusted recovery destination")
+    record = {"snapshot_id": operation, "restore_id": restore_id, "disk_target": target,
+              "pool_uuid": pool_uuid, "path": str(destination), "virtual_size": image["virtual_size"], "format": "qcow2"}
+    existing = read_record(receipt)
+    if existing and any(existing.get(key) != value for key, value in record.items()):
+        raise ReleaseError("the recovery request already targets another disk or storage")
+    if destination.exists():
+        if not existing or not destination.is_file():
+            raise ReleaseError("the recovery destination is already in use")
+        if existing.get("state") == "completed":
+            return dict(existing, result="ok")
+        command("qemu-img", "compare", "-q", str(source), str(destination), timeout=600)
+    else:
+        write_record(receipt, dict(record, state="pending"))
+        import tempfile
+        fd, filename = tempfile.mkstemp(prefix=".ft-recovery-", suffix=".qcow2", dir=pool)
+        os.close(fd)
+        temporary = Path(filename)
+        try:
+            command("qemu-img", "convert", "-q", "-f", "qcow2", "-O", "qcow2", str(source), str(temporary), timeout=600)
+            command("qemu-img", "check", "-q", str(temporary), timeout=120)
+            owner = source.stat()
+            os.chown(temporary, owner.st_uid, owner.st_gid)
+            with temporary.open("rb") as output:
+                os.fsync(output.fileno())
+            os.link(temporary, destination)
+            parent = os.open(pool, os.O_DIRECTORY)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        finally:
+            temporary.unlink(missing_ok=True)
+    result = dict(record, state="completed")
+    write_record(receipt, result)
+    return dict(result, result="ok")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("root", type=Path)
+    parser.add_argument("request", type=Path)
+    args = parser.parse_args()
+    try:
+        print(json.dumps(restore(args.root, trusted_request(args.request))))
+    except (ReleaseError, ValueError, KeyError, TypeError, OSError, ET.ParseError, subprocess.TimeoutExpired) as error:
+        print(json.dumps({"result": "fail", "reason": str(error)}))
+        sys.exit(1)

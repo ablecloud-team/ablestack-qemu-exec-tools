@@ -11,6 +11,7 @@ import uuid
 
 from xcolo_incident import VM_NAME, read_record, request_identity, trusted_request, write_record
 from xcolo_live import load_receipt, source_disks, verify_roots
+from xcolo_shape import expected_shape, image_path, verify_guest_pair, verify_requested_primary, verify_requested_shape
 from xcolo_snapshot import capture
 from xcolo_release import Disk, Domain, LiveDomain, ReleaseError, named_nodes, passive_peer, process_identity
 
@@ -49,7 +50,7 @@ def request_plan(request, vm):
     operation = request["operation"]
     if operation not in {"snapshot", "shape", "offering"}:
         raise ReleaseError("invalid FT change operation")
-    return {
+    plan = {
         "vm": vm,
         "vm_uuid": identity["vm_uuid"],
         "source_host_uuid": identity["host_uuid"],
@@ -59,6 +60,9 @@ def request_plan(request, vm):
         "operation": operation,
         "generation": identity["generation"],
     }
+    if operation != "snapshot":
+        plan["expected_shape"] = expected_shape(request)
+    return plan
 
 
 def verify_pair(args, primary, peer, plan, generation):
@@ -140,6 +144,33 @@ def verify_standalone(args, primary, peer, plan):
     return list(standalone_writers(args, primary, peer, plan))
 
 
+def guest_platform(abi):
+    return {key: abi[key] for key in ("machine", "arch", "firmware", "cpu_model")}
+
+
+def requested_guest_proof(args, primary, peer, plan, expected):
+    abi = verify_guest_pair(primary, peer, args.definition.read_text())
+    platform = guest_platform(abi)
+    if platform != plan.get("platform", platform):
+        raise ReleaseError("the guest machine, firmware or CPU feature set changed")
+    if expected:
+        disk_layouts = {}
+        for line in args.disk_plan.split(";"):
+            if line:
+                target, source, _, _, replica = line.split("|", 4)
+                disk_layouts[target] = (source, replica)
+        verify_requested_shape(abi, plan["expected_shape"], disk_layouts)
+        replica_nodes = named_nodes(peer)
+        for target, expected_disk in plan["expected_shape"]["disks"].items():
+            backing = replica_nodes.get(f"ftctl-parent-{target}", {})
+            image = backing.get("image", {})
+            if (backing.get("drv") != expected_disk.get("standby_format", expected_disk["guest"]["format"])
+                    or image.get("virtual-size") != expected_disk["guest"]["virtual_size"]
+                    or image_path(image.get("filename", "")) != expected_disk["standby_path"]):
+                raise ReleaseError(f"{target}: actual standby backing disk differs from the approved mapping")
+    return platform
+
+
 def run(args, primary, peer):
     request = trusted_request(args.request)
     plan = request_plan(request, primary.name)
@@ -169,21 +200,44 @@ def run(args, primary, peer):
             return record
         record = {"version": 1, "result": "ok", **plan, "hosts": hosts,
                   "process": process, "phase": "prepared", "disks": targets}
-    elif not same_request or record["phase"] not in {"prepared", "standalone"}:
+        if plan["operation"] != "snapshot":
+            record["platform"] = requested_guest_proof(args, primary, peer, plan, plan["operation"] == "offering")
+    elif not same_request or record["phase"] not in {"prepared", "standalone", "shape_verified"}:
         raise ReleaseError("FT change request has no verified preparation")
     elif args.action == "standalone":
+        if record["phase"] == "shape_verified":
+            raise ReleaseError("the approved shape was already applied")
         record.update(phase="standalone", disks=verify_standalone(args, primary, peer, record))
+    elif args.action == "shape":
+        if (plan["operation"] not in {"shape", "offering"} or record["phase"] not in {"standalone", "shape_verified"}
+                or args.transport != "standby_maintenance" or args.active_side != "primary"
+                or args.fencing not in {"", "clear"} or args.current_generation not in {"", plan["generation"]}
+                or peer.active() or primary.uuid() != plan["vm_uuid"]
+                or primary.qmp("query-status").get("status") != "running"
+                or primary.qmp("query-colo-status").get("mode") != "none"):
+            raise ReleaseError("the original is not authorised for the approved hardware change")
+        require_idle(primary)
+        released = read_record(args.receipt)
+        if not released or released.get("identity") != record.get("process") or not released.get("definition"):
+            raise ReleaseError("the standalone source definition no longer matches the approved plan")
+        abi = verify_requested_primary(primary, released["definition"], plan["expected_shape"])
+        if guest_platform(abi) != record["platform"]:
+            raise ReleaseError("the hardware change altered the guest machine, firmware or CPU model")
+        record.update(phase="shape_verified", applied_process=process_identity(primary))
     elif args.action == "snapshot":
-        record = capture(primary, record, args.plan, args.runtime.parents[2] / "planned-snapshots", request,
+        record = capture(primary, record, args.plan, args.plan.parents[2] / "planned-snapshots", request,
                          lambda idle=True: standalone_writers(args, primary, peer, record, idle=idle))
     elif args.action == "complete":
         if record.get("disk_snapshot", {}).get("state") == "pending":
             raise ReleaseError("snapshot has unconfirmed work; retry the same snapshot request")
         generation = request["replacement_generation"]
-        if record["phase"] != "standalone" or generation == plan["generation"]:
+        required = "standalone" if plan["operation"] == "snapshot" else "shape_verified"
+        if record["phase"] != required or generation == plan["generation"]:
             raise ReleaseError("the request needs a verified standalone and replacement generation")
-        record.update(phase="completed", replacement_generation=generation,
-                      disks=verify_pair(args, primary, peer, plan, generation))
+        targets = verify_pair(args, primary, peer, plan, generation)
+        if plan["operation"] != "snapshot":
+            requested_guest_proof(args, primary, peer, record, True)
+        record.update(phase="completed", replacement_generation=generation, disks=targets)
     else:
         verify_pair(args, primary, peer, plan, plan["generation"])
         if record["phase"] != "prepared" or process_identity(primary) != record["process"]:
@@ -196,7 +250,7 @@ def run(args, primary, peer):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("begin", "status", "standalone", "snapshot", "complete", "abort"))
+    parser.add_argument("action", choices=("begin", "status", "standalone", "shape", "snapshot", "complete", "abort"))
     parser.add_argument("vm")
     parser.add_argument("peer_name")
     parser.add_argument("peer_uri")
