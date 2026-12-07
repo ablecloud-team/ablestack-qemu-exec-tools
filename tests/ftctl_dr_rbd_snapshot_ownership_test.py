@@ -9,6 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib" / "ftctl"))
 from dr_rbd_snapshot import RbdSnapshot, SnapshotOwnershipError, metadata_key, owner
+from dr_user_snapshot import SnapshotDenied, classify
 
 
 class FakeRbd:
@@ -104,6 +105,19 @@ class SnapshotOwnershipTest(unittest.TestCase):
             with self.assertRaisesRegex(SnapshotOwnershipError, "OWNERSHIP_UNPROVEN"):
                 self.store.prune(self.ceph.image, "owned", changed)
         self.assertEqual([], self.ceph.destructive)
+
+
+class UserSnapshotBaselineTest(unittest.TestCase):
+    def test_new_baseline_waiting_for_publication_is_not_usable(self):
+        request = {"planUuid": "plan", "sourceVmUuid": "vm", "sourceInstanceName": "i-1-2-VM",
+                   "authorityGeneration": 7, "checkpointRef": "ftctl:plan:run:39"}
+        profile = {"planUuid": "plan", "source": {"externalRef": "vm", "instanceName": "i-1-2-VM"}}
+        status = {"latest_completed_checkpoint_ref": request["checkpointRef"],
+                  "latest_completed_checkpoint_state": "READY", "cycle_state": "WAITING_CHECKPOINT"}
+        with self.assertRaises(SnapshotDenied) as denied:
+            classify(request, profile, status, {}, "ftctl-dr-newer-point", None)
+        self.assertEqual("DR_USER_SNAPSHOT_WORKER_BUSY", denied.exception.code)
+        self.assertTrue(denied.exception.retryable)
 
 
 if __name__ == "__main__":

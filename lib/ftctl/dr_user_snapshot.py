@@ -48,6 +48,8 @@ def classify(request, profile, status, disks, baseline, client, rbd=None):
     require(status.get("latest_completed_checkpoint_ref") == request["checkpointRef"]
             and status.get("latest_completed_checkpoint_state") == "READY",
             "DR_USER_SNAPSHOT_BASELINE_CHANGED", "The source does not hold this READY checkpoint", retryable=True)
+    require(status.get("cycle_state") == "IDLE", "DR_USER_SNAPSHOT_WORKER_BUSY",
+            "Replication is transferring or publishing a newer checkpoint", retryable=True)
     require(not client.execute("query-block-jobs") and not client.execute("query-jobs"),
             "DR_USER_SNAPSHOT_BLOCK_JOB_ACTIVE", "A QEMU block job is active", retryable=True)
     require(client.execute("query-migrate").get("status") in {None, "none", "completed", "failed", "cancelled"},
@@ -85,6 +87,9 @@ def classify(request, profile, status, disks, baseline, client, rbd=None):
     if metadata_key(baseline) in metadata:
         receipt = rbd.read(point["image"], baseline, {"version": 1, "planUuid": request["planUuid"],
                                                      "device": disk["device"], "role": "source"})
+        require(receipt.get("checkpointRef") == request["checkpointRef"],
+                "DR_USER_SNAPSHOT_BASELINE_CHANGED", "The source baseline has not been acknowledged at this checkpoint",
+                retryable=True)
         require(all(receipt.get(key) == value for key, value in point.items()),
                 "DR_USER_SNAPSHOT_BASELINE_CHANGED", "The source baseline no longer matches its ownership record")
     if name:
@@ -132,7 +137,7 @@ def main():
         evidence = classify(request, profile, status, disks, baseline, QmpClient(domain, uri=uri, timeout=12))
         updated = read_runtime(status_path)
         require(all(updated.get(k) == status.get(k) for k in
-                    ("active_side", "cloud_authority_generation", "latest_completed_checkpoint_ref")),
+                    ("active_side", "cloud_authority_generation", "cycle_state", "latest_completed_checkpoint_ref")),
                 "DR_USER_SNAPSHOT_AUTHORITY_CHANGED", "The owner or checkpoint changed during inspection", retryable=True)
         response.update(result="ok", ready=True, evidence=evidence)
     except SnapshotDenied as exc:
