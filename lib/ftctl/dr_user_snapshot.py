@@ -35,7 +35,7 @@ def read_runtime(path):
     return dict(line.split("=", 1) for line in Path(path).read_text().splitlines() if "=" in line)
 
 
-def classify(request, profile, status, disks, baseline, client, rbd=None):
+def classify(request, profile, status, disks, baseline, client, rbd=None, *, publication_pending=False):
     rbd = RbdSnapshot() if rbd is None else rbd
     require(profile.get("planUuid") == request["planUuid"]
             and profile.get("source", {}).get("externalRef") == request["sourceVmUuid"]
@@ -48,7 +48,7 @@ def classify(request, profile, status, disks, baseline, client, rbd=None):
     require(status.get("latest_completed_checkpoint_ref") == request["checkpointRef"]
             and status.get("latest_completed_checkpoint_state") == "READY",
             "DR_USER_SNAPSHOT_BASELINE_CHANGED", "The source does not hold this READY checkpoint", retryable=True)
-    require(status.get("cycle_state") == "IDLE", "DR_USER_SNAPSHOT_WORKER_BUSY",
+    require(status.get("cycle_state") == "IDLE" and not publication_pending, "DR_USER_SNAPSHOT_WORKER_BUSY",
             "Replication is transferring or publishing a newer checkpoint", retryable=True)
     require(not client.execute("query-block-jobs") and not client.execute("query-jobs"),
             "DR_USER_SNAPSHOT_BLOCK_JOB_ACTIVE", "A QEMU block job is active", retryable=True)
@@ -107,7 +107,7 @@ def classify(request, profile, status, disks, baseline, client, rbd=None):
 
 
 def main():
-    plan, operation_id, request_path, profile_path, status_path, disk_map_path = sys.argv[1:]
+    plan, operation_id, request_path, profile_path, status_path, disk_map_path, pending_path = sys.argv[1:]
     response = {"contractVersion": CONTRACT, "planUuid": plan, "runUuid": operation_id,
                 "result": "error", "ready": False, "retryable": False}
     try:
@@ -134,7 +134,10 @@ def main():
             path = Path(disk_map_path).parent / "checkpoints" / f"baseline-{device}.snap"
             if path.is_file():
                 baseline = path.read_text().splitlines()[0]
-        evidence = classify(request, profile, status, disks, baseline, QmpClient(domain, uri=uri, timeout=12))
+        evidence = classify(request, profile, status, disks, baseline, QmpClient(domain, uri=uri, timeout=12),
+                            publication_pending=Path(pending_path).exists())
+        require(not Path(pending_path).exists(), "DR_USER_SNAPSHOT_WORKER_BUSY",
+                "A newer checkpoint started publishing during inspection", retryable=True)
         updated = read_runtime(status_path)
         require(all(updated.get(k) == status.get(k) for k in
                     ("active_side", "cloud_authority_generation", "cycle_state", "latest_completed_checkpoint_ref")),

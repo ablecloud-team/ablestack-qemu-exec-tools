@@ -113,11 +113,14 @@ class UserSnapshotBaselineTest(unittest.TestCase):
                    "authorityGeneration": 7, "checkpointRef": "ftctl:plan:run:39"}
         profile = {"planUuid": "plan", "source": {"externalRef": "vm", "instanceName": "i-1-2-VM"}}
         status = {"latest_completed_checkpoint_ref": request["checkpointRef"],
-                  "latest_completed_checkpoint_state": "READY", "cycle_state": "WAITING_CHECKPOINT"}
-        with self.assertRaises(SnapshotDenied) as denied:
-            classify(request, profile, status, {}, "ftctl-dr-newer-point", None)
-        self.assertEqual("DR_USER_SNAPSHOT_WORKER_BUSY", denied.exception.code)
-        self.assertTrue(denied.exception.retryable)
+                  "latest_completed_checkpoint_state": "READY"}
+        for state, pending in (("WAITING_CHECKPOINT", False), ("IDLE", True)):
+            with self.subTest(state=state, pending=pending):
+                with self.assertRaises(SnapshotDenied) as denied:
+                    classify(request, profile, dict(status, cycle_state=state), {}, "ftctl-dr-newer-point", None,
+                             publication_pending=pending)
+                self.assertEqual("DR_USER_SNAPSHOT_WORKER_BUSY", denied.exception.code)
+                self.assertTrue(denied.exception.retryable)
 
 
 if __name__ == "__main__":

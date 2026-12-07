@@ -3304,5 +3304,5 @@ ftctl_dr_ablestack_user_snapshot_check() (
   fi
   python3 "${BASH_SOURCE[0]%/*}/dr_user_snapshot.py" "$plan" "$run" "$request" \
     "$(ftctl_dr_runtime_profile_path "$plan")" "$(ftctl_dr_runtime_status_path "$plan")" \
-    "$(ftctl_dr_ablestack_disk_map_path "$plan")"
+    "$(ftctl_dr_ablestack_disk_map_path "$plan")" "$(ftctl_dr_checkpoint_pending_path "$plan")"
 )
