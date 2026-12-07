@@ -80,7 +80,7 @@ ftctl_dr_ablestack_remote_rbd_path "rbd:rbd/target-image" remote_path
 [[ "${remote_path}" == "/dev/rbd/rbd/target-image" ]]
 
 grep -q 'rbd export-diff --from-snap' "${ROOT}/lib/ftctl/dr_ablestack.sh"
-grep -q 'rbd import-diff' "${ROOT}/lib/ftctl/dr_ablestack.sh"
+grep -q 'remote_snapshot_command import-diff' "${ROOT}/lib/ftctl/dr_ablestack.sh"
 grep -q 'reason=baseline_unavailable' "${ROOT}/lib/ftctl/dr_ablestack.sh"
 ! grep -q 'rbd mirror' "${ROOT}/lib/ftctl/dr_ablestack.sh"
 
@@ -439,6 +439,9 @@ rbd() {
     "snap info") return 99 ;;
     *) return 0 ;;
   esac
+}
+ftctl_dr_ablestack_rbd_snapshot() {
+  case "$1" in create|prune) rbd snap "$1" "$2@$3" ;; *) return 1 ;; esac
 }
 reverse_stop="$(ftctl_dr_ablestack_target_export_stop plan-reverse 1 run-cutover 33)"
 [[ "${reverse_stop}" == *'"reverse_baseline_state":"READY"'* ]]

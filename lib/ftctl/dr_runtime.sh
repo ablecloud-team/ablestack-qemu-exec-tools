@@ -2376,6 +2376,7 @@ import sys
 plan, run, active_path, session_path, selection_path, now, profile_path, module_dir = sys.argv[1:9]
 sys.path.insert(0, module_dir)
 from dr_export_ownership import backing_matches, BackingChanged
+from dr_rbd_snapshot import RbdSnapshot, SnapshotOwnershipError
 
 try:
     with open(profile_path, encoding="utf-8") as fh:
@@ -2487,17 +2488,11 @@ for record in artifacts.get("records", []) if isinstance(artifacts, dict) else [
             probe = subprocess.run(["rbd", "info", clone[4:]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if probe.returncode != 2 or "No such file or directory" not in probe.stderr:
                 failed("DR_TEST_ARTIFACT_CLEANUP_PENDING", "RBD clone removal is pending: " + clone, 121)
-    if backing.startswith("rbd:") and snapshot and not record.get("retainedCheckpoint"):
-        if record.get("sourceBackingIdentity"):
-            try:
-                backing_matches(backing, record["sourceBackingIdentity"])
-            except BackingChanged as exc:
-                failed("DR_TARGET_ARTIFACT_CHANGED", exc, 119)
-            except (OSError, subprocess.SubprocessError) as exc:
-                failed("DR_TEST_ARTIFACT_CLEANUP_PENDING", exc, 121)
-        snap_ref = backing[4:] + "@" + snapshot
-        subprocess.run(["rbd", "snap", "unprotect", snap_ref], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["rbd", "snap", "rm", snap_ref], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if snapshot and record.get("snapshotOwnership") and not record.get("retainedCheckpoint"):
+        try:
+            RbdSnapshot().prune(backing[4:], snapshot, record["snapshotOwnership"])
+        except (OSError, SnapshotOwnershipError, subprocess.SubprocessError) as exc:
+            failed("DR_TEST_ARTIFACT_CLEANUP_PENDING", exc, 121)
 session_id = session.get("sessionId") or f"{plan}:{run}"
 session["state"] = "CLEANED"
 session["cleanupRunUuid"] = run
@@ -2670,6 +2665,7 @@ import sys
 session_path, artifacts_dir, state_path, now, artifact_spec_path, checkpoint_tool = sys.argv[1:7]
 sys.path.insert(0, os.path.dirname(checkpoint_tool))
 from dr_export_ownership import backing_identity, backing_matches, BackingChanged
+from dr_rbd_snapshot import RbdSnapshot, SnapshotOwnershipError, metadata_key, owner as snapshot_owner
 with open(session_path, "r", encoding="utf-8") as fh:
     session = json.load(fh)
 try:
@@ -2713,14 +2709,8 @@ def cleanup_records():
                     and backing_matches(clone, record["backingIdentity"], missing_ok=True)):
                 subprocess.run(["rbd", "rm", clone[4:]], check=False,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if (backing.startswith("rbd:") and snapshot and not record.get("retainedCheckpoint")
-                    and record.get("sourceBackingIdentity")
-                    and backing_matches(backing, record["sourceBackingIdentity"], missing_ok=True)):
-                snap_ref = backing[4:] + "@" + snapshot
-                subprocess.run(["rbd", "snap", "unprotect", snap_ref], check=False,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                subprocess.run(["rbd", "snap", "rm", snap_ref], check=False,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if snapshot and record.get("snapshotOwnership") and not record.get("retainedCheckpoint"):
+                RbdSnapshot().prune(backing[4:], snapshot, record["snapshotOwnership"])
         path = str(record.get("path") or "")
         if (record.get("type") in ("qcow2-overlay", "qcow2-copy", "qcow2-checkpoint-overlay") and path
                 and record.get("backingIdentity")
@@ -2730,7 +2720,7 @@ def cleanup_records():
 def fail(code, message):
     try:
         cleanup_records()
-    except (OSError, BackingChanged, subprocess.SubprocessError):
+    except (OSError, BackingChanged, SnapshotOwnershipError, subprocess.SubprocessError):
         # Preserve the journal so the operator can retry without touching a replacement.
         pass
     structured_code = ""
@@ -2863,13 +2853,23 @@ else:
             suffix = safe_key(session.get("runUuid") or now)
             import hashlib
             request = session.get("request") or {}
-            checkpoint_ref = str((session.get("restorePoint") or {}).get("ref") or "")
+            restore_point = session.get("restorePoint") or {}
+            checkpoint_ref = str(restore_point.get("ref") or "")
+            try:
+                sequence = int(restore_point.get("checkpointSequence"))
+                artifact_sequence = int(artifact_spec.get("checkpointSequence"))
+            except (TypeError, ValueError):
+                fail(53, "RBD test artifact requires a positive checkpoint sequence")
+            if (sequence <= 0 or sequence != artifact_sequence or not checkpoint_ref
+                    or checkpoint_ref != artifact_spec.get("checkpointRef")):
+                fail(53, "DR_TEST_CHECKPOINT_SEQUENCE_MISMATCH: RBD test artifact does not match the requested checkpoint")
+            expected = snapshot_owner(str(session["planUuid"]), checkpoint_ref, str(disk["device"]), sequence, "checkpoint")
             seal_key = hashlib.sha256((str(session.get("planUuid")) + ":" + checkpoint_ref + ":" + str(disk.get("device"))).encode()).hexdigest()[:32]
             snapshot = f"ftctl-dr-seal-{seal_key}"
             existing_only = request.get("checkpointExistingSealRequired") is True
             clone_image = f"{image}-ftctl-test-{suffix}"
             clone_spec = f"{pool}/{clone_image}"
-            snap_spec = f"{source_rbd}${snapshot}"
+            snap_spec = source_rbd + "@" + snapshot
             try:
                 sys.path.insert(0, os.path.dirname(checkpoint_tool))
                 from dr_checkpoint_store import storage_lock
@@ -2877,14 +2877,20 @@ else:
                     source_identity = backing_identity(f"rbd:{source_rbd}")
                     proof_result = subprocess.run(["rbd", "image-meta", "get", source_rbd, snapshot], check=False,
                                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    snapshots = RbdSnapshot()
+                    owned = None
                     reused_seal = proof_result.returncode == 0
                     if existing_only or reused_seal:
                         proof = proof_result.stdout.strip()
                         if proof != checkpoint_ref:
                             fail(53, "DR_TEST_CHECKPOINT_SEQUENCE_MISMATCH: RBD checkpoint seal does not match request")
-                        subprocess.run(["rbd", "info", snap_spec], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                        metadata = snapshots.metadata(source_rbd)
+                        if metadata_key(snapshot) in metadata:
+                            snapshots.read(source_rbd, snapshot, expected)
+                        else:
+                            subprocess.run(["rbd", "info", snap_spec], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                     else:
-                        subprocess.run(["rbd", "snap", "create", snap_spec], check=True)
+                        owned = snapshots.create(source_rbd, snapshot, expected)
                     records.append({
                         "device": disk.get("device") or f"disk{index}",
                         "state": "CREATING",
@@ -2893,18 +2899,22 @@ else:
                         "sourceBackingIdentity": source_identity,
                         "snapshot": snapshot,
                         "retainedCheckpoint": existing_only or reused_seal,
+                        "snapshotOwnership": owned,
                         "checkpointRef": checkpoint_ref,
                         "clone": f"rbd:{clone_spec}",
                         "path": f"rbd:{clone_spec}",
                         "sizeBytes": disk.get("sizeBytes") or disk.get("capacityBytes") or 0,
                     })
-                    if not existing_only and not reused_seal:
-                        subprocess.run(["rbd", "snap", "protect", snap_spec], check=True)
+                    if owned:
+                        actual = snapshots.find(source_rbd, snapshot)
+                        snapshots.read(source_rbd, snapshot, owned, actual)
+                        if actual.get("protected") not in (True, "true", "True"):
+                            subprocess.run(["rbd", "snap", "protect", snap_spec], check=True)
                     subprocess.run(["rbd", "clone", snap_spec, clone_spec], check=True)
                     records[-1]["backingIdentity"] = backing_identity(f"rbd:{clone_spec}")
                     records[-1]["state"] = "CREATED"
-            except subprocess.CalledProcessError as exc:
-                stderr = (exc.stderr or "").strip() if isinstance(exc.stderr, str) else ""
+            except (SnapshotOwnershipError, subprocess.CalledProcessError) as exc:
+                stderr = getattr(exc, "stderr", None) or ""
                 fail(46, f"{'DR_TEST_SEALED_CHECKPOINT_MISSING' if existing_only else 'DR_TEST_MATERIALIZATION_FAILED'}: RBD test clone failed for {source_rbd}: {stderr or exc}")
             continue
         if provider == "FILE":
@@ -8815,6 +8825,7 @@ ftctl_dr_runtime_capabilities() {
     "dr-target-export-stop"
     "dr-checkpoint-publish"
     "dr-checkpoint-ack"
+    "dr-user-snapshot-check"
     "dr-checkpoint-restore"
     "dr-target-export-reconcile-v1"
     "dr-cutover-commit"

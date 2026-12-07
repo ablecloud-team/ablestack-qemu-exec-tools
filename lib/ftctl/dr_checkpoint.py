@@ -20,6 +20,7 @@ import subprocess
 from types import SimpleNamespace
 
 import qcow2_checkpoint as qcow
+from dr_rbd_snapshot import RbdSnapshot, SnapshotOwnershipError, owner as snapshot_owner
 
 
 class CheckpointError(RuntimeError):
@@ -110,24 +111,17 @@ class Backend:
             key = hashlib.sha256((contract["planUuid"] + ":" + ref + ":" + disk["device"]).encode()).hexdigest()[:32]
             snap = "ftctl-dr-seal-" + key
             spec = image + "@" + snap
-            # An artifact left by an interrupted prepare is reusable only with
-            # its exact identity marker; never stamp new identity onto old data.
-            exists = subprocess.run(["rbd", "info", spec], capture_output=True).returncode == 0
-            if exists:
-                if command("rbd", "image-meta", "get", image, snap) != ref:
-                    raise CheckpointError("DR_CHECKPOINT_IDENTITY_MISMATCH: unproven snapshot")
-            else:
-                # Persist the prepare identity first. A restart after snapshot
-                # creation can then recognize its own otherwise unpublished disk.
-                command("rbd", "image-meta", "set", image, snap, ref)
-                command("rbd", "snap", "create", spec)
-            info = json.loads(command("rbd", "snap", "ls", image, "--format", "json"))
-            found = next((s for s in info if s.get("name") == snap), None)
+            snapshots = RbdSnapshot(command)
+            ownership = snapshots.create(image, snap, snapshot_owner(contract["planUuid"], ref,
+                                         disk["device"], contract["checkpointSequence"], "checkpoint"))
+            found = snapshots.find(image, snap)
             if found is None:
                 raise CheckpointError("DR_CHECKPOINT_ARTIFACT_MISSING")
+            snapshots.read(image, snap, ownership, found)
             if found.get("protected") not in (True, "true", "True"):
                 command("rbd", "snap", "protect", spec)
-            return dict(disk, snapshot=spec, sealKey=snap)
+            command("rbd", "image-meta", "set", image, snap, ref)
+            return dict(disk, snapshot=spec, sealKey=snap, snapshotOwnership=ownership)
         if disk["provider"] == "FILE":
             if not locator.startswith("file:") or not disk.get("storageRoot"):
                 raise CheckpointError("DR_CHECKPOINT_DISK_INVALID: rooted file locator required")
@@ -146,6 +140,11 @@ class Backend:
             command("rbd", "info", record["snapshot"])
             if command("rbd", "image-meta", "get", image, snap) != contract["checkpointRef"]:
                 raise CheckpointError("DR_CHECKPOINT_IDENTITY_MISMATCH")
+            if record.get("snapshotOwnership"):
+                expected = snapshot_owner(contract["planUuid"], contract["checkpointRef"],
+                                          record["device"], contract["checkpointSequence"], "checkpoint")
+                if RbdSnapshot(command).read(image, snap, expected) != record["snapshotOwnership"]:
+                    raise CheckpointError("DR_CHECKPOINT_IDENTITY_MISMATCH")
         else:
             args = SimpleNamespace(plan=contract["planUuid"], sequence=contract["checkpointSequence"],
                                    checkpoint_ref=contract["checkpointRef"], device=record["device"],
@@ -337,7 +336,7 @@ def main():
             result = publish(request.get("request", request), args.directory,
                              nutanix_baseline=request.get("nutanixBaseline"))
         print(json.dumps(result, separators=(",", ":")))
-    except (CheckpointError, qcow.CheckpointError, OSError, ValueError, KeyError) as exc:
+    except (CheckpointError, SnapshotOwnershipError, qcow.CheckpointError, OSError, ValueError, KeyError) as exc:
         print(json.dumps({"errorCode": "DR_CHECKPOINT_PUBLICATION_FAILED", "errorMessage": str(exc)}))
         raise SystemExit(1)
 

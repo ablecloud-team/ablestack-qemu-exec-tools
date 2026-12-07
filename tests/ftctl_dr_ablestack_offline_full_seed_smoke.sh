@@ -146,7 +146,12 @@ for disk in data["disks"]:
     disk.update(sourcePath=f"rbd:rbd/{disk['device']}", sourceFormat="raw", sourceType="rbd")
 Path(sys.argv[2]).write_text(json.dumps(data))
 MAP
-rbd() { printf 'rbd %s\n' "$*" >> "${TRACE}"; }
+ftctl_dr_ablestack_rbd_snapshot() {
+  case "$1" in
+    create) printf 'rbd snap create %s@%s\n' "$2" "$3" >> "${TRACE}" ;;
+    prune) printf 'rbd snap rm %s@%s\n' "$2" "$3" >> "${TRACE}" ;;
+  esac
+}
 ftctl_cmd_run() {
   local out_var="$2" err_var="$3" rc_var="$4"
   shift 5

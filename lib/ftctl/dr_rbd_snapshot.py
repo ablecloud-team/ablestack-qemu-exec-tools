@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information.
+"""Ownership recorded only after an RBD snapshot has actually been created."""
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+
+
+class SnapshotOwnershipError(RuntimeError):
+    pass
+
+
+def command(*args):
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+    if result.returncode:
+        raise SnapshotOwnershipError(result.stderr.strip() or "RBD command failed")
+    return result.stdout.strip()
+
+
+def owner(plan, checkpoint, device, generation, role):
+    return {"version": 1, "planUuid": plan, "checkpointRef": checkpoint,
+            "device": device, "generation": generation, "role": role}
+
+
+def metadata_key(snapshot):
+    return "ftctl-dr-snapshot-owner-" + hashlib.sha256(snapshot.encode()).hexdigest()[:32]
+
+
+def check_location(image, snapshot):
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]+(?:/[A-Za-z0-9_.:-]+){1,2}", image) or image.startswith("-"):
+        raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_LOCATION_INVALID")
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]+", snapshot) or snapshot.startswith("-"):
+        raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_LOCATION_INVALID")
+
+
+class RbdSnapshot:
+    def __init__(self, runner=command):
+        self.command = runner
+
+    def metadata(self, image):
+        return json.loads(self.command("rbd", "image-meta", "list", image, "--format", "json") or "{}")
+
+    def find(self, image, snapshot):
+        check_location(image, snapshot)
+        entries = json.loads(self.command("rbd", "snap", "ls", image, "--format", "json"))
+        return next((entry for entry in entries if entry["name"] == snapshot), None)
+
+    def identity(self, image, snapshot, found):
+        info = json.loads(self.command("rbd", "info", image, "--format", "json"))
+        if not info.get("id") or type(found.get("id")) is not int:
+            raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_IDENTITY_UNAVAILABLE")
+        fsid = self.command("ceph", "fsid")
+        if not fsid:
+            raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_IDENTITY_UNAVAILABLE")
+        return {"image": image, "imageId": info["id"], "snapshot": snapshot,
+                "snapshotId": found["id"], "clusterFsid": fsid}
+
+    def read(self, image, snapshot, expected, found=None):
+        found = self.find(image, snapshot) if found is None else found
+        if found is None:
+            raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_MISSING")
+        try:
+            stored = json.loads(self.command("rbd", "image-meta", "get", image, metadata_key(snapshot)))
+        except (ValueError, RuntimeError) as exc:
+            raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_OWNERSHIP_UNPROVEN") from exc
+        actual = self.identity(image, snapshot, found)
+        if not isinstance(stored, dict) or any(stored.get(k) != v for k, v in {**actual, **expected}.items()):
+            raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_OWNERSHIP_UNPROVEN")
+        return stored
+
+    def record_created(self, image, snapshot, expected):
+        found = self.find(image, snapshot)
+        if found is None:
+            raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_MISSING")
+        recorded = dict(expected, **self.identity(image, snapshot, found))
+        self.command("rbd", "image-meta", "set", image, metadata_key(snapshot),
+                     json.dumps(recorded, separators=(",", ":"), sort_keys=True))
+        return recorded
+
+    def create(self, image, snapshot, expected):
+        found = self.find(image, snapshot)
+        if found is not None:
+            return self.read(image, snapshot, expected, found)
+        self.command("rbd", "snap", "create", image + "@" + snapshot)
+        return self.record_created(image, snapshot, expected)
+
+    def prune(self, image, snapshot, expected, check=lambda: None):
+        found = self.find(image, snapshot)
+        if found is None:
+            return False
+        owned = self.read(image, snapshot, expected, found)
+        if found.get("protected") in (True, "true", "True"):
+            check()
+            self.command("rbd", "snap", "unprotect", image + "@" + snapshot)
+        # Reject reuse of the name after the first identity check.
+        self.read(image, snapshot, owned)
+        check()
+        self.command("rbd", "snap", "rm", image + "@" + snapshot)
+        self.command("rbd", "image-meta", "remove", image, metadata_key(snapshot))
+        return True
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("create", "prune", "verify-if-recorded", "import-diff", "rollback"))
+    parser.add_argument("image")
+    parser.add_argument("snapshot")
+    parser.add_argument("plan")
+    parser.add_argument("device")
+    parser.add_argument("role")
+    parser.add_argument("checkpoint", nargs="?")
+    parser.add_argument("generation", nargs="?", type=int)
+    args = parser.parse_args()
+    snapshots = RbdSnapshot()
+    match = {"version": 1, "planUuid": args.plan, "device": args.device, "role": args.role}
+    if args.action in ("create", "import-diff"):
+        if not args.checkpoint or args.generation is None or args.generation < 0:
+            raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_IDENTITY_UNAVAILABLE")
+        match.update(checkpointRef=args.checkpoint, generation=args.generation)
+        if args.action == "create":
+            snapshots.create(args.image, args.snapshot, match)
+        else:
+            if snapshots.find(args.image, args.snapshot) is not None:
+                raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_NAME_OCCUPIED")
+            result = subprocess.run(("rbd", "import-diff", "-", args.image), check=False)
+            if result.returncode:
+                return result.returncode
+            snapshots.record_created(args.image, args.snapshot, match)
+    elif args.action == "prune":
+        snapshots.prune(args.image, args.snapshot, match)
+    elif args.action == "verify-if-recorded":
+        check_location(args.image, args.snapshot)
+        if metadata_key(args.snapshot) in snapshots.metadata(args.image):
+            snapshots.read(args.image, args.snapshot, match)
+    else:
+        snapshots.read(args.image, args.snapshot, match)
+        if args.action == "rollback":
+            command("rbd", "snap", "rollback", args.image + "@" + args.snapshot)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (SnapshotOwnershipError, ValueError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(123)

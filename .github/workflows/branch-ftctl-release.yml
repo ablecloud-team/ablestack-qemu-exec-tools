@@ -115,7 +115,7 @@ jobs:
           bash tests/ftctl_dr_status_terminal_fallback_smoke.sh
           bash tests/ftctl_dr_reprotect_authority_contract_smoke.sh
           bash tests/ftctl_dr_write_authority_smoke.sh
-          python3 -m unittest tests.ftctl_dr_source_migration_test
+          python3 -m unittest tests.ftctl_dr_source_migration_test tests.ftctl_dr_rbd_snapshot_ownership_test
           bash tests/ftctl_dr_migration_worker_smoke.sh
           bash tests/ftctl_dr_reprotect_terminal_smoke.sh
           bash tests/ftctl_dr_failover_final_checkpoint_smoke.sh
@@ -158,7 +158,7 @@ jobs:
             cd "$verify_root"
             rpm2cpio "$GITHUB_WORKSPACE/$rpm_path" | cpio -idm --quiet
           )
-          for script in dr_export_ownership.py dr_ablestack.sh dr_runtime.sh dr_scheduler.sh qcow2_checkpoint.py qcow2_bitmap_baseline.py qcow2_bitmap_backup.py qcow2_bitmap_offline_backup.py qcow2_bitmap_commit.py; do
+          for script in dr_rbd_snapshot.py dr_user_snapshot.py dr_checkpoint.py dr_checkpoint_store.py dr_export_ownership.py dr_ablestack.sh dr_runtime.sh dr_scheduler.sh qcow2_checkpoint.py qcow2_bitmap_baseline.py qcow2_bitmap_backup.py qcow2_bitmap_offline_backup.py qcow2_bitmap_commit.py; do
             packaged="$verify_root/usr/local/lib/ablestack-qemu-exec-tools/ftctl/$script"
             source="lib/ftctl/$script"
             expected_interpreter='#!/usr/bin/bash'
