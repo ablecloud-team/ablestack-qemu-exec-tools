@@ -173,6 +173,7 @@ ftctl_load_libs() {
     xcolo_live.py
     xcolo_promotion.sh
     xcolo_incident.py
+    xcolo_change.py
     xcolo_cold.py
     fencing.sh
     failover.sh
@@ -269,6 +270,7 @@ Commands:
   fence-confirm      Mark manual fencing as completed
   fence-clear        Clear fencing state
   planned-standby-maintenance  Run the primary independently during planned standby maintenance
+  planned-change-*    Verify the plan, standalone original and replacement generation
   pause-protection   Pause reconciliation for a VM
   resume-protection  Resume reconciliation for a VM
   resume-standby-live  Re-protect the running primary after standby maintenance
@@ -445,7 +447,7 @@ parse_args() {
         print_version
         exit "${EXIT_OK}"
         ;;
-      protect|protect-start|status|reconcile|incident-cold-boot|incident-observe|incident-reset-guest|incident-plan-begin|incident-plan-status|incident-plan-fence|incident-plan-abort|incident-plan-complete|promote-secondary|failover|failover-prepare|failback|failback-live|failback-sync|failback-finalize|failback-reprotect|unprotect|planned-standby-maintenance|fence-confirm|fence-clear|pause-protection|resume-protection|resume-standby-live|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
+      protect|protect-start|status|reconcile|incident-cold-boot|incident-observe|incident-reset-guest|incident-plan-begin|incident-plan-status|incident-plan-fence|incident-plan-abort|incident-plan-complete|promote-secondary|failover|failover-prepare|failback|failback-live|failback-sync|failback-finalize|failback-reprotect|unprotect|planned-standby-maintenance|planned-change-begin|planned-change-status|planned-change-standalone|planned-change-complete|planned-change-abort|fence-confirm|fence-clear|pause-protection|resume-protection|resume-standby-live|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
         [[ -z "${CLI_COMMAND}" ]] || {
           echo "ERROR: multiple commands specified" >&2
           exit "${EXIT_USAGE}"
@@ -1289,6 +1291,28 @@ dispatch() {
       if [[ "${FTCTL_DRY_RUN}" != "1" ]]; then
         python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_incident.py" remove-arm "${CLI_VM}"
       fi
+      ;;
+    planned-change-begin|planned-change-status|planned-change-standalone|planned-change-complete|planned-change-abort)
+      require_vm
+      ftctl_xcolo_promotion_trusted_request "${CLI_PROMOTION_REQUEST}" || exit "${EXIT_USAGE}"
+      ftctl_profile_load_vm "${CLI_VM}" || exit "${EXIT_USAGE}"
+      ftctl_profile_validate "${CLI_VM}" || exit "${EXIT_USAGE}"
+      [[ "${FTCTL_PROFILE_MODE:-}" == ft && "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == cloud-managed &&
+        "${FTCTL_PROFILE_PRIMARY_URI}" == qemu:///system ]] || exit "${EXIT_USAGE}"
+      if [[ "${FTCTL_DRY_RUN}" == 1 ]]; then
+        printf '%s\n' '{"result":"skip","reason":"dry_run"}'
+        return 0
+      fi
+      plan_dir="${FTCTL_XML_BACKUP_DIR}/.planned-change"
+      ftctl_ensure_dir "${plan_dir}" 0700
+      python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_change.py" "${CLI_COMMAND#planned-change-}" "${CLI_VM}" \
+        "$(ftctl_profile_secondary_vm_name_resolved "${CLI_VM}")" "${FTCTL_PROFILE_SECONDARY_URI}" \
+        "${CLI_PROMOTION_REQUEST}" "${plan_dir}/$(ftctl_state_vm_key "${CLI_VM}").json" \
+        "$(ftctl_state_cloud_ft_released_definition "${CLI_VM}")" "$(ftctl_inventory_xml_backup_path "${CLI_VM}")/primary.xml" \
+        "$(ftctl_xcolo_block_runtime_dir "${CLI_VM}")" "$(ftctl_state_get "${CLI_VM}" xcolo_disk_plan 2>/dev/null || true)" \
+        "${FTCTL_PROFILE_XCOLO_NBD_NODE:-nbd0}" "$(ftctl_state_get "${CLI_VM}" xcolo_overlay_generation 2>/dev/null || true)" \
+        "$(ftctl_state_get "${CLI_VM}" transport_state 2>/dev/null || true)" "$(ftctl_state_get "${CLI_VM}" active_side 2>/dev/null || true)" \
+        "$(ftctl_state_get "${CLI_VM}" fencing_state 2>/dev/null || true)"
       ;;
     planned-standby-maintenance)
       require_vm

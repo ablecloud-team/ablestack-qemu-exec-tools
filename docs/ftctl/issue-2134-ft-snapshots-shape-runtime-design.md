@@ -47,3 +47,13 @@ Cloud는 한 보호 쌍의 작업을 직렬화하고, QEMU Tools는 해당 VM의
 4. 메모리 스냅샷 복원에 필요한 엔진과 저장소 조합을 확인한 뒤 격리 기동, 상태 일치, 재보호 호환성에 근거해 허용 대상을 정한다.
 
 검증은 Ubuntu·Rocky·Windows의 지원되는 BIOS/EFI Non Secure Boot 조합과 Local, GFS2, RBD 복제 경로에서 실시한다. QMP·libvirt·Cloud 결과, 승인된 파일 및 MySQL 쓰기의 대조, 실제 외부 클라이언트 응답, 페일오버·페일백 후 보호 맵을 함께 기록한다. 기존 FT의 펜싱·권위 전환과, 공유하는 스냅샷·프로필·복구 코드의 회귀를 검증한다.
+
+## 계획 작업 검증 명령
+
+Cloud 호스트 작업은 보호된 요청 파일에 작업 UUID, 작업 유형, 원본·대상 VM 및 호스트 UUID, 현재 보호 세대를 넣는다. 명령은 libvirt에서 관측한 호스트 UUID를 기록하고, Cloud 호스트 UUID와 런타임 식별자는 각각의 출처로 보존한다.
+
+- `planned-change-begin`은 기존 세대의 양쪽 COLO 역할, 그래프와 실행 작업을 확인해 작업을 기록한다.
+- `planned-change-status`는 같은 작업 ID와 세대로 기록된 마지막 증거를 읽는다.
+- `planned-change-standalone`은 기존 보조 유지보수로 검증된 단독 원본과 해제 증명서의 디스크를 확인한다.
+- `planned-change-complete`는 단독 실행 증거가 있고 요청한 새 보호 세대의 양쪽 그래프를 다시 검증한 뒤 결과를 기록한다.
+- `planned-change-abort`는 준비 단계의 기존 세대가 계속 미러링하는 것을 확인할 때 호출한다.
