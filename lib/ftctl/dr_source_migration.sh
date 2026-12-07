@@ -16,7 +16,8 @@ ftctl_dr_source_migration_error() {
 ftctl_dr_source_migration_worker() (
   local plan="$1" run="$2" artifact="$3" phase="$4"
   local profile status ack expected_pause expected_epoch observed_epoch generation source_vm instance checkpoint
-  local active_pid active_epoch device snapshot baseline baselines='{}' new_generation evidence
+  local active_pid active_epoch device map_device snapshot baseline baselines='{}' baseline_devices='{}'
+  local new_generation evidence tool
 
   profile="$(ftctl_dr_runtime_profile_path "$plan")"
   status="$(ftctl_dr_runtime_status_path "$plan")"
@@ -130,8 +131,16 @@ ftctl_dr_source_migration_worker() (
     }
     evidence="$(jq -nc --argjson generation "$new_generation" '{controlGeneration:$generation,retired:true}')"
   else
-    while IFS= read -r device; do
-      baseline="$(ftctl_dr_ablestack_baseline_path "$plan" "$device")"
+    if jq -e '.disks[] | select(.sourceType=="rbd")' "$artifact" >/dev/null; then
+      tool="${BASH_SOURCE[0]%/*}/dr_source_migration.py"
+      baseline_devices="$(python3 "$tool" "$plan" "$run" "$artifact" rbd-baseline-devices \
+        "$(ftctl_dr_ablestack_disk_map_path "$plan")")" || {
+        printf '%s\n' "$baseline_devices"
+        return 79
+      }
+    fi
+    while IFS=$'\t' read -r device map_device; do
+      baseline="$(ftctl_dr_ablestack_baseline_path "$plan" "$map_device")"
       snapshot="$(head -n 1 "$baseline" 2>/dev/null || true)"
       if [[ -z "$snapshot" ]]; then
         ftctl_dr_source_migration_error "$plan" "$run" "$phase" DR_MIGRATION_RESEED_REQUIRED false \
@@ -139,12 +148,12 @@ ftctl_dr_source_migration_worker() (
         return $?
       fi
       baselines="$(jq -c --arg device "$device" --arg snapshot "$snapshot" '.[$device]=$snapshot' <<< "$baselines")" || return $?
-    done < <(jq -r '.disks[] | select(.sourceType=="rbd") | .device' "$artifact")
+    done < <(jq -r 'to_entries[] | [.key,.value] | @tsv' <<< "$baseline_devices")
     evidence="$(jq -nc --arg plan "$plan" --arg run "$run" --arg vm "$source_vm" --arg instance "$instance" \
       --arg checkpoint "$checkpoint" --argjson epoch "$expected_epoch" --argjson generation "$generation" \
-      --argjson baselines "$baselines" \
+      --argjson baselines "$baselines" --argjson baselineDevices "$baseline_devices" \
       '{planUuid:$plan,runUuid:$run,sourceVmUuid:$vm,sourceInstanceName:$instance,authorityGeneration:$epoch,
-        checkpointRef:$checkpoint,controlGeneration:$generation,rbdBaselines:$baselines}')"
+        checkpointRef:$checkpoint,controlGeneration:$generation,rbdBaselines:$baselines,rbdBaselineDevices:$baselineDevices}')"
   fi
   jq -nc --arg plan "$plan" --arg run "$run" --arg phase "$phase" --argjson evidence "$evidence" \
     '{command:"dr-source-migration-check",schemaVersion:1,contractVersion:"dr-source-migration-v1",
@@ -193,7 +202,7 @@ ftctl_dr_source_migration_check() (
       tmp="$(mktemp "$(dirname "$baseline")/.migration-baseline.XXXXXX")" || return $?
       printf '%s\n' "$snapshot" > "$tmp" && mv -f -- "$tmp" "$baseline" || return $?
     done < <(jq -r '.evidence.disks|to_entries[]|select(.value.sourceType=="rbd")|
-       [.key,.value.snapshot]|@tsv' <<< "$result")
+       [(.value.baselineDevice // .key),.value.snapshot]|@tsv' <<< "$result")
   fi
   printf '%s\n' "$result"
 )

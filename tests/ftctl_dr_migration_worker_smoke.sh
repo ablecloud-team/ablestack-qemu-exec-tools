@@ -33,15 +33,29 @@ printf 'active_side=SOURCE\ncloud_authority_generation=7\nlatest_completed_check
 generation="$(ftctl_dr_scheduler_control_set "$plan" pause migration-check pause-run false)"
 printf 'generation=%s\nstate=PAUSED\ncycle_state=IDLE\nrequest_run_uuid=pause-run\n' "$generation" > "$ack"
 printf 'ftctl-dr-baseline\n' > "$baseline"
+disk_map="$(ftctl_dr_ablestack_disk_map_path "$plan")"
+jq -n --arg plan "$plan" --arg vm "$source_vm" \
+  '{planUuid:$plan,source:{externalRef:$vm},disks:[{device:"vda",sourcePath:"/dev/rbd/rbd/volume",sourceType:"rbd",sizeBytes:1024}]}' \
+  > "$disk_map"
 
 jq -n --arg plan "$plan" --arg run "$run" --arg vm "$source_vm" --arg name "$instance" --arg point "$point" \
   '{planUuid:$plan,runUuid:$run,contractVersion:"dr-source-migration-v1",phase:"DRAINED",
     sourceVmUuid:$vm,sourceInstanceName:$name,authorityGeneration:7,checkpointRef:$point,
-    pauseRunUuid:"pause-run",disks:[{device:"vda",sourcePath:"rbd:rbd/volume",sourceType:"rbd",sizeBytes:1024}]}' > "$artifact"
+    pauseRunUuid:"pause-run",disks:[{device:"rbd:rbd/volume",sourcePath:"rbd:rbd/volume",sourceType:"rbd",sizeBytes:1024}]}' > "$artifact"
 
 receipt="$(ftctl_dr_source_migration_check "$plan" "$run" "$artifact")"
 jq -e --argjson generation "$generation" \
-  '.ready and .evidence.controlGeneration==$generation and .evidence.rbdBaselines.vda=="ftctl-dr-baseline"' <<< "$receipt" >/dev/null
+  '.ready and .evidence.controlGeneration==$generation
+    and .evidence.rbdBaselines["rbd:rbd/volume"]=="ftctl-dr-baseline"
+    and .evidence.rbdBaselineDevices["rbd:rbd/volume"]=="vda"' <<< "$receipt" >/dev/null
+
+mv -- "$disk_map" "$TMP/valid-map.json"
+jq '.disks += [.disks[0] | .device="dup"]' "$TMP/valid-map.json" > "$disk_map"
+rc=0
+result="$(ftctl_dr_source_migration_check "$plan" "$run" "$artifact")" || rc=$?
+[[ "$rc" == 79 ]]
+jq -e '.error_code=="DR_MIGRATION_DISK_MISMATCH"' <<< "$result" >/dev/null
+mv -- "$TMP/valid-map.json" "$disk_map"
 
 pending="$(ftctl_dr_checkpoint_pending_path "$plan")"
 mkdir -p "$(dirname "$pending")"

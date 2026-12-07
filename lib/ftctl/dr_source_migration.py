@@ -79,6 +79,28 @@ def rbd_spec(path):
     return None
 
 
+def rbd_baseline_devices(request, mapping):
+    require(mapping["planUuid"] == request["planUuid"]
+            and mapping["source"]["externalRef"] == request["sourceVmUuid"],
+            "The current replication map belongs to another plan or source VM",
+            "DR_MIGRATION_DISK_MISMATCH")
+    result = {}
+    for disk in request["disks"]:
+        if disk["sourceType"] != "rbd":
+            continue
+        image = rbd_spec(disk["sourcePath"])
+        matches = [entry for entry in mapping["disks"] if entry.get("sourceType") == "rbd"
+                   and rbd_spec(entry.get("sourcePath")) == image
+                   and entry.get("sizeBytes") == disk["sizeBytes"]]
+        require(len(matches) == 1, "The live RBD image does not have exactly one current replication mapping",
+                "DR_MIGRATION_DISK_MISMATCH")
+        key = matches[0].get("device")
+        require(isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_./:-]+", key) and key not in result.values(),
+                "The replication device key is missing or repeated", "DR_MIGRATION_DISK_MISMATCH")
+        result[disk["device"]] = key
+    return result
+
+
 def matches_rbd(node_path, source_path):
     image = rbd_spec(source_path)
     if rbd_spec(node_path) == image:
@@ -166,6 +188,11 @@ def capture(request, worker, client=None):
                     "DR_MIGRATION_DISK_MISMATCH")
             node = matching[0]
             identity = rbd_identity(disk, worker.get("rbdBaselines", {}).get(device))
+            baseline_device = (worker.get("rbdBaselineDevices") or {}).get(device)
+            if baseline_device is not None:
+                require(isinstance(baseline_device, str) and re.fullmatch(r"[A-Za-z0-9_./:-]+", baseline_device),
+                        "The replication device key is invalid", "DR_MIGRATION_DISK_MISMATCH")
+                identity["baselineDevice"] = baseline_device
         else:
             try:
                 node = resolve_source_node(nodes, path_value)
@@ -201,8 +228,13 @@ def main():
     try:
         request = read_request(path, plan, attempt)
         phase = request["phase"]
-        if len(sys.argv) > 4 and sys.argv[4] == "validate":
-            return 0
+        if len(sys.argv) > 4:
+            if sys.argv[4] == "validate":
+                return 0
+            if sys.argv[4] == "rbd-baseline-devices":
+                mapping = json.loads(Path(sys.argv[5]).read_text())
+                print(json.dumps(rbd_baseline_devices(request, mapping), separators=(",", ":")))
+                return 0
         require(phase in {"CAPTURE", "VERIFY"}, "This phase must run on the replication worker")
         worker = request.get("worker")
         require(isinstance(worker, dict), "A drained worker receipt is required")
