@@ -1,10 +1,12 @@
 """Move a promoted Cloud FT guest back without rebooting its operating system."""
 
 import argparse
+from contextlib import ExitStack, contextmanager
 from ipaddress import ip_address
 import json
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -13,6 +15,7 @@ from xml.etree import ElementTree as ET
 from xcolo_live import replace_file, source_disks
 from xcolo_mirror import LiveMirrors
 from xcolo_release import LiveDomain, ReleaseError, interrupt_release, process_identity, wait_for
+from xcolo_shape import image_path
 
 QEMU = "http://libvirt.org/schemas/domain/qemu/1.0"
 ET.register_namespace("qemu", QEMU)
@@ -95,7 +98,7 @@ def storage_nodes(domain, records, side):
             expected = (f"ftctl-primary-parent-{target}" if side == "original" else f"ftctl-colo-{target}")
             candidates = [node["inserted"] for node in nodes if "inserted" in node and (
                 node["inserted"].get("node-name") == expected or node.get("removable") is not True
-                and node["inserted"].get("image", {}).get("filename") == path)]
+                and image_path(node["inserted"].get("image", {}).get("filename", "")) == image_path(path))]
         if len(candidates) != 1:
             raise ReleaseError(f"{side} disk {target}: cannot identify the guest device")
         node = candidates[0]
@@ -103,15 +106,7 @@ def storage_nodes(domain, records, side):
         if name not in graph.roots or node.get("ro") is not False or node["image"]["virtual-size"] != int(size):
             raise ReleaseError(f"{side} disk {target}: invalid writable guest backend")
         if side == "original" or not name.startswith("ftctl-colo-"):
-            if path.startswith("/dev/rbd/"):
-                image = node["image"]["filename"]
-                if image.startswith("json:"):
-                    image = json.loads(image[5:])["file"]
-                    image = f"rbd:{image['pool']}/{image['image']}"
-                path = f"rbd:{path.removeprefix('/dev/rbd/')}"
-            else:
-                image = node["image"]["filename"]
-            if node.get("drv") != fmt or image != path:
+            if node.get("drv") != fmt or image_path(node["image"]["filename"]) != image_path(path):
                 raise ReleaseError(f"{side} disk {target}: storage path or format differs")
         if name in selected.values():
             raise ReleaseError(f"{side} disk {target}: duplicate writable guest backend")
@@ -136,6 +131,50 @@ def migration_ready(source):
     if state in {"failed", "cancelled", "completed"}:
         raise ReleaseError(f"memory migration stopped before the disk barrier: {state}")
     return state == "pre-switchover"
+
+
+def reserve_incoming_migration(destination, host):
+    destination.qmp("migrate-incoming", uri=f"tcp:{host}:0")
+    bound_port = None
+
+    def listener_port():
+        nonlocal bound_port
+        addresses = destination.qmp("query-migrate").get("socket-address", [])
+        for entry in addresses:
+            data = entry.get("data", entry)
+            port = data.get("port", "")
+            if entry.get("type") == "inet" and data.get("host") == host and port.isdecimal() and int(port) >= 1024:
+                bound_port = int(port)
+                return True
+        return False
+
+    wait_for(listener_port, "QEMU did not report its bound reverse migration port", 8, interval=0.2)
+    return bound_port
+
+
+@contextmanager
+def cutback_firewall(peer, ports):
+    firewall = shutil.which("firewall-cmd")
+    added = []
+    try:
+        if firewall and subprocess.run(["systemctl", "is-active", "--quiet", "firewalld"], timeout=10).returncode == 0:
+            for port in ports:
+                rule = f'rule family="ipv4" source address="{peer}/32" port port="{port}" protocol="tcp" accept'
+                query = subprocess.run([firewall, "--quiet", "--query-rich-rule=" + rule], timeout=10)
+                if query.returncode == 0:
+                    continue
+                setup = subprocess.run([firewall, "--quiet", "--add-rich-rule=" + rule, "--timeout=900"], timeout=10)
+                if setup.returncode != 0:
+                    raise ReleaseError(f"could not allow temporary cutback port {port} for the registered peer")
+                added.append(rule)
+        yield
+    finally:
+        for rule in added:
+            try:
+                subprocess.run([firewall, "--quiet", "--remove-rich-rule=" + rule], timeout=10)
+            except subprocess.TimeoutExpired:
+                # The temporary rule expires even if firewalld is unreachable during cleanup.
+                pass
 
 
 def transfer(source, destination, records, host, nbd, migration_port, timeout):
@@ -167,9 +206,8 @@ def transfer(source, destination, records, host, nbd, migration_port, timeout):
             {"capability": "pause-before-switchover", "state": True},
         ])
         source.qmp("migrate-set-parameters", **{"downtime-limit": 75})
-        destination.qmp("migrate-incoming", uri=f"tcp:{host}:{migration_port}")
-        started = True
         source.qmp("migrate", uri=f"tcp:{host}:{migration_port}")
+        started = True
         wait_for(lambda: migration_ready(source), "memory migration did not reach the disk barrier", timeout, interval=0.1)
         if source.qmp("query-status")["running"]:
             raise ReleaseError("source vCPUs are still running at the final disk barrier")
@@ -235,16 +273,15 @@ def main():
     parser.add_argument("plan", type=Path)
     parser.add_argument("host")
     parser.add_argument("nbd", type=int)
-    parser.add_argument("migration", type=int)
+    parser.add_argument("peer_host")
     parser.add_argument("timeout", type=int)
     args = parser.parse_args()
     if args.primary == args.secondary or any(not re.fullmatch(r"[A-Za-z0-9_-]+", name)
                                              for name in (args.primary, args.secondary)):
         raise ReleaseError("invalid FT VM names")
-    if ip_address(args.host).version != 4 or any(not 1024 <= port <= 65535 for port in (args.nbd, args.migration)):
-        raise ReleaseError("live cutback requires reserved IPv4 migration and NBD endpoints")
-    if args.nbd == args.migration:
-        raise ReleaseError("live cutback endpoint ports collide")
+    if (ip_address(args.host).version != 4 or ip_address(args.peer_host).version != 4
+            or args.host == args.peer_host or not 1024 <= args.nbd <= 65535):
+        raise ReleaseError("live cutback requires distinct IPv4 endpoints and a reserved NBD port")
     source, destination = LiveDomain(args.peer_uri, args.secondary), LiveDomain("qemu:///system", args.primary)
     uuid = source.uuid()
     records = [tuple(line.split("|")) for line in args.plan.read_text().splitlines()]
@@ -256,7 +293,8 @@ def main():
         raise ReleaseError("cannot migrate a guest which is still participating in COLO")
     original_disks = source_disks(backup, args.primary, uuid)
     if original_disks.keys() != guest_disks or any(
-        original_disks[target][:2] != (path, fmt) for target, path, fmt, *_ in records if target != "nvram"
+        (image_path(original_disks[target][0]), original_disks[target][1]) != (image_path(path), fmt)
+        for target, path, fmt, *_ in records if target != "nvram"
     ):
         raise ReleaseError("verified failback volumes differ from the original Cloud definition")
     replace_file(args.incoming, incoming_definition(args.template, args.primary, uuid, guest_disks))
@@ -268,7 +306,17 @@ def main():
         if state.get("running") is False and state.get("status") == "prelaunch":
             destination.virsh("destroy", destination.name)
         raise ReleaseError("destination did not start as a passive migration receiver")
-    transfer(source, destination, records, args.host, args.nbd, args.migration, args.timeout)
+    with ExitStack() as resources:
+        try:
+            migration_port = reserve_incoming_migration(destination, args.host)
+            resources.enter_context(cutback_firewall(args.peer_host, (args.nbd, migration_port)))
+        except BaseException:
+            # No migration command has reached the promoted VM at this point.
+            if destination.active() and destination.qmp("query-status").get("status") == "inmigrate":
+                destination.virsh("destroy", destination.name)
+            raise
+        print(f"live_cutback_migration_listener_port={migration_port}", flush=True)
+        transfer(source, destination, records, args.host, args.nbd, migration_port, args.timeout)
     replace_file(args.receipt, json.dumps({
         "identity": process_identity(destination), "definition": backup, "live_cutback": True,
     }))
