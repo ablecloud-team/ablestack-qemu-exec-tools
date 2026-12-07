@@ -2244,8 +2244,10 @@ ftctl_dr_scheduler_worker() {
     fi
 
     pause_checkpoint=false
-    if [[ "${command}" == pause && "${driver}" == NUTANIX_SNAPSHOT_NFS && -s "${checkpoint_pending_path}" ]]; then
-      # Finish the in-flight durable checkpoint before acknowledging pause.
+    if [[ "${command}" == pause && -s "${checkpoint_pending_path}" ]] && \
+        { [[ "${driver}" == NUTANIX_SNAPSHOT_NFS ]] || \
+          [[ "$(ftctl_dr_scheduler_control_value "${plan}" reason)" == source-migration ]]; }; then
+      # Finish the already transferred checkpoint before acknowledging pause.
       pause_checkpoint=true
     elif [[ "${command}" == pause ]]; then
       now="$(ftctl_now_iso8601)"

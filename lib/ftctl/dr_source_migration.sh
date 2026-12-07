@@ -43,25 +43,26 @@ ftctl_dr_source_migration_worker() (
 
   generation="$(ftctl_dr_scheduler_control_generation "$plan")"
   if [[ "$phase" == QUIESCE && "$(ftctl_dr_scheduler_control_command "$plan")" == run ]]; then
-    if ! ftctl_dr_scheduler_active_worker_valid "$plan" ""         || ! ftctl_dr_scheduler_lock_acquire "$plan" cycle 202 0 "source-migration:$run"; then
-      ftctl_dr_source_migration_error "$plan" "$run" "$phase" DR_MIGRATION_WORKER_BUSY true         "The source worker is active in a replication cycle"
-      return $?
-    fi
-    if [[ -s "$(ftctl_dr_checkpoint_pending_path "$plan")" ]]; then
-      ftctl_dr_source_migration_error "$plan" "$run" "$phase" DR_MIGRATION_WORKER_BUSY true         "The source worker is waiting for checkpoint publication"
+    if ! ftctl_dr_scheduler_active_worker_valid "$plan" "" \
+        || ! ftctl_dr_scheduler_lock_acquire "$plan" cycle 202 0 "source-migration:$run"; then
+      ftctl_dr_source_migration_error "$plan" "$run" "$phase" DR_MIGRATION_WORKER_BUSY true \
+        "The source worker is active in a replication cycle"
       return $?
     fi
     if [[ "$(ftctl_dr_runtime_state_get_from_path "$status" latest_completed_checkpoint_ref)" != "$checkpoint" ]]; then
-      ftctl_dr_source_migration_error "$plan" "$run" "$phase" DR_MIGRATION_CHECKPOINT_CHANGED true         "The last durable checkpoint changed before the pause"
+      ftctl_dr_source_migration_error "$plan" "$run" "$phase" DR_MIGRATION_CHECKPOINT_CHANGED true \
+        "The last durable checkpoint changed before the pause"
       return $?
     fi
     generation="$(ftctl_dr_scheduler_control_set "$plan" pause source-migration "$expected_pause" false "$generation")" || {
-      ftctl_dr_source_migration_error "$plan" "$run" "$phase" DR_MIGRATION_AUTHORITY_CHANGED true         "The source worker control generation changed before the pause"
+      ftctl_dr_source_migration_error "$plan" "$run" "$phase" DR_MIGRATION_AUTHORITY_CHANGED true \
+        "The source worker control generation changed before the pause"
       return $?
     }
     ftctl_dr_scheduler_lock_release "$plan" cycle 202
     if ! ftctl_dr_scheduler_wait_for_ack "$plan" "$generation" PAUSED 20 "$expected_pause"; then
-      ftctl_dr_source_migration_error "$plan" "$run" "$phase" DR_MIGRATION_WORKER_BUSY true         "The source worker has not acknowledged the migration pause"
+      ftctl_dr_source_migration_error "$plan" "$run" "$phase" DR_MIGRATION_WORKER_BUSY true \
+        "The source worker has not acknowledged the migration pause"
       return $?
     fi
   fi
@@ -78,8 +79,10 @@ ftctl_dr_source_migration_worker() (
   if ftctl_dr_scheduler_active_worker_valid "$plan" ""; then
     active_pid="$(ftctl_dr_scheduler_active_value "$plan" pid)"
     active_epoch="$(ftctl_dr_scheduler_active_value "$plan" lease_epoch)"
-    if [[ "$(ftctl_state_read_kv "$ack" worker_pid 2>/dev/null)" != "$active_pid"         || "$(ftctl_state_read_kv "$ack" lease_epoch 2>/dev/null)" != "$active_epoch" ]]; then
-      ftctl_dr_source_migration_error "$plan" "$run" "$phase" DR_MIGRATION_WORKER_BUSY true         "A newer worker has not acknowledged the migration pause"
+    if [[ "$(ftctl_state_read_kv "$ack" worker_pid 2>/dev/null)" != "$active_pid" \
+        || "$(ftctl_state_read_kv "$ack" lease_epoch 2>/dev/null)" != "$active_epoch" ]]; then
+      ftctl_dr_source_migration_error "$plan" "$run" "$phase" DR_MIGRATION_WORKER_BUSY true \
+        "A newer worker has not acknowledged the migration pause"
       return $?
     fi
   fi
