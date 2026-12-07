@@ -2822,7 +2822,9 @@ ftctl_dr_ablestack_rbd_snapshot() {
   local action="$1" rc=0 result
   shift
   ftctl_dr_ablestack_check_cycle_write "${3-}" || return $?
-  result="$(python3 "${BASH_SOURCE[0]%/*}/dr_rbd_snapshot.py" "${action}" "$@")" || rc=$?
+  local -a report_args=()
+  [[ "${action}" == "prune" ]] && report_args+=(--report-pruned)
+  result="$(python3 "${BASH_SOURCE[0]%/*}/dr_rbd_snapshot.py" "${action}" "$@" "${report_args[@]}")" || rc=$?
   if [[ "${rc}" != 0 ]]; then
     ftctl_log_event "dr-runtime" "dr.ablestack.snapshot_ownership" "warn" "" "${rc}" \
       "action=${action} plan=${3-} device=${4-} snapshot=${2-}"

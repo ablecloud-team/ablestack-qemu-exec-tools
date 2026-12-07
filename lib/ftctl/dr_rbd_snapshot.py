@@ -151,6 +151,7 @@ def main():
     parser.add_argument("generation", nargs="?", type=int)
     parser.add_argument("--previous")
     parser.add_argument("--alternate")
+    parser.add_argument("--report-pruned", action="store_true")
     args = parser.parse_args()
     snapshots = RbdSnapshot()
     match = {"version": 1, "planUuid": args.plan, "device": args.device, "role": args.role}
@@ -172,7 +173,7 @@ def main():
                 return result.returncode
             snapshots.record_created(args.image, args.snapshot, match)
     elif args.action == "prune":
-        if snapshots.prune(args.image, args.snapshot, match):
+        if snapshots.prune(args.image, args.snapshot, match) and args.report_pruned:
             print("pruned")
     elif args.action == "verify-if-recorded":
         snapshots.verify_baseline(args.image, args.snapshot, match)
