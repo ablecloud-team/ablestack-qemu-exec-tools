@@ -61,4 +61,21 @@ ftctl_dr_scheduler_append_restore_point "$points" "$plan" run-remapped 2 increme
 ftctl_dr_scheduler_capture_write_fence "$plan" "$profile" 8
 ftctl_dr_scheduler_append_restore_point "$points" "$plan" run-current-2 2 incremental ABLESTACK "$manifest" "$checkpoint"
 [[ "$(wc -l < "$points")" == 2 ]]
+# TARGET permits only the scheduler bound to the completed reprotect Run
+# and the exact committed reverse profile. It never revives the forward lease.
+[[ "$(ftctl_dr_scheduler_worker_write_role "$plan" "$profile" TARGET "" || printf %s "$?")" == 120 ]]
+reverse="$TMP/reverse.json"
+session="$(ftctl_dr_runtime_active_reprotect_session_path "$plan")"
+mkdir -p "$(dirname "$session")"
+jq '.runUuid = "reprotect-1" | .reverseOf.operation = "reprotect"' "$profile" > "$reverse"
+jq -n --arg plan "$plan" --arg path "$reverse" '
+  {planUuid:$plan, runUuid:"reprotect-1", operation:"reprotect", state:"READY",
+   activeSide:"TARGET", reverseProfilePath:$path}
+' > "$session"
+cp "$reverse" "$profile"
+ftctl_dr_scheduler_worker_write_role "$plan" "$profile" TARGET reprotect-1 >/dev/null
+[[ "$(ftctl_dr_scheduler_worker_write_role "$plan" "$profile" TARGET reprotect-old || printf %s "$?")" == 120 ]]
+[[ "$(ftctl_dr_scheduler_worker_write_role "$plan" "$profile" SOURCE reprotect-1 || printf %s "$?")" == 120 ]]
+jq '.source.externalRef = "new-source-binding"' "$reverse" > "$profile"
+[[ "$(ftctl_dr_scheduler_worker_write_role "$plan" "$profile" TARGET reprotect-1 || printf %s "$?")" == 120 ]]
 echo 'FTCTL DR write authority publication smoke: PASS'

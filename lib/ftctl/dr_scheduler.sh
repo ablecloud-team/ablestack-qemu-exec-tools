@@ -1858,9 +1858,6 @@ ftctl_dr_scheduler_write_fence() {
   [[ "$(ftctl_dr_scheduler_current_authority_sequence "${plan}")" == "${dr_write_authority}" ]] || return 120
   authority="$(ftctl_dr_scheduler_write_authority_snapshot "${plan}" "${dr_write_profile}")" || return 120
   [[ "${authority}" == "${dr_write_snapshot}" ]] || return 120
-  if [[ -n "${dr_write_lease:-}" ]] && grep -Fxq 'side=TARGET' <<< "${authority}"; then
-    return 120
-  fi
 }
 
 ftctl_dr_scheduler_capture_write_fence() {
@@ -1875,8 +1872,32 @@ ftctl_dr_scheduler_capture_write_fence() {
   ftctl_dr_scheduler_write_fence "${plan}"
 }
 
+ftctl_dr_scheduler_worker_write_role() {
+  local plan="${1-}" profile="${2-}" side="${3-}" reverse_run="${4-}"
+  local session reverse_profile
+
+  if [[ "${side^^}" != "TARGET" ]]; then
+    [[ -z "${reverse_run}" ]] || return 120
+    return 0
+  fi
+  [[ -n "${reverse_run}" ]] || return 120
+  session="$(ftctl_dr_runtime_active_reprotect_session_path "${plan}")"
+  [[ -s "${session}" ]] || return 120
+  reverse_profile="$(jq -ers --arg plan "${plan}" --arg run "${reverse_run}" '
+    .[0] as $profile | .[1] as $session
+    | select($profile.planUuid == $plan and $profile.runUuid == $run
+        and $profile.reverseOf.operation == "reprotect"
+        and $session.planUuid == $plan and $session.runUuid == $run
+        and $session.operation == "reprotect" and $session.state == "READY"
+        and $session.activeSide == "TARGET")
+    | $session.reverseProfilePath | strings | select(length > 0)
+  ' "${profile}" "${session}")" || return 120
+  cmp -s -- "${profile}" "${reverse_profile}" || return 120
+  sha256sum -- "${session}" || return 120
+}
+
 ftctl_dr_scheduler_write_authority_snapshot() {
-  local plan="${1-}" profile="${2-}" session status
+  local plan="${1-}" profile="${2-}" session status side
   session="$(ftctl_dr_runtime_active_failover_session_path "${plan}")"
   status="$(ftctl_dr_runtime_status_path "${plan}")"
   [[ -f "${profile}" ]] || return 120
@@ -1886,8 +1907,11 @@ ftctl_dr_scheduler_write_authority_snapshot() {
   if [[ -f "${session}" ]]; then
     sha256sum -- "${session}" || return 120
   fi
-  printf 'side=%s\nepoch=%s\n' \
-    "$(ftctl_dr_runtime_state_get_from_path "${status}" active_side)" \
+  side="$(ftctl_dr_runtime_state_get_from_path "${status}" active_side)"
+  if [[ -n "${dr_write_lease:-}" ]]; then
+    ftctl_dr_scheduler_worker_write_role "${plan}" "${profile}" "${side}" "${dr_write_reverse_run:-}" || return 120
+  fi
+  printf 'side=%s\nepoch=%s\n' "${side}" \
     "$(ftctl_dr_runtime_state_get_from_path "${status}" cloud_authority_generation)"
 }
 
@@ -2049,14 +2073,14 @@ ftctl_dr_scheduler_worker() {
   local pending_reseed_sequence pending_reseed_cycle_type pending_reseed_run pending_reseed_request_bound
   local pending_reseed_reason pending_reseed_attempt automatic_reseed_guard_generation current_baseline_generation
   local scheduler_code_path scheduler_code_sha256 scheduler_started_at worker_process_pid
-  local dr_write_lease checkpoint_floor=0 checkpoint_pending_path pause_checkpoint=false
+  local dr_write_lease dr_write_reverse_run checkpoint_floor=0 checkpoint_pending_path pause_checkpoint=false
   local dr_write_plan dr_write_profile dr_write_authority dr_write_snapshot
 
   [[ -n "${plan}" && -n "${run}" && -f "${profile_file}" && -f "${state_path}" ]] || return 2
-  if [[ -f "$(ftctl_dr_runtime_release_tombstone_path "${plan}")" ]] \
-      || [[ "$(ftctl_dr_runtime_state_get_from_path "${status_path}" active_side)" == "TARGET" ]]; then
-    return 120
-  fi
+  [[ ! -f "$(ftctl_dr_runtime_release_tombstone_path "${plan}")" ]] || return 120
+  dr_write_reverse_run="$(ftctl_dr_runtime_state_get_from_path "${state_path}" reprotect_parent_run_uuid)"
+  ftctl_dr_scheduler_worker_write_role "${plan}" "${profile_file}" \
+    "$(ftctl_dr_runtime_state_get_from_path "${status_path}" active_side)" "${dr_write_reverse_run}" >/dev/null || return 120
   if [[ "$(ftctl_dr_runtime_state_get_from_path "${state_path}" step)" == "full-resync-completed" ]]; then
     state_path="${status_path}"
   fi
