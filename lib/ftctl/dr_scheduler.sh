@@ -628,7 +628,7 @@ ftctl_dr_scheduler_current_plan_sequence() {
 }
 
 ftctl_dr_scheduler_next_authority_sequence() {
-  local plan="${1-}" sequence_path cycle_sequence authority_sequence rc=0
+  local plan="${1-}" expected="${2-}" sequence_path cycle_sequence authority_sequence rc=0
   local lock_fd=206
   ftctl_dr_scheduler_lock_acquire "${plan}" "authority-sequence" "${lock_fd}" 5 \
     "authority-next" || return $?
@@ -636,6 +636,10 @@ ftctl_dr_scheduler_next_authority_sequence() {
   ftctl_ensure_dir "$(dirname "${sequence_path}")" "0755"
   cycle_sequence="$(ftctl_state_read_kv "${sequence_path}" "plan_cycle_sequence" 2>/dev/null || true)"
   authority_sequence="$(ftctl_dr_scheduler_current_authority_sequence "${plan}")"
+  if [[ -n "${expected}" && "${authority_sequence}" != "${expected}" ]]; then
+    ftctl_dr_scheduler_lock_release "${plan}" "authority-sequence" "${lock_fd}"
+    return 120
+  fi
   [[ "${cycle_sequence}" =~ ^[0-9]+$ ]] || cycle_sequence=0
   authority_sequence=$((authority_sequence + 1))
   ftctl_state_set_path "${sequence_path}" \
@@ -924,11 +928,16 @@ ftctl_dr_scheduler_control_generation() {
 
 ftctl_dr_scheduler_control_set() {
   local plan="${1-}" command="${2-}" reason="${3-operator}" owner_run="${4-}" resume_after_cleanup="${5-false}"
-  local control_path generation
+  local expected_generation="${6-}" control_path generation
   control_path="$(ftctl_dr_scheduler_control_path "${plan}")"
   ftctl_ensure_dir "$(dirname "${control_path}")" "0755"
   ftctl_dr_scheduler_lock_acquire "${plan}" "plan" 204 "${FTCTL_DR_TRANSITION_LOCK_TIMEOUT_SEC}" "control:${command}:${owner_run}" || return $?
-  generation=$(( $(ftctl_dr_scheduler_control_generation "${plan}") + 1 ))
+  generation="$(ftctl_dr_scheduler_control_generation "${plan}")"
+  if [[ -n "${expected_generation}" && "${generation}" != "${expected_generation}" ]]; then
+    ftctl_dr_scheduler_lock_release "${plan}" "plan" 204
+    return 120
+  fi
+  generation=$((generation + 1))
   if ! ftctl_state_write_kv_all "${control_path}" \
     "version=${FTCTL_DR_CONTROL_PROTOCOL_VERSION}" \
     "generation=${generation}" \
@@ -1713,6 +1722,10 @@ PY
 }
 
 ftctl_dr_scheduler_append_restore_point() {
+  ftctl_dr_scheduler_with_write_fence "${2-}" ftctl_dr_scheduler_append_restore_point_unlocked "$@"
+}
+
+ftctl_dr_scheduler_append_restore_point_unlocked() {
   local restore_points_path="${1-}" plan="${2-}" run="${3-}" sequence="${4-}" cycle_type="${5-}" driver="${6-}" manifest_path="${7-}" checkpoint_path="${8-}" scheduler_duration_seconds="${9-}"
   ftctl_ensure_dir "$(dirname "${restore_points_path}")" "0755"
   python3 - "${restore_points_path}" "${plan}" "${run}" "${sequence}" "${cycle_type}" "${driver}" "${manifest_path}" "${checkpoint_path}" "$(ftctl_now_iso8601)" "${scheduler_duration_seconds}" <<'PY'
@@ -1852,15 +1865,77 @@ ftctl_dr_scheduler_write_fence() {
   [[ "${authority}" == "${dr_write_snapshot}" ]] || return 120
 }
 
+ftctl_dr_scheduler_capture_write_fence() {
+  local plan="${1-}" profile="${2-}" sequence="${3-}" profile_plan
+  [[ -n "${plan}" && -f "${profile}" ]] || return 120
+  profile_plan="$(jq -r '.planUuid // empty' "${profile}" 2>/dev/null || true)"
+  [[ -z "${profile_plan}" || "${profile_plan}" == "${plan}" ]] || return 120
+  dr_write_plan="${plan}"
+  dr_write_profile="${profile}"
+  dr_write_authority="${sequence:-$(ftctl_dr_scheduler_current_authority_sequence "${plan}")}"
+  dr_write_snapshot="$(ftctl_dr_scheduler_write_authority_snapshot "${plan}" "${profile}")" || return 120
+  ftctl_dr_scheduler_write_fence "${plan}"
+}
+
+ftctl_dr_scheduler_worker_write_role() {
+  local plan="${1-}" profile="${2-}" side="${3-}" reverse_run="${4-}"
+  local session reverse_profile
+
+  if [[ "${side^^}" != "TARGET" ]]; then
+    [[ -z "${reverse_run}" ]] || return 120
+    return 0
+  fi
+  [[ -n "${reverse_run}" ]] || return 120
+  session="$(ftctl_dr_runtime_active_reprotect_session_path "${plan}")"
+  [[ -s "${session}" ]] || return 120
+  reverse_profile="$(jq -ers --arg plan "${plan}" --arg run "${reverse_run}" '
+    .[0] as $profile | .[1] as $session
+    | select($profile.planUuid == $plan and $profile.runUuid == $run
+        and $profile.reverseOf.operation == "reprotect"
+        and $session.planUuid == $plan and $session.runUuid == $run
+        and $session.operation == "reprotect" and $session.state == "READY"
+        and $session.activeSide == "TARGET")
+    | $session.reverseProfilePath | strings | select(length > 0)
+  ' "${profile}" "${session}")" || return 120
+  cmp -s -- "${profile}" "${reverse_profile}" || return 120
+  sha256sum -- "${session}" || return 120
+}
+
 ftctl_dr_scheduler_write_authority_snapshot() {
-  local plan="${1-}" profile="${2-}" session
+  local plan="${1-}" profile="${2-}" session status side
   session="$(ftctl_dr_runtime_active_failover_session_path "${plan}")"
+  status="$(ftctl_dr_runtime_status_path "${plan}")"
   [[ -f "${profile}" ]] || return 120
+  # The profile seals the VM identity. Read only the role and Cloud epoch
+  # from status so routine progress updates do not invalidate this writer.
   sha256sum -- "${profile}" || return 120
   if [[ -f "${session}" ]]; then
     sha256sum -- "${session}" || return 120
   fi
+  side="$(ftctl_dr_runtime_state_get_from_path "${status}" active_side)"
+  if [[ -n "${dr_write_lease:-}" ]]; then
+    ftctl_dr_scheduler_worker_write_role "${plan}" "${profile}" "${side}" "${dr_write_reverse_run:-}" || return 120
+  fi
+  printf 'side=%s\nepoch=%s\n' "${side}" \
+    "$(ftctl_dr_runtime_state_get_from_path "${status}" cloud_authority_generation)"
 }
+
+ftctl_dr_scheduler_with_write_fence() (
+  local plan="${1-}" rc=0
+  shift
+  if [[ -z "${dr_write_plan:-}" ]]; then
+    "$@"
+    return $?
+  fi
+  ftctl_dr_scheduler_lock_acquire "${plan}" authority-sequence 207 5 write-publication || return $?
+  if ftctl_dr_scheduler_write_fence "${plan}"; then
+    "$@" || rc=$?
+  else
+    rc=$?
+  fi
+  ftctl_dr_scheduler_lock_release "${plan}" authority-sequence 207
+  return "${rc}"
+)
 
 ftctl_dr_scheduler_lease_identity() {
   awk -F= '$1 ~ /^(plan_uuid|scheduler_session_uuid|lease_epoch|worker_pid|worker_start_ticks|worker_run_uuid|state)$/ {print $0}' \
@@ -1870,9 +1945,10 @@ ftctl_dr_scheduler_lease_identity() {
 ftctl_dr_scheduler_run_cycle() {
   local plan="${1-}" run="${2-}" profile_file="${3-}" sequence="${4-}" cycle_type="${5-}"
   local source_provider target_provider
-  local dr_write_plan="${plan}" dr_write_profile="${profile_file}" dr_write_authority dr_write_snapshot
-  dr_write_authority="$(ftctl_dr_scheduler_current_authority_sequence "${plan}")"
-  dr_write_snapshot="$(ftctl_dr_scheduler_write_authority_snapshot "${plan}" "${profile_file}")" || return 120
+  if [[ -z "${dr_write_plan:-}" ]]; then
+    local dr_write_plan dr_write_profile dr_write_authority dr_write_snapshot
+    ftctl_dr_scheduler_capture_write_fence "${plan}" "${profile_file}" || return $?
+  fi
   ftctl_dr_scheduler_write_fence "${plan}" || return $?
   source_provider="$(ftctl_dr_scheduler_profile_provider "${profile_file}" source)"
   target_provider="$(ftctl_dr_scheduler_profile_provider "${profile_file}" target)"
@@ -2002,9 +2078,14 @@ ftctl_dr_scheduler_worker() {
   local pending_reseed_sequence pending_reseed_cycle_type pending_reseed_run pending_reseed_request_bound
   local pending_reseed_reason pending_reseed_attempt automatic_reseed_guard_generation current_baseline_generation
   local scheduler_code_path scheduler_code_sha256 scheduler_started_at worker_process_pid
-  local dr_write_lease checkpoint_floor=0 checkpoint_pending_path pause_checkpoint=false
+  local dr_write_lease dr_write_reverse_run checkpoint_floor=0 checkpoint_pending_path pause_checkpoint=false
+  local dr_write_plan dr_write_profile dr_write_authority dr_write_snapshot
 
   [[ -n "${plan}" && -n "${run}" && -f "${profile_file}" && -f "${state_path}" ]] || return 2
+  [[ ! -f "$(ftctl_dr_runtime_release_tombstone_path "${plan}")" ]] || return 120
+  dr_write_reverse_run="$(ftctl_dr_runtime_state_get_from_path "${state_path}" reprotect_parent_run_uuid)"
+  ftctl_dr_scheduler_worker_write_role "${plan}" "${profile_file}" \
+    "$(ftctl_dr_runtime_state_get_from_path "${status_path}" active_side)" "${dr_write_reverse_run}" >/dev/null || return 120
   if [[ "$(ftctl_dr_runtime_state_get_from_path "${state_path}" step)" == "full-resync-completed" ]]; then
     state_path="${status_path}"
   fi
@@ -2163,8 +2244,10 @@ ftctl_dr_scheduler_worker() {
     fi
 
     pause_checkpoint=false
-    if [[ "${command}" == pause && "${driver}" == NUTANIX_SNAPSHOT_NFS && -s "${checkpoint_pending_path}" ]]; then
-      # Finish the in-flight durable checkpoint before acknowledging pause.
+    if [[ "${command}" == pause && -s "${checkpoint_pending_path}" ]] && \
+        { [[ "${driver}" == NUTANIX_SNAPSHOT_NFS ]] || \
+          [[ "$(ftctl_dr_scheduler_control_value "${plan}" reason)" == source-migration ]]; }; then
+      # Finish the already transferred checkpoint before acknowledging pause.
       pause_checkpoint=true
     elif [[ "${command}" == pause ]]; then
       now="$(ftctl_now_iso8601)"
@@ -2340,6 +2423,10 @@ ftctl_dr_scheduler_worker() {
       sleep 1
       continue
     fi
+    if [[ "$(ftctl_dr_scheduler_control_generation "${plan}")" != "${control_generation}" ]]; then
+      ftctl_dr_scheduler_lock_release "${plan}" "cycle" 202
+      continue
+    fi
     if ! ftctl_dr_scheduler_slot_acquire "${plan}" "${profile_file}" "${cycle_type}" 203; then
       ftctl_dr_scheduler_lock_release "${plan}" "cycle" 202
       ftctl_dr_scheduler_update_state "${state_path}" "${status_path}" \
@@ -2421,20 +2508,32 @@ ftctl_dr_scheduler_worker() {
     fi
 
     rc=0
+    ftctl_dr_scheduler_capture_write_fence "${plan}" "${profile_file}" "${authority_sequence}" || rc=$?
+    if [[ "${rc}" != "0" ]]; then
+      ftctl_dr_scheduler_slot_release 203
+      ftctl_dr_scheduler_lock_release "${plan}" "cycle" 202
+      exec 205>&-
+      return "${rc}"
+    fi
     if ftctl_dr_checkpoint_enabled "${profile_file}" && [[ -s "${checkpoint_pending_path}" ]]; then
       output="$(jq -r '.output' "${checkpoint_pending_path}")"
     else
     output="$(FTCTL_DR_TRANSFER_PROGRESS_PATH="${transfer_progress_path}" \
       FTCTL_DR_BANDWIDTH_LIMIT_MBPS="${bandwidth_limit_mbps}" \
+      FTCTL_DR_EXPLICIT_SHAPE_RESEED="$([[ "${cycle_request_bound}" == "true" && "${cycle_request_mode}" == "FULL_RESEED" ]] && printf true || printf false)" \
       FTCTL_DR_AUTOMATIC_RESEED_REASON="$([[ "${pending_reseed_sequence}" == "${sequence}" ]] && printf '%s' "${pending_reseed_reason}")" \
       ftctl_dr_scheduler_run_cycle "${plan}" "${cycle_run}" "${profile_file}" "${sequence}" "${cycle_type}")" || rc=$?
     fi
     if [[ "${rc}" == "0" ]]; then
+      ftctl_dr_scheduler_write_fence "${plan}" || rc=$?
+    fi
+    if [[ "${rc}" == "0" ]]; then
       ftctl_dr_checkpoint_barrier "${plan}" "${cycle_run}" "${sequence}" "${output}" "${profile_file}" "${cycle_type}" || rc=$?
     fi
+    ftctl_dr_scheduler_write_fence "${plan}" || rc=$?
     ftctl_dr_scheduler_slot_release 203
     ftctl_dr_scheduler_lock_release "${plan}" "cycle" 202
-    if [[ "${rc}" == "120" && "$(ftctl_dr_scheduler_lease_identity "${plan}")" != "${dr_write_lease}" ]]; then
+    if [[ "${rc}" == "120" ]] && ! ftctl_dr_scheduler_write_fence "${plan}"; then
       ftctl_log_event "dr-runtime" "dr.scheduler.lease" "fail" "" "DR_WORKER_LEASE_LOST" "plan=${plan} run=${cycle_run} sequence=${sequence}"
       exec 205>&-
       return 120
@@ -2685,6 +2784,8 @@ ftctl_dr_scheduler_worker() {
         118) error_code="DR_VMWARE_SNAPSHOT_CREATE_FAILED" ;;
         119) error_code="DR_TARGET_ARTIFACT_CHANGED" ;;
         120) error_code="DR_WORKER_LEASE_LOST" ;;
+        124) error_code="DR_DISK_SHAPE_INVALID" ;;
+        125) error_code="DR_DISK_SHAPE_RESEED_REQUIRED" ;;
         66) error_code="DR_UNSUPPORTED_DIRECTION" ;;
         *) error_code="DR_REPLICATION_CYCLE_FAILED" ;;
       esac
@@ -2711,6 +2812,11 @@ ftctl_dr_scheduler_worker() {
           error_message="Disk data was copied, but the local cycle metadata commit failed"
           data_commit_state="LOCAL_COMMIT_FAILED"
           cycle_retry_mode="RESEED_REQUIRED"
+          ;;
+        DR_DISK_SHAPE_INVALID|DR_DISK_SHAPE_RESEED_REQUIRED)
+          error_message="The complete disk mapping could not be verified. Inspect the shape evidence before an explicit full reseed."
+          data_commit_state="BLOCKED"
+          cycle_retry_mode="OPERATOR_REPAIR_REQUIRED"
           ;;
         DR_TARGET_ARTIFACT_CHANGED|DR_WORKER_LEASE_LOST)
           error_message="DR write rejected because the target backing or active ownership changed"
@@ -2764,8 +2870,9 @@ ftctl_dr_scheduler_worker() {
           ;;
       esac
       now="$(ftctl_now_iso8601)"
-      authority_sequence="$(ftctl_dr_scheduler_next_authority_sequence "${plan}")"
-      ftctl_dr_scheduler_update_state "${state_path}" "${status_path}" \
+      authority_sequence="$(ftctl_dr_scheduler_next_authority_sequence "${plan}" "${dr_write_authority}")" || return $?
+      dr_write_authority="${authority_sequence}"
+      ftctl_dr_scheduler_with_write_fence "${plan}" ftctl_dr_scheduler_update_state "${state_path}" "${status_path}" \
         "state=ERROR" \
         "step=replication-cycle-failed" \
         "progress=100" \
@@ -2801,7 +2908,7 @@ ftctl_dr_scheduler_worker() {
         "nbd_teardown_error_code=${error_code}" \
         "nbd_teardown_error_message=${error_message}" \
         "scheduler_recovery_state=$([[ "${cycle_retry_mode}" == "CLEANUP_ONLY" ]] && printf REQUIRED || printf FAILED)" \
-        "updated_at=${now}" || true
+        "updated_at=${now}" || return $?
       ftctl_log_event "dr-runtime" "dr.scheduler.cycle" "fail" "" "${rc}" \
         "plan=${plan} run=${cycle_run} sequence=${sequence} error=${error_code}"
       if [[ "${cycle_request_bound}" == "true" ]]; then
@@ -2927,8 +3034,9 @@ ftctl_dr_scheduler_worker() {
       "pending_reseed_attempt=0" \
       "automatic_reseed_guard_generation=" || true
     now="$(ftctl_now_iso8601)"
-    authority_sequence="$(ftctl_dr_scheduler_next_authority_sequence "${plan}")"
-    ftctl_dr_scheduler_update_state "${state_path}" "${status_path}" \
+    authority_sequence="$(ftctl_dr_scheduler_next_authority_sequence "${plan}" "${dr_write_authority}")" || return $?
+    dr_write_authority="${authority_sequence}"
+    ftctl_dr_scheduler_with_write_fence "${plan}" ftctl_dr_scheduler_update_state "${state_path}" "${status_path}" \
       "state=READY" \
       "step=target-checkpoint-ready" \
       "progress=100" \
@@ -3032,7 +3140,7 @@ ftctl_dr_scheduler_worker() {
       "error_code=" \
       "error_message=" \
       "failed_component=" \
-      "updated_at=${now}" || true
+      "updated_at=${now}" || return $?
     if command -v ftctl_dr_runtime_complete_failback_resume_checkpoint >/dev/null 2>&1; then
       ftctl_dr_runtime_complete_failback_resume_checkpoint "${plan}" "${sequence}" || true
     fi
@@ -3191,6 +3299,7 @@ ftctl_dr_scheduler_start() {
 
 ftctl_dr_scheduler_control_action() {
   local action="${1-}" plan="${2-}" run_path="${3-}" status_path="${4-}" profile_file="${5-}"
+  local baseline="${6-}" minimum="${7-}" run sequence_path
   local command expected_state now generation canceled_run
   case "${action}" in
     dr-sync-pause) command="pause"; expected_state="PAUSED" ;;
@@ -3199,7 +3308,18 @@ ftctl_dr_scheduler_control_action() {
     *) return 0 ;;
   esac
   if [[ "${action}" == "dr-sync-resume" ]]; then
-    ftctl_dr_scheduler_ensure_running "${plan}" "$(ftctl_dr_runtime_state_get_from_path "${run_path}" run)" \
+    run="$(ftctl_dr_runtime_state_get_from_path "${run_path}" run)"
+    if [[ -n "${baseline}${minimum}" ]]; then
+      [[ "${baseline}" =~ ^[0-9]+$ && "${minimum}" =~ ^[0-9]+$ ]] || return 2
+      (( minimum > baseline )) || return 2
+      sequence_path="$(ftctl_dr_scheduler_sequence_path "${plan}")"
+      if [[ "$(ftctl_state_read_kv "${sequence_path}" immediate_cycle_owner_run 2>/dev/null)" != "${run}" ||
+            "$(ftctl_state_read_kv "${sequence_path}" resume_baseline_checkpoint_sequence 2>/dev/null)" != "${baseline}" ||
+            "$(ftctl_state_read_kv "${sequence_path}" minimum_completed_checkpoint_sequence 2>/dev/null)" != "${minimum}" ]]; then
+        ftctl_dr_scheduler_seed_resume_checkpoint "${plan}" "${baseline}" "${minimum}" "${run}" || return $?
+      fi
+    fi
+    ftctl_dr_scheduler_ensure_running "${plan}" "${run}" \
       "${profile_file}" "${run_path}" "${status_path}" || return $?
   fi
   if [[ "${action}" == "dr-cancel" ]]; then

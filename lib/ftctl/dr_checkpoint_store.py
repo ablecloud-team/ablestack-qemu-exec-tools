@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 import threading
 import time
+
+from dr_rbd_snapshot import RbdSnapshot, metadata_key, owner as snapshot_owner
 import uuid
 
 
@@ -172,6 +174,19 @@ class Store:
                 if record["snapshot"] != disk["canonicalLocator"][4:] + "@ftctl-dr-seal-" + key:
                     raise CheckpointError("DR_CHECKPOINT_OWNERSHIP_UNPROVEN")
 
+    def validate_rbd_owner(self, contract, record, image, snap, found, info, meta):
+        from dr_checkpoint import command, CheckpointError
+        if not hasattr(self, "cluster_fsid"):
+            self.cluster_fsid = command("ceph", "fsid")
+        expected = dict(snapshot_owner(contract["planUuid"], contract["checkpointRef"], record["device"],
+                                       contract["checkpointSequence"], "checkpoint"),
+                        image=image, imageId=info.get("id"), snapshot=snap, snapshotId=found.get("id"),
+                        clusterFsid=self.cluster_fsid)
+        stored = json.loads(meta.get(metadata_key(snap), "null"))
+        if not expected["imageId"] or type(expected["snapshotId"]) is not int or not self.cluster_fsid \
+                or record["snapshotOwnership"] != expected or stored != expected:
+            raise CheckpointError("DR_CHECKPOINT_OWNERSHIP_UNPROVEN")
+
     def inspect(self, proof):
         from dr_checkpoint import command
         self.validate(proof)
@@ -229,6 +244,10 @@ class Store:
                         continue
                     if not found or meta.get(snap) != contract["checkpointRef"]:
                         raise RuntimeError("DR_CHECKPOINT_OWNERSHIP_UNPROVEN")
+                    if record.get("snapshotOwnership"):
+                        self.validate_rbd_owner(contract, record, image, snap, found, info, meta)
+                    else:
+                        entry["protectedReasons"].append("RBD_OWNERSHIP_LEGACY")
                     entry["logicalBytes"] += int(info.get("size", 0))
                     if not entry["createdEpoch"] and found.get("timestamp"):
                         import datetime
@@ -313,15 +332,17 @@ class Store:
                         raise CheckpointError("DR_CHECKPOINT_PATH_INVALID")
                     metadata.unlink(missing_ok=True)
                 else:
-                    # Ceph refuses unprotect if a clone uses this snapshot.
+                    # Recheck current Ceph IDs even when retrying an interrupted deletion.
                     image, snap = record["snapshot"].rsplit("@", 1)
-                    snapshots = json.loads(command("rbd", "snap", "ls", image, "--format", "json"))
-                    found = next((x for x in snapshots if x["name"] == snap), None)
-                    if found:
-                        if found.get("protected") in (True, "true", "True"):
-                            command("rbd", "snap", "unprotect", record["snapshot"])
-                        check()
-                        command("rbd", "snap", "rm", record["snapshot"])
+                    ownership = record.get("snapshotOwnership")
+                    if not ownership:
+                        raise CheckpointError("DR_CHECKPOINT_OWNERSHIP_UNPROVEN")
+                    contract = proof["contract"]
+                    expected = snapshot_owner(contract["planUuid"], contract["checkpointRef"], record["device"],
+                                              contract["checkpointSequence"], "checkpoint")
+                    if any(ownership.get(key) != value for key, value in expected.items()):
+                        raise CheckpointError("DR_CHECKPOINT_OWNERSHIP_UNPROVEN")
+                    RbdSnapshot(command).prune(image, snap, ownership, check)
                 journal["completed"].append(record["device"])
                 self.record(key, journal)
             journal["state"] = "DELETED"

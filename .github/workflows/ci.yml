@@ -36,6 +36,9 @@ jobs:
       - name: FTCTL DR authority and VMware/RBD regression gates
         run: |
           bash tests/ftctl_dr_reprotect_authority_contract_smoke.sh
+          bash tests/ftctl_dr_write_authority_smoke.sh
+          python3 -m unittest tests.ftctl_dr_source_migration_test
+          bash tests/ftctl_dr_migration_worker_smoke.sh
           bash tests/ftctl_dr_reprotect_terminal_smoke.sh
           bash tests/ftctl_dr_failover_final_checkpoint_smoke.sh
           bash tests/ftctl_dr_qcow2_cutover_quiesce_smoke.sh

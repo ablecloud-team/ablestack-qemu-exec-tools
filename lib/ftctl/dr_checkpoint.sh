@@ -35,7 +35,11 @@ path, plan, run, sequence, output, disk_map, cycle_type = sys.argv[2:]
 if not Path(path).exists():
     mapping = json.loads(Path(disk_map).read_text())
     request = request_from_map(plan, run, int(sequence), mapping)
-    exports = (mapping.get("transport") or {}).get("exports") or []
+    transfer = Path(path).with_name("disk-shape-transfer.json")
+    attempt = json.loads(transfer.read_text()) if transfer.is_file() else None
+    if attempt and (attempt["runUuid"], attempt["sequence"]) != (run, int(sequence)):
+        raise SystemExit("DR_DISK_SHAPE_TRANSFER_IDENTITY_MISMATCH")
+    exports = attempt["exports"] if attempt else (mapping.get("transport") or {}).get("exports") or []
     generation = int(exports[0].get("exportGeneration") or 0) if exports else 0
     exporter = str(exports[0].get("host") or "") if exports else ""
     if any(str(e.get("host") or "") != exporter for e in exports):
@@ -53,6 +57,13 @@ if not Path(path).exists():
     pending = {"request": request, "exportGeneration": generation, "targetExporterAddress": exporter,
                "output": str(manifest_path) + "\t" + str(checkpoint_path),
                "schedulerCycleType": cycle_type, "ack": None}
+    if attempt:
+        expected = {disk["device"]: disk["target"] for disk in attempt["shape"]["disks"]}
+        recorded = {disk["device"]: disk["canonicalLocator"] for disk in request["disks"]}
+        if recorded != expected or len(request["disks"]) != len(expected):
+            raise SystemExit("DR_DISK_SHAPE_TRANSFER_SET_MISMATCH")
+        pending["diskShape"] = attempt["shape"]
+        pending["diskShapeAuthorityEpoch"] = attempt["authorityEpoch"]
     if checkpoint.get("nutanixBaseline"):
         pending["nutanixBaseline"] = checkpoint["nutanixBaseline"]
     atomic_json(path, pending)
@@ -67,7 +78,21 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from dr_checkpoint import atomic_json
 path = Path(sys.argv[2])
-atomic_json(path.with_name("checkpoint-committed.json"), json.loads(path.read_text())["ack"])
+pending = json.loads(path.read_text())
+if pending.get("diskShape"):
+    shape = pending["diskShape"]
+    if pending["ack"].get("diskShapeGeneration") != shape["generation"]:
+        raise SystemExit("DR_DISK_SHAPE_ACK_MISMATCH")
+    atomic_json(path.with_name("disk-shape-committed.json"),
+                {"shape": shape, "authorityEpoch": pending["diskShapeAuthorityEpoch"]})
+    transfer = path.with_name("disk-shape-transfer.json")
+    if transfer.is_file():
+        attempt = json.loads(transfer.read_text())
+        contract = pending["request"]
+        if (attempt["runUuid"], attempt["sequence"]) != (contract["producerRunUuid"], contract["checkpointSequence"]):
+            raise SystemExit("DR_DISK_SHAPE_TRANSFER_IDENTITY_MISMATCH")
+        transfer.unlink()
+atomic_json(path.with_name("checkpoint-committed.json"), pending["ack"])
 PY
     return $?
   fi
@@ -122,6 +147,7 @@ proof = dict(ack)
 supplied = proof.pop("manifestSha256", None)
 if (ack.get("state") != "COMMITTED" or ack.get("contract") != pending["request"]
         or ack.get("nutanixBaseline") != pending.get("nutanixBaseline")
+        or ack.get("diskShapeGeneration") != (pending.get("diskShape") or {}).get("generation")
         or pending["request"]["planUuid"] != plan or supplied != digest(proof)):
     raise SystemExit("DR_CHECKPOINT_ACK_IDENTITY_MISMATCH")
 pending["ack"] = ack
@@ -152,6 +178,10 @@ ftctl_dr_checkpoint_publish_worker() (
   fi
   # Reuse the owner generation: this is an idle-cycle flush, not a transfer of
   # writer authority. Reconciliation and lifecycle transitions share this lock.
+  if jq -e '.diskShape != null' "${artifact}" >/dev/null; then
+    python3 "${BASH_SOURCE[0]%/*}/dr_disk_shape.py" target-exports "${artifact}" \
+      "$(ftctl_dr_ablestack_export_persist_dir "${plan}")" "${manifest}" || return $?
+  fi
   if [[ -f "${manifest}" ]]; then
     had_exports=1
     while IFS= read -r item; do
@@ -206,7 +236,8 @@ with (directory / "job.lock").open("a+") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     if request_file.exists():
         saved = json.loads(request_file.read_text())
-        if saved["request"] != envelope["request"] or saved.get("nutanixBaseline") != envelope.get("nutanixBaseline"):
+        if (saved["request"] != envelope["request"] or saved.get("nutanixBaseline") != envelope.get("nutanixBaseline")
+                or saved.get("diskShape") != envelope.get("diskShape")):
             raise SystemExit("DR_CHECKPOINT_IDENTITY_MISMATCH")
     if result_file.exists():
         result = json.loads(result_file.read_text())

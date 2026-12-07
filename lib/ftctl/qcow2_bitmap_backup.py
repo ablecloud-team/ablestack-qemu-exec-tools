@@ -24,10 +24,11 @@ class SourceRuntimeUnavailable(BackupError):
 
 
 class QmpClient:
-    def __init__(self, domain, uri="qemu:///system", virsh="virsh"):
+    def __init__(self, domain, uri="qemu:///system", virsh="virsh", timeout=None):
         self.domain = domain
         self.uri = uri
         self.virsh = virsh
+        self.timeout = timeout
 
     def execute(self, command, arguments=None):
         payload = {"execute": command}
@@ -40,6 +41,7 @@ class QmpClient:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
+            timeout=self.timeout,
         )
         if proc.returncode != 0:
             raise BackupError(proc.stderr.strip() or f"virsh failed for {command}")

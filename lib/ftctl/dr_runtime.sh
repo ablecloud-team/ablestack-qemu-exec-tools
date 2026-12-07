@@ -1490,6 +1490,14 @@ ftctl_dr_runtime_inherit_resume_checkpoint() {
 }
 
 ftctl_dr_runtime_publish_latest_completed_checkpoint() {
+  if [[ -n "${dr_write_plan:-}" ]]; then
+    ftctl_dr_scheduler_with_write_fence "${1-}" ftctl_dr_runtime_publish_checkpoint_unlocked "$@"
+  else
+    ftctl_dr_runtime_publish_checkpoint_unlocked "$@"
+  fi
+}
+
+ftctl_dr_runtime_publish_checkpoint_unlocked() {
   local plan="${1-}" run="${2-}" sequence="${3-}" cycle_type="${4-}"
   local manifest_path="${5-}" checkpoint_path="${6-}" run_path="${7-}" status_path="${8-}"
   local checkpoint_ref source_at target_at rpo requested_mode effective_mode mode_decision_code
@@ -1902,7 +1910,9 @@ ftctl_dr_runtime_reverse_checkpoint() {
   local baseline_generation baseline_state="" tracker_state writer_state target_written write_verified guest_compatibility_state
   local operation_intent="REPROTECT" requested_mode="AUTO" effective_mode="" mode_decision_code="" initial_seed_required=false decision
 
+  local dr_write_plan dr_write_profile dr_write_authority dr_write_snapshot
   command -v ftctl_dr_scheduler_run_cycle >/dev/null 2>&1 || return 0
+  ftctl_dr_scheduler_capture_write_fence "${plan}" "${profile_file}" || return $?
   restore_points_path="$(ftctl_dr_runtime_reverse_restore_points_path "${plan}")"
   sequence="$(ftctl_dr_runtime_failover_next_sequence "${status_path}" "${restore_points_path}")"
   source_provider="$(ftctl_dr_scheduler_profile_provider "${profile_file}" source)"
@@ -1950,6 +1960,7 @@ ftctl_dr_runtime_reverse_checkpoint() {
   write_verified="$(ftctl_dr_scheduler_checkpoint_value "${checkpoint_path}" "writeVerified" "boolean" || true)"
   guest_compatibility_state="$(jq -r '.guestCompatibility.state // ""' "${profile_file}" 2>/dev/null || true)"
   ftctl_dr_scheduler_append_restore_point "${restore_points_path}" "${plan}" "${run}-${phase}" "${sequence}" "${cycle_type}" "${driver}" "${manifest_path}" "${checkpoint_path}" || return $?
+  ftctl_dr_scheduler_write_fence "${plan}" || return $?
   now="$(ftctl_now_iso8601)"
   ftctl_dr_runtime_path_set "${run_path}" \
     "state=RUNNING" \
@@ -1987,7 +1998,9 @@ ftctl_dr_runtime_failover_final_checkpoint() {
   local nutanix=false floor pending proof
   local source_at target_at rpo source_provider target_provider driver now final_restore_point_ref
 
+  local dr_write_plan dr_write_profile dr_write_authority dr_write_snapshot
   command -v ftctl_dr_scheduler_run_cycle >/dev/null 2>&1 || return 0
+  ftctl_dr_scheduler_capture_write_fence "${plan}" "${profile_file}" || return $?
   restore_points_path="$(ftctl_dr_runtime_default_restore_points_path "${plan}" "${status_path}")"
   [[ -n "${restore_points_path}" ]] || return 0
   sequence="$(ftctl_dr_runtime_failover_next_sequence "${status_path}" "${restore_points_path}")"
@@ -2363,6 +2376,7 @@ import sys
 plan, run, active_path, session_path, selection_path, now, profile_path, module_dir = sys.argv[1:9]
 sys.path.insert(0, module_dir)
 from dr_export_ownership import backing_matches, BackingChanged
+from dr_rbd_snapshot import RbdSnapshot, SnapshotOwnershipError
 
 try:
     with open(profile_path, encoding="utf-8") as fh:
@@ -2474,17 +2488,11 @@ for record in artifacts.get("records", []) if isinstance(artifacts, dict) else [
             probe = subprocess.run(["rbd", "info", clone[4:]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if probe.returncode != 2 or "No such file or directory" not in probe.stderr:
                 failed("DR_TEST_ARTIFACT_CLEANUP_PENDING", "RBD clone removal is pending: " + clone, 121)
-    if backing.startswith("rbd:") and snapshot and not record.get("retainedCheckpoint"):
-        if record.get("sourceBackingIdentity"):
-            try:
-                backing_matches(backing, record["sourceBackingIdentity"])
-            except BackingChanged as exc:
-                failed("DR_TARGET_ARTIFACT_CHANGED", exc, 119)
-            except (OSError, subprocess.SubprocessError) as exc:
-                failed("DR_TEST_ARTIFACT_CLEANUP_PENDING", exc, 121)
-        snap_ref = backing[4:] + "@" + snapshot
-        subprocess.run(["rbd", "snap", "unprotect", snap_ref], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["rbd", "snap", "rm", snap_ref], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if snapshot and record.get("snapshotOwnership") and not record.get("retainedCheckpoint"):
+        try:
+            RbdSnapshot().prune(backing[4:], snapshot, record["snapshotOwnership"])
+        except (OSError, SnapshotOwnershipError, subprocess.SubprocessError) as exc:
+            failed("DR_TEST_ARTIFACT_CLEANUP_PENDING", exc, 121)
 session_id = session.get("sessionId") or f"{plan}:{run}"
 session["state"] = "CLEANED"
 session["cleanupRunUuid"] = run
@@ -2657,6 +2665,7 @@ import sys
 session_path, artifacts_dir, state_path, now, artifact_spec_path, checkpoint_tool = sys.argv[1:7]
 sys.path.insert(0, os.path.dirname(checkpoint_tool))
 from dr_export_ownership import backing_identity, backing_matches, BackingChanged
+from dr_rbd_snapshot import RbdSnapshot, SnapshotOwnershipError, metadata_key, owner as snapshot_owner
 with open(session_path, "r", encoding="utf-8") as fh:
     session = json.load(fh)
 try:
@@ -2700,14 +2709,8 @@ def cleanup_records():
                     and backing_matches(clone, record["backingIdentity"], missing_ok=True)):
                 subprocess.run(["rbd", "rm", clone[4:]], check=False,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if (backing.startswith("rbd:") and snapshot and not record.get("retainedCheckpoint")
-                    and record.get("sourceBackingIdentity")
-                    and backing_matches(backing, record["sourceBackingIdentity"], missing_ok=True)):
-                snap_ref = backing[4:] + "@" + snapshot
-                subprocess.run(["rbd", "snap", "unprotect", snap_ref], check=False,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                subprocess.run(["rbd", "snap", "rm", snap_ref], check=False,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if snapshot and record.get("snapshotOwnership") and not record.get("retainedCheckpoint"):
+                RbdSnapshot().prune(backing[4:], snapshot, record["snapshotOwnership"])
         path = str(record.get("path") or "")
         if (record.get("type") in ("qcow2-overlay", "qcow2-copy", "qcow2-checkpoint-overlay") and path
                 and record.get("backingIdentity")
@@ -2717,7 +2720,7 @@ def cleanup_records():
 def fail(code, message):
     try:
         cleanup_records()
-    except (OSError, BackingChanged, subprocess.SubprocessError):
+    except (OSError, BackingChanged, SnapshotOwnershipError, subprocess.SubprocessError):
         # Preserve the journal so the operator can retry without touching a replacement.
         pass
     structured_code = ""
@@ -2850,13 +2853,23 @@ else:
             suffix = safe_key(session.get("runUuid") or now)
             import hashlib
             request = session.get("request") or {}
-            checkpoint_ref = str((session.get("restorePoint") or {}).get("ref") or "")
+            restore_point = session.get("restorePoint") or {}
+            checkpoint_ref = str(restore_point.get("ref") or "")
+            try:
+                sequence = int(restore_point.get("checkpointSequence"))
+                artifact_sequence = int(artifact_spec.get("checkpointSequence"))
+            except (TypeError, ValueError):
+                fail(53, "RBD test artifact requires a positive checkpoint sequence")
+            if (sequence <= 0 or sequence != artifact_sequence or not checkpoint_ref
+                    or checkpoint_ref != artifact_spec.get("checkpointRef")):
+                fail(53, "DR_TEST_CHECKPOINT_SEQUENCE_MISMATCH: RBD test artifact does not match the requested checkpoint")
+            expected = snapshot_owner(str(session["planUuid"]), checkpoint_ref, str(disk["device"]), sequence, "checkpoint")
             seal_key = hashlib.sha256((str(session.get("planUuid")) + ":" + checkpoint_ref + ":" + str(disk.get("device"))).encode()).hexdigest()[:32]
             snapshot = f"ftctl-dr-seal-{seal_key}"
             existing_only = request.get("checkpointExistingSealRequired") is True
             clone_image = f"{image}-ftctl-test-{suffix}"
             clone_spec = f"{pool}/{clone_image}"
-            snap_spec = f"{source_rbd}@{snapshot}"
+            snap_spec = source_rbd + "@" + snapshot
             try:
                 sys.path.insert(0, os.path.dirname(checkpoint_tool))
                 from dr_checkpoint_store import storage_lock
@@ -2864,14 +2877,20 @@ else:
                     source_identity = backing_identity(f"rbd:{source_rbd}")
                     proof_result = subprocess.run(["rbd", "image-meta", "get", source_rbd, snapshot], check=False,
                                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    snapshots = RbdSnapshot()
+                    owned = None
                     reused_seal = proof_result.returncode == 0
                     if existing_only or reused_seal:
                         proof = proof_result.stdout.strip()
                         if proof != checkpoint_ref:
                             fail(53, "DR_TEST_CHECKPOINT_SEQUENCE_MISMATCH: RBD checkpoint seal does not match request")
-                        subprocess.run(["rbd", "info", snap_spec], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                        metadata = snapshots.metadata(source_rbd)
+                        if metadata_key(snapshot) in metadata:
+                            snapshots.read(source_rbd, snapshot, expected)
+                        else:
+                            subprocess.run(["rbd", "info", snap_spec], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                     else:
-                        subprocess.run(["rbd", "snap", "create", snap_spec], check=True)
+                        owned = snapshots.create(source_rbd, snapshot, expected)
                     records.append({
                         "device": disk.get("device") or f"disk{index}",
                         "state": "CREATING",
@@ -2880,18 +2899,22 @@ else:
                         "sourceBackingIdentity": source_identity,
                         "snapshot": snapshot,
                         "retainedCheckpoint": existing_only or reused_seal,
+                        "snapshotOwnership": owned,
                         "checkpointRef": checkpoint_ref,
                         "clone": f"rbd:{clone_spec}",
                         "path": f"rbd:{clone_spec}",
                         "sizeBytes": disk.get("sizeBytes") or disk.get("capacityBytes") or 0,
                     })
-                    if not existing_only and not reused_seal:
-                        subprocess.run(["rbd", "snap", "protect", snap_spec], check=True)
+                    if owned:
+                        actual = snapshots.find(source_rbd, snapshot)
+                        snapshots.read(source_rbd, snapshot, owned, actual)
+                        if actual.get("protected") not in (True, "true", "True"):
+                            subprocess.run(["rbd", "snap", "protect", snap_spec], check=True)
                     subprocess.run(["rbd", "clone", snap_spec, clone_spec], check=True)
                     records[-1]["backingIdentity"] = backing_identity(f"rbd:{clone_spec}")
                     records[-1]["state"] = "CREATED"
-            except subprocess.CalledProcessError as exc:
-                stderr = (exc.stderr or "").strip() if isinstance(exc.stderr, str) else ""
+            except (SnapshotOwnershipError, subprocess.CalledProcessError) as exc:
+                stderr = getattr(exc, "stderr", None) or ""
                 fail(46, f"{'DR_TEST_SEALED_CHECKPOINT_MISSING' if existing_only else 'DR_TEST_MATERIALIZATION_FAILED'}: RBD test clone failed for {source_rbd}: {stderr or exc}")
             continue
         if provider == "FILE":
@@ -6565,7 +6588,8 @@ ftctl_dr_runtime_action() {
       if command -v ftctl_dr_scheduler_control_action >/dev/null 2>&1; then
         rc=0
         ftctl_dr_scheduler_control_action "${action}" "${plan}" "${run_path}" "${status_path}" \
-          "$(ftctl_dr_runtime_profile_path "${plan}")" || rc=$?
+          "$(ftctl_dr_runtime_profile_path "${plan}")" "${resume_baseline_checkpoint_sequence}" \
+          "${minimum_completed_checkpoint_sequence}" || rc=$?
         if [[ "${rc}" != "0" && ( "${action}" == dr-sync-resume || "${nutanix_control}" == 1 ) ]]; then
           error_code=DR_SCHEDULER_NOT_RUNNING
           error_message="Scheduler recovery did not establish a live worker"
@@ -8195,7 +8219,18 @@ ftctl_dr_runtime_ack_remote_source_failback_commit() {
   profile_file="$(ftctl_dr_runtime_profile_path "${plan}")"
   ftctl_dr_runtime_remote_source_transition "${profile_file}" || return 1
   worker_role="$(ftctl_dr_runtime_local_worker_role "${plan}")"
-  [[ "${worker_role}" == "target" ]] || return 1
+  case "${worker_role}" in
+    target) ;;
+    coordinator)
+      # Only a verified failback commit can identify this coordinator as the
+      # target. Ordinary same-Mold coordinators may write forward checkpoints.
+      jq -e '(.workers.source // "") == ""
+        and (.workers.target // "") != ""
+        and .workers.coordinator == .workers.target' "${profile_file}" >/dev/null || return 1
+      ;;
+    *) return 1 ;;
+  esac
+  ftctl_dr_runtime_record_worker_role "${plan}" target || return 2
 
   now="$(ftctl_now_iso8601)"
   ftctl_state_write_kv_all "${commit_path}" \
@@ -8802,6 +8837,7 @@ ftctl_dr_runtime_capabilities() {
     "dr-target-export-stop"
     "dr-checkpoint-publish"
     "dr-checkpoint-ack"
+    "dr-user-snapshot-check"
     "dr-checkpoint-restore"
     "dr-target-export-reconcile-v1"
     "dr-cutover-commit"
@@ -8814,6 +8850,7 @@ ftctl_dr_runtime_capabilities() {
     "dr-retire-detached-plan"
     "dr-checkpoint-manage"
     "dr-status"
+    "dr-source-migration-check"
     "dr-transition-preflight"
     "dr-reconcile"
     "dr-cancel"
@@ -8840,7 +8877,7 @@ PY
       first="0"
       printf '"%s"' "$(ftctl__json_escape "${command}")"
     done
-    printf '],"supported_features":["async-run","status-projection","status-scope-v2","target-materialized-notify","target-materialized-idempotent","target-materialization-manifest-v2","target-resource-ownership-generation-v1","hardware-contract-projection","control-protocol-v2","control-protocol-v3","control-protocol-v4","dr-site-agent-rbd-transport-v1","dr-target-disaster-promote-v1","dr-source-independent-test-v1","dr-cloud-test-recovery-v1","dr-reverse-site-agent-rbd-transport-v1","dr-remote-source-failback-commit-v1","dr-scheduler-singleton-v1","dr-scheduler-self-owner-repair-v1","dr-scheduler-systemd-unit-v1","dr-sync-recover-v1","dr-local-reconcile-fence-v1","dr-checkpoint-producer-v1","dr-nbd-deterministic-drain-v1","dr-nbd-cleanup-recovery-v1","dr-plan-authority-snapshot-v1","dr-failover-authority-snapshot-v1","dr-completed-cycle-evidence-v2","dr-failover-abort-v1","dr-failover-cutover-reverse-baseline-v1","dr-transition-preflight-v1","dr-transition-preflight-v2","dr-reverse-preflight-v2","dr-reverse-evidence-publication-v1","dr-reverse-rbd-snapshot-readonly-v1","dr-terminal-causality-v1","dr-requested-cycle-terminal-v1","dr-failback-resume-terminal-v1","dr-worker-journal-v1","dr-live-transfer-progress-v1","dr-runtime-reconciliation-v1","dr-release-tombstone-v1","plan-scoped-locks","cycle-scoped-lock","quiesce-before-test-failover","checkpoint-lease","file-checkpoint-invariance-v1","dr-file-planned-failover-qmp-quiesce-v1","dr-file-planned-failover-runtime-quiesce-v2","guest-preparation-v1","guest-preparation-v2","test-domain-lifecycle-v1","test-artifact-lifecycle-v2","cloud-managed-test-vm-v1","cutover-ready-v1","cutover-manifest-v2","cutover-preflight-v1","cloud-cutover-commit-v1","cloud-cutover-commit-envelope-v2","cloud-cutover-commit-journal-v2","cloud-cutover-commit-status-v1","cloud-failback-lifecycle-v1","dr-failback-commit-journal-v1","dr-failback-commit-journal-v2","dr-failback-commit-envelope-v1","dr-failback-commit-journal-v3","dr-failback-late-ack-reconcile-v1","dr-failback-rollback-fence-v1"%s]}\n' "${nutanix_feature}"
+    printf '],"supported_features":["async-run","status-projection","status-scope-v2","target-materialized-notify","target-materialized-idempotent","target-materialization-manifest-v2","target-resource-ownership-generation-v1","hardware-contract-projection","control-protocol-v2","control-protocol-v3","control-protocol-v4","dr-site-agent-rbd-transport-v1","dr-target-disaster-promote-v1","dr-source-independent-test-v1","dr-cloud-test-recovery-v1","dr-reverse-site-agent-rbd-transport-v1","dr-remote-source-failback-commit-v1","dr-scheduler-singleton-v1","dr-scheduler-self-owner-repair-v1","dr-scheduler-systemd-unit-v1","dr-sync-recover-v1","dr-local-reconcile-fence-v1","dr-checkpoint-producer-v1","dr-nbd-deterministic-drain-v1","dr-nbd-cleanup-recovery-v1","dr-plan-authority-snapshot-v1","dr-failover-authority-snapshot-v1","dr-completed-cycle-evidence-v2","dr-failover-abort-v1","dr-failover-cutover-reverse-baseline-v1","dr-transition-preflight-v1","dr-transition-preflight-v2","dr-source-migration-v1","dr-reverse-preflight-v2","dr-reverse-evidence-publication-v1","dr-reverse-rbd-snapshot-readonly-v1","dr-terminal-causality-v1","dr-requested-cycle-terminal-v1","dr-failback-resume-terminal-v1","dr-worker-journal-v1","dr-live-transfer-progress-v1","dr-runtime-reconciliation-v1","dr-release-tombstone-v1","plan-scoped-locks","cycle-scoped-lock","quiesce-before-test-failover","checkpoint-lease","file-checkpoint-invariance-v1","dr-file-planned-failover-qmp-quiesce-v1","dr-file-planned-failover-runtime-quiesce-v2","guest-preparation-v1","guest-preparation-v2","test-domain-lifecycle-v1","test-artifact-lifecycle-v2","cloud-managed-test-vm-v1","cutover-ready-v1","cutover-manifest-v2","cutover-preflight-v1","cloud-cutover-commit-v1","cloud-cutover-commit-envelope-v2","cloud-cutover-commit-journal-v2","cloud-cutover-commit-status-v1","cloud-failback-lifecycle-v1","dr-failback-commit-journal-v1","dr-failback-commit-journal-v2","dr-failback-commit-envelope-v1","dr-failback-commit-journal-v3","dr-failback-late-ack-reconcile-v1","dr-failback-rollback-fence-v1"%s]}\n' "${nutanix_feature}"
     return 0
   fi
 

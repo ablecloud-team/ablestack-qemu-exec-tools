@@ -13,6 +13,11 @@ on:
         required: false
         default: ''
         type: string
+      publish_release:
+        description: Publish the RPM artifact as a GitHub release
+        required: false
+        default: true
+        type: boolean
       draft:
         description: Create the GitHub Release as a draft
         required: false
@@ -24,7 +29,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-ftctl-rpm:
@@ -39,41 +44,6 @@ jobs:
       version: ${{ steps.metadata.outputs.version }}
       release: ${{ steps.metadata.outputs.release }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_ref }}
-          fetch-depth: 0
-
-      - id: metadata
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          ref_slug="${{ inputs.release_label }}"
-          if [ -z "$ref_slug" ]; then
-            ref_slug=$(printf '%s' "${{ inputs.source_ref }}" \
-              | tr '[:upper:]' '[:lower:]' \
-              | sed -E 's#[^a-z0-9._-]+#-#g; s#^-+##; s#-+$##')
-          fi
-
-          if [ -z "$ref_slug" ]; then
-            echo "::error::Unable to derive release label"
-            exit 1
-          fi
-
-          . ./VERSION
-          source_commit_sha="${GITHUB_SHA}"
-          release_tag="dev-branch-${ref_slug}-ftctl-latest"
-          release_name="FTCTL Branch Dev ${ref_slug} Latest"
-
-          {
-            echo "release_tag=$release_tag"
-            echo "release_name=$release_name"
-            echo "source_commit_sha=$source_commit_sha"
-            echo "version=$VERSION"
-            echo "release=$RELEASE"
-          } >> "$GITHUB_OUTPUT"
-
       - name: Install build deps
         shell: bash
         run: |
@@ -100,13 +70,52 @@ jobs:
           dnf clean all
           dnf -y --disablerepo="*" --enablerepo="rocky-vault-9.6-*" makecache
           dnf -y --disablerepo="*" --enablerepo="rocky-vault-9.6-*" install \
-            make rpm-build tar git jq dnf-plugins-core createrepo_c systemd-rpm-macros systemd
+            make rpm-build tar git jq dnf-plugins-core createrepo_c systemd-rpm-macros systemd procps-ng
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+
+      - id: metadata
+        shell: bash
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          RELEASE_LABEL: ${{ inputs.release_label }}
+        run: |
+          set -euo pipefail
+
+          source_label="$RELEASE_LABEL"
+          if [ -z "$source_label" ]; then
+            source_label="$SOURCE_REF"
+          fi
+          ref_slug=$(printf '%s' "$source_label" \
+            | tr '[:upper:]' '[:lower:]' \
+            | sed -E 's#[^a-z0-9._-]+#-#g; s#^-+##; s#-+$##')
+
+          if [ -z "$ref_slug" ]; then
+            echo "::error::Unable to derive release label"
+            exit 1
+          fi
+
+          . ./VERSION
+          source_commit_sha=$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse --verify HEAD)
+          release_tag="dev-branch-${ref_slug}-ftctl-latest"
+          release_name="FTCTL Branch Dev ${ref_slug} Latest"
+
+          {
+            echo "release_tag=$release_tag"
+            echo "release_name=$release_name"
+            echo "source_commit_sha=$source_commit_sha"
+            echo "version=$VERSION"
+            echo "release=$RELEASE"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build FTCTL RPM
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m unittest tests.ftctl_dr_export_ownership_test
+          python3 -m unittest tests.ftctl_dr_export_ownership_test tests.ftctl_dr_disk_shape_test
           python3 -m unittest tests.ftctl_dr_checkpoint_test tests.ftctl_dr_common_baseline_test tests.ftctl_dr_resume_state_test
           bash tests/ftctl_dr_ablestack_remote_rbd_smoke.sh
           bash tests/ftctl_dr_boot_hardware_smoke.sh
@@ -114,6 +123,9 @@ jobs:
           tests/ftctl_dr_release_tombstone_smoke.sh
           bash tests/ftctl_dr_status_terminal_fallback_smoke.sh
           bash tests/ftctl_dr_reprotect_authority_contract_smoke.sh
+          bash tests/ftctl_dr_write_authority_smoke.sh
+          python3 -m unittest tests.ftctl_dr_source_migration_test tests.ftctl_dr_rbd_snapshot_ownership_test
+          bash tests/ftctl_dr_migration_worker_smoke.sh
           bash tests/ftctl_dr_reprotect_terminal_smoke.sh
           bash tests/ftctl_dr_failover_final_checkpoint_smoke.sh
           bash tests/ftctl_dr_qcow2_cutover_quiesce_smoke.sh
@@ -155,7 +167,7 @@ jobs:
             cd "$verify_root"
             rpm2cpio "$GITHUB_WORKSPACE/$rpm_path" | cpio -idm --quiet
           )
-          for script in dr_export_ownership.py dr_ablestack.sh dr_runtime.sh dr_scheduler.sh qcow2_checkpoint.py qcow2_bitmap_baseline.py qcow2_bitmap_backup.py qcow2_bitmap_offline_backup.py qcow2_bitmap_commit.py; do
+          for script in dr_rbd_snapshot.py dr_user_snapshot.py dr_checkpoint.py dr_checkpoint_store.py dr_export_ownership.py dr_ablestack.sh dr_runtime.sh dr_scheduler.sh qcow2_checkpoint.py qcow2_bitmap_baseline.py qcow2_bitmap_backup.py qcow2_bitmap_offline_backup.py qcow2_bitmap_commit.py; do
             packaged="$verify_root/usr/local/lib/ablestack-qemu-exec-tools/ftctl/$script"
             source="lib/ftctl/$script"
             expected_interpreter='#!/usr/bin/bash'
@@ -191,6 +203,8 @@ jobs:
 
       - name: Create FTCTL RPM repo
         shell: bash
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
         run: |
           set -euo pipefail
           workdir="release/ftctl-rpm-rocky9.6"
@@ -207,7 +221,7 @@ jobs:
           cat > release/DEV-RELEASE.txt <<EOF
           Release tag: ${{ steps.metadata.outputs.release_tag }}
           Release name: ${{ steps.metadata.outputs.release_name }}
-          Source ref: ${{ inputs.source_ref }}
+          Source ref: $SOURCE_REF
           Source commit: ${{ steps.metadata.outputs.source_commit_sha }}
           Version: ${{ steps.metadata.outputs.version }}
           Release: ${{ steps.metadata.outputs.release }}
@@ -221,16 +235,38 @@ jobs:
           if-no-files-found: error
           path: release/**
 
-      - name: Publish FTCTL branch development release
-        uses: softprops/action-gh-release@v2
+  publish-ftctl-release:
+    if: inputs.publish_release
+    needs: build-ftctl-rpm
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    concurrency:
+      group: ftctl-branch-dev-publish-${{ needs.build-ftctl-rpm.outputs.release_tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
         with:
-          tag_name: ${{ steps.metadata.outputs.release_tag }}
-          target_commitish: ${{ steps.metadata.outputs.source_commit_sha }}
-          name: ${{ steps.metadata.outputs.release_name }}
-          draft: ${{ inputs.draft }}
-          prerelease: true
-          generate_release_notes: false
-          files: |
-            release/DEV-RELEASE.txt
-            release/SHA256SUMS
-            release/ftctl-rpm-rocky9.6/*
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ftctl-branch-rpm-${{ github.run_id }}
+          path: release
+      - name: Verify the RPM artifact
+        working-directory: release
+        env:
+          SOURCE_COMMIT: ${{ needs.build-ftctl-rpm.outputs.source_commit_sha }}
+        run: |
+          sha256sum --check SHA256SUMS
+          grep -Fx "Source commit: $SOURCE_COMMIT" DEV-RELEASE.txt
+      - name: Test release publishing
+        run: python3 -m unittest discover -s tests -p ftctl_branch_release_test.py
+      - name: Publish FTCTL branch development release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FTCTL_RELEASE_TAG: ${{ needs.build-ftctl-rpm.outputs.release_tag }}
+          FTCTL_RELEASE_NAME: ${{ needs.build-ftctl-rpm.outputs.release_name }}
+          FTCTL_SOURCE_COMMIT: ${{ needs.build-ftctl-rpm.outputs.source_commit_sha }}
+          FTCTL_RELEASE_DRAFT: ${{ inputs.draft }}
+        run: python3 .github/scripts/publish-ftctl-release.py
