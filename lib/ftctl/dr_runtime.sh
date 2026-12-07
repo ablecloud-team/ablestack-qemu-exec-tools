@@ -1288,22 +1288,6 @@ ftctl_dr_runtime_remote_source_transition() {
   ' "${profile_file}" >/dev/null 2>&1
 }
 
-ftctl_dr_runtime_remote_target_worker() {
-  local plan="$1" profile_file="$2"
-  ftctl_dr_runtime_remote_source_transition "$profile_file" || return 1
-  case "$(ftctl_dr_runtime_local_worker_role "$plan")" in
-    target) return 0 ;;
-    coordinator)
-      # A forward cross-Mold profile names the local target as coordinator,
-      # while the original site's source placement is resolved remotely.
-      jq -e '(.workers.source // "") == ""
-        and (.workers.target // "") != ""
-        and .workers.coordinator == .workers.target' "$profile_file" >/dev/null
-      ;;
-    *) return 1 ;;
-  esac
-}
-
 ftctl_dr_runtime_target_disaster_transition() {
   local profile_file="${1-}"
   [[ -n "${profile_file}" && -f "${profile_file}" ]] || return 1
@@ -8229,11 +8213,24 @@ ftctl_dr_runtime_ack_remote_source_failback_commit() {
   local plan="${1-}" run="${2-}" run_path="${3-}" status_path="${4-}" commit_path="${5-}"
   local session_id="${6-}" checkpoint_sequence="${7-}" authority_generation="${8-}"
   local baseline_generation="${9-}" evidence_run="${10-}" contract_version="${11-}"
-  local commit_attempt_id="${12-}" commit_envelope_sha256="${13-}" now profile_file
+  local commit_attempt_id="${12-}" commit_envelope_sha256="${13-}" now profile_file worker_role
   local session_path active_path boot_validation_state
 
   profile_file="$(ftctl_dr_runtime_profile_path "${plan}")"
-  ftctl_dr_runtime_remote_target_worker "${plan}" "${profile_file}" || return 1
+  ftctl_dr_runtime_remote_source_transition "${profile_file}" || return 1
+  worker_role="$(ftctl_dr_runtime_local_worker_role "${plan}")"
+  case "${worker_role}" in
+    target) ;;
+    coordinator)
+      # Only a verified failback commit can identify this coordinator as the
+      # target. Ordinary same-Mold coordinators may write forward checkpoints.
+      jq -e '(.workers.source // "") == ""
+        and (.workers.target // "") != ""
+        and .workers.coordinator == .workers.target' "${profile_file}" >/dev/null || return 1
+      ;;
+    *) return 1 ;;
+  esac
+  ftctl_dr_runtime_record_worker_role "${plan}" target || return 2
 
   now="$(ftctl_now_iso8601)"
   ftctl_state_write_kv_all "${commit_path}" \

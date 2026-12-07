@@ -570,6 +570,10 @@ ftctl_dr_runtime_ensure_plan_dirs "${commit_plan}"
 jq --arg plan "${commit_plan}" '.planUuid=$plan | del(.workers.source)' \
   "${plan_owner_profile}" > "${commit_plan_dir}/profile.json"
 ftctl_dr_runtime_record_worker_role "${commit_plan}" coordinator
+# The same forward profile alone must not suppress a live coordinator.
+printf 'scheduler_state=RUNNING\nscheduler_health=HEALTHY\n' > "${commit_plan_dir}/status.state"
+ftctl_dr_scheduler_reconcile_plan "${commit_plan}"
+[[ "$(ftctl_dr_runtime_state_get_from_path "${commit_plan_dir}/status.state" scheduler_health)" == "HEALTHY" ]]
 commit_run_path="$(ftctl_dr_runtime_run_path "${commit_plan}" "${commit_run}")"
 commit_status_path="$(ftctl_dr_runtime_status_path "${commit_plan}")"
 commit_journal_path="$(ftctl_dr_runtime_failback_commit_state_path "${commit_plan}" "${commit_run}")"
@@ -600,6 +604,7 @@ EOF
 ftctl_dr_runtime_reconcile_failback_commit "${commit_plan}" "${commit_run}" "${commit_session}"
 [[ "$(ftctl_state_read_kv "${commit_journal_path}" phase)" == "ACKNOWLEDGED" ]]
 [[ "$(ftctl_state_read_kv "${commit_journal_path}" scheduler_transition_scope)" == "REMOTE_SOURCE" ]]
+[[ "$(ftctl_dr_runtime_local_worker_role "${commit_plan}")" == "target" ]]
 [[ "$(ftctl_dr_runtime_state_get_from_path "${commit_run_path}" active_side)" == "SOURCE" ]]
 [[ "$(ftctl_dr_runtime_state_get_from_path "${commit_run_path}" scheduler_health)" == "SUPPRESSED" ]]
 [[ "$(ftctl_dr_runtime_state_get_from_path "${commit_run_path}" failback_phase)" == "PROTECTION_RESUMING" ]]

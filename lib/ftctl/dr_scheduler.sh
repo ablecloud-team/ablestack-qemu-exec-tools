@@ -401,7 +401,8 @@ ftctl_dr_scheduler_reconcile_plan() {
   profile_file="$(ftctl_dr_runtime_profile_path "${plan}")"
   status_path="$(ftctl_dr_runtime_status_path "${plan}")"
   [[ -f "${profile_file}" && -f "${status_path}" ]] || return 0
-  if ftctl_dr_runtime_remote_target_worker "${plan}" "${profile_file}"; then
+  if ftctl_dr_runtime_remote_source_transition "${profile_file}" \
+      && [[ "$(ftctl_dr_runtime_local_worker_role "${plan}")" == "target" ]]; then
     if [[ "$(ftctl_dr_scheduler_control_command "${plan}")" != "stop" ]]; then
       ftctl_dr_scheduler_control_set "${plan}" "stop" "remote-source-target-suppressed" "" "false" >/dev/null || true
     fi
