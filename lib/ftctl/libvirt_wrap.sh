@@ -115,7 +115,7 @@ ftctl_command_requires_lock() {
     reconcile)
       return 1
       ;;
-    status|check|health|events|protect-start|preflight-remote|promote-secondary|incident-observe)
+    status|check|health|events|protect-start|preflight-remote|promote-secondary|incident-observe|planned-change-capabilities)
       return 1
       ;;
     dr-*)
