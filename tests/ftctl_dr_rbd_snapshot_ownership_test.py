@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib" / "ftctl"))
-from dr_rbd_snapshot import RbdSnapshot, SnapshotOwnershipError, metadata_key, owner
+from dr_rbd_snapshot import RbdSnapshot, SnapshotBaselineUnavailable, SnapshotOwnershipError, metadata_key, owner
 from dr_user_snapshot import SnapshotDenied, classify
 
 
@@ -78,6 +78,30 @@ class SnapshotOwnershipTest(unittest.TestCase):
             self.store.prune(self.ceph.image, name, self.match)
         self.assertIn(name, self.ceph.snapshots)
         self.assertEqual({}, self.ceph.metadata)
+        self.assertEqual([], self.ceph.destructive)
+
+    def test_missing_legacy_or_recorded_baseline_requires_full_seed(self):
+        for name in ("missing-legacy", "missing-recorded"):
+            if name == "missing-recorded":
+                self.store.create(self.ceph.image, name, self.match)
+                del self.ceph.snapshots[name]
+            with self.assertRaisesRegex(SnapshotBaselineUnavailable, "BASELINE_MISSING"):
+                self.store.verify_baseline(self.ceph.image, name, self.match)
+
+    def test_cycle_preserves_previous_even_when_its_name_is_the_candidate(self):
+        self.store.create(self.ceph.image, "same", self.match)
+        self.assertEqual("alternate", self.store.create_cycle(
+            self.ceph.image, "same", self.match, "same", "alternate"))
+        self.assertEqual({"same", "alternate"}, self.ceph.snapshots.keys())
+        self.assertEqual([], self.ceph.destructive)
+
+    def test_cycle_does_not_take_ownership_of_an_unrecorded_colliding_name(self):
+        self.ceph("rbd", "snap", "create", "rbd/guest@occupied")
+        self.assertEqual("alternate", self.store.create_cycle(
+            self.ceph.image, "occupied", self.match, "previous", "alternate"))
+        self.assertNotIn(metadata_key("occupied"), self.ceph.metadata)
+        self.assertEqual("alternate", self.store.create_cycle(
+            self.ceph.image, "occupied", self.match, "previous", "alternate"))
         self.assertEqual([], self.ceph.destructive)
 
     def test_prunes_exact_record_and_preserves_ordinary_snapshot(self):

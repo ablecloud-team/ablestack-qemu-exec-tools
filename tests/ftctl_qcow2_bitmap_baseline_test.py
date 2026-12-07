@@ -94,6 +94,28 @@ class Qcow2BitmapBaselineTest(unittest.TestCase):
         self.assertEqual(image.name, pathlib.Path(clear_command[3]).name)
         self.assertEqual(args.bitmap, clear_command[4])
 
+    def test_fenced_full_seed_replaces_only_the_inconsistent_bitmap(self):
+        with tempfile.TemporaryDirectory() as temp:
+            image = pathlib.Path(temp) / "disk.qcow2"
+            image.touch()
+            args = Args()
+            args.path = str(image)
+            args.storage_root = temp
+            args.reset = True
+            args.replace_inconsistent = True
+            def info(flags):
+                return {"format": "qcow2", "format-specific": {"data": {"bitmaps": [{
+                    "name": args.bitmap, "granularity": args.granularity, "flags": flags
+                }, {"name": "other-bitmap", "flags": ["auto"]}]}}}
+            with mock.patch.object(MODULE, "writable_holders", return_value=[]), \
+                    mock.patch.object(MODULE, "image_info", side_effect=[info(["auto", "in-use"]), info(["auto"])]), \
+                    mock.patch.object(MODULE, "run_command") as command, \
+                    mock.patch.object(MODULE, "fsync_path"):
+                result = MODULE.ensure_baseline(args)
+        self.assertTrue(result["replacedInconsistent"])
+        self.assertEqual(["--remove", "--add"], [call.args[0][2] for call in command.call_args_list])
+        self.assertTrue(all(call.args[0][-1] == args.bitmap for call in command.call_args_list))
+
     def test_probe_only_checks_offline_ownership_without_requiring_bitmap(self):
         with tempfile.TemporaryDirectory() as temp:
             image = pathlib.Path(temp) / "disk.qcow2"

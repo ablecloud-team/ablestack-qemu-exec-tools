@@ -116,6 +116,13 @@ class Qcow2BitmapBackupTest(unittest.TestCase):
             MODULE.run_backup(args("incremental", ""), client)
         self.assertNotIn("blockdev-add", [command for command, _ in client.calls])
 
+    def test_full_seed_replaces_an_inconsistent_live_bitmap(self):
+        client = FakeClient({"name": "ftctl-dr-plan-sda", "inconsistent": True})
+        with tempfile.TemporaryDirectory() as directory:
+            MODULE.run_backup(args("full", str(pathlib.Path(directory) / "progress.json")), client)
+        commands = [entry[0] for entry in client.calls]
+        self.assertLess(commands.index("block-dirty-bitmap-remove"), commands.index("block-dirty-bitmap-add"))
+
     def test_incremental_without_bitmap_requires_full_reseed(self):
         client = FakeClient()
         with self.assertRaises(MODULE.BaselineUnavailable):

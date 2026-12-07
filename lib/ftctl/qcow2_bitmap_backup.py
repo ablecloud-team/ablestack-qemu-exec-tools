@@ -93,8 +93,13 @@ def bitmap_details(node, bitmap_name):
 
 def ensure_bitmap(client, node_name, node, bitmap_name, mode, granularity):
     bitmap = bitmap_details(node, bitmap_name)
-    if bitmap and (bitmap.get("busy") or bitmap.get("inconsistent")):
-        raise BackupError(f"dirty bitmap {bitmap_name} is busy or inconsistent")
+    if bitmap and bitmap.get("busy"):
+        raise BackupError(f"dirty bitmap {bitmap_name} is busy")
+    if bitmap and (bitmap.get("inconsistent") or bitmap.get("recording") is False):
+        if mode == "incremental":
+            raise BaselineUnavailable(f"dirty bitmap {bitmap_name} is inconsistent or disabled")
+        client.execute("block-dirty-bitmap-remove", {"node": node_name, "name": bitmap_name})
+        bitmap = None
     if not bitmap:
         if mode == "incremental":
             raise BaselineUnavailable(f"dirty bitmap {bitmap_name} is not available")
@@ -105,8 +110,6 @@ def ensure_bitmap(client, node_name, node, bitmap_name, mode, granularity):
             "persistent": True,
         })
         return 0
-    if bitmap.get("recording") is False:
-        client.execute("block-dirty-bitmap-enable", {"node": node_name, "name": bitmap_name})
     count = int(bitmap.get("count") or 0)
     if mode == "full":
         client.execute("block-dirty-bitmap-clear", {"node": node_name, "name": bitmap_name})

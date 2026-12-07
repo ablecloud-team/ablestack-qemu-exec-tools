@@ -170,6 +170,13 @@ def ensure_baseline(args):
         }
     record = bitmap_record(info, args.bitmap)
     created = False
+    replaced = False
+    if record is not None and getattr(args, "replace_inconsistent", False) and "in-use" in (record.get("flags") or []):
+        # The caller can authorize replacement only before copying an entire
+        # fenced forward DR baseline. qemu-img enforces the exclusive image lock.
+        run_command([args.qemu_img, "bitmap", "--remove", str(path), args.bitmap])
+        record = None
+        replaced = True
     if record is None:
         if args.check_only:
             validate_bitmap(info, args.bitmap, args.granularity)
@@ -195,6 +202,7 @@ def ensure_baseline(args):
         "bitmap": args.bitmap,
         "granularity": int(record["granularity"]),
         "created": created,
+        "replacedInconsistent": replaced,
     }
 
 
@@ -207,12 +215,16 @@ def parse_args(argv=None):
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--probe-only", action="store_true")
     parser.add_argument("--reset", action="store_true")
+    parser.add_argument("--replace-inconsistent", action="store_true")
     parser.add_argument("--qemu-img", default="qemu-img")
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.replace_inconsistent and (not args.reset or args.probe_only or args.check_only):
+        print("--replace-inconsistent requires an offline full reset", file=sys.stderr)
+        return 113
     if args.check_only and (args.probe_only or args.reset):
         print(json.dumps({"result": "error", "errorCode": "DR_QCOW2_BASELINE_ARGUMENT_INVALID",
                           "error": "--check-only cannot be combined with --probe-only or --reset"},

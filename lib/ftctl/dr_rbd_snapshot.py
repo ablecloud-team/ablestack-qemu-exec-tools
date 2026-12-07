@@ -15,6 +15,14 @@ class SnapshotOwnershipError(RuntimeError):
     pass
 
 
+class SnapshotOwnershipUnproven(SnapshotOwnershipError):
+    pass
+
+
+class SnapshotBaselineUnavailable(SnapshotOwnershipError):
+    pass
+
+
 def command(*args):
     result = subprocess.run(args, capture_output=True, text=True, check=False)
     if result.returncode:
@@ -67,12 +75,34 @@ class RbdSnapshot:
         try:
             stored = json.loads(self.command("rbd", "image-meta", "get", image, metadata_key(snapshot)))
         except (ValueError, RuntimeError) as exc:
-            raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_OWNERSHIP_UNPROVEN") from exc
+            raise SnapshotOwnershipUnproven("DR_RBD_SNAPSHOT_OWNERSHIP_UNPROVEN") from exc
         actual = self.identity(image, snapshot, found)
         if not isinstance(stored, dict) or any(stored.get(k) != v for fields in (actual, expected)
                                                for k, v in fields.items()):
-            raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_OWNERSHIP_UNPROVEN")
+            raise SnapshotOwnershipUnproven("DR_RBD_SNAPSHOT_OWNERSHIP_UNPROVEN")
         return stored
+
+    def verify_baseline(self, image, snapshot, expected):
+        found = self.find(image, snapshot)
+        if found is None:
+            raise SnapshotBaselineUnavailable("DR_RBD_SOURCE_BASELINE_MISSING")
+        if metadata_key(snapshot) in self.metadata(image):
+            try:
+                self.read(image, snapshot, expected, found)
+            except SnapshotOwnershipUnproven as exc:
+                raise SnapshotBaselineUnavailable("DR_RBD_SOURCE_BASELINE_CHANGED") from exc
+
+    def create_cycle(self, image, snapshot, expected, previous, alternate):
+        if snapshot != previous:
+            try:
+                self.create(image, snapshot, expected)
+                return snapshot
+            except SnapshotOwnershipUnproven:
+                pass
+        if alternate == previous or alternate == snapshot:
+            raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_NAME_OCCUPIED")
+        self.create(image, alternate, expected)
+        return alternate
 
     def record_created(self, image, snapshot, expected):
         found = self.find(image, snapshot)
@@ -111,7 +141,7 @@ class RbdSnapshot:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("create", "prune", "verify-if-recorded", "import-diff", "rollback"))
+    parser.add_argument("action", choices=("create", "create-cycle", "prune", "verify-if-recorded", "import-diff", "rollback"))
     parser.add_argument("image")
     parser.add_argument("snapshot")
     parser.add_argument("plan")
@@ -119,15 +149,21 @@ def main():
     parser.add_argument("role")
     parser.add_argument("checkpoint", nargs="?")
     parser.add_argument("generation", nargs="?", type=int)
+    parser.add_argument("--previous")
+    parser.add_argument("--alternate")
     args = parser.parse_args()
     snapshots = RbdSnapshot()
     match = {"version": 1, "planUuid": args.plan, "device": args.device, "role": args.role}
-    if args.action in ("create", "import-diff"):
+    if args.action in ("create", "create-cycle", "import-diff"):
         if not args.checkpoint or args.generation is None or args.generation < 0:
             raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_IDENTITY_UNAVAILABLE")
         match.update(checkpointRef=args.checkpoint, generation=args.generation)
         if args.action == "create":
             snapshots.create(args.image, args.snapshot, match)
+        elif args.action == "create-cycle":
+            if args.role != "source" or not args.previous or not args.alternate:
+                raise SnapshotOwnershipError("DR_RBD_SOURCE_CYCLE_IDENTITY_UNAVAILABLE")
+            print(snapshots.create_cycle(args.image, args.snapshot, match, args.previous, args.alternate))
         else:
             if snapshots.find(args.image, args.snapshot) is not None:
                 raise SnapshotOwnershipError("DR_RBD_SNAPSHOT_NAME_OCCUPIED")
@@ -136,11 +172,10 @@ def main():
                 return result.returncode
             snapshots.record_created(args.image, args.snapshot, match)
     elif args.action == "prune":
-        snapshots.prune(args.image, args.snapshot, match)
+        if snapshots.prune(args.image, args.snapshot, match):
+            print("pruned")
     elif args.action == "verify-if-recorded":
-        check_location(args.image, args.snapshot)
-        if metadata_key(args.snapshot) in snapshots.metadata(args.image):
-            snapshots.read(args.image, args.snapshot, match)
+        snapshots.verify_baseline(args.image, args.snapshot, match)
     else:
         snapshots.read(args.image, args.snapshot, match)
         if args.action == "rollback":
@@ -151,6 +186,9 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except SnapshotBaselineUnavailable as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(91)
     except (SnapshotOwnershipError, ValueError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(123)
