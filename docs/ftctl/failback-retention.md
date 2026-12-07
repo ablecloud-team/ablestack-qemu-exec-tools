@@ -7,3 +7,5 @@ Cloud sends a trusted request to failback-retention with the registered VM UUID,
 The local artifact is removed after standalone image validation, content comparison, checksumming, a durable manifest and confirmation by another FT host. Live and persistent definitions, snapshot documents, QMP disk graphs, backing files and open descriptors gate removal. Expiry uses both the age threshold and the minimum recent count and preserves paused or pinned sets. Restore creates an independent volume in an approved pool, using the existing FT copy contract.
 
 Legacy files that lack an authoritative journal remain outside automatic deletion. RBD snapshots and planned FT snapshots retain their respective lifecycle. The management workflow integrates #143.
+
+The host probes actual GFS2 mounts before policy activation. Cold failback checks the full QCOW2 allocation budget for the local staging directory, destination filesystems and standby scratch space before quiescing the guest. A completed retry seals the original generation's journal. QCOW2 NVRAM remains part of the archived set and is excluded from individual disk imports.

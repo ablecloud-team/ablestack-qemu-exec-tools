@@ -84,6 +84,32 @@ def records(root, vm_id):
     return [row for path in root.glob("*.json") if (row := trusted_request(path))["source_vm_uuid"] == vm_id]
 
 
+def check_capacity(workdir, plan, remote_free):
+    allocations = []
+    required = {}
+    for line in plan.splitlines():
+        _, source, fmt, _, _, size = line.split("|")
+        image = json.loads(command("qemu-img", "measure", "--output=json", "-O", "qcow2", "--size", size))
+        demand = image["fully-allocated"]
+        if type(demand) is not int or demand <= 0:
+            raise ReleaseError("cannot establish cold failback scratch requirements")
+        allocations.append((Path(source), fmt, demand))
+    if not allocations:
+        raise ReleaseError("empty cold failback storage plan")
+    if max(demand for _, _, demand in allocations) > int(remote_free):
+        raise ReleaseError("insufficient standby scratch space for cold failback")
+    volumes = [(Path(workdir), sum(demand for _, _, demand in allocations))]
+    volumes.extend((path.parent, demand) for path, fmt, demand in allocations
+                   if fmt == "qcow2" and not str(path).startswith("/dev/"))
+    for path, demand in volumes:
+        device = path.stat().st_dev
+        total, _ = required.get(device, (0, path))
+        required[device] = (total + demand, path)
+    for total, path in required.values():
+        if shutil.disk_usage(path).free < total:
+            raise ReleaseError(f"insufficient local scratch or replacement space for cold failback at {path}")
+
+
 def prepare(root, vm, suffix, generation, definition, plan):
     if not SUFFIX.fullmatch(suffix) or not generation.startswith("protect-" + vm + "-"):
         raise ReleaseError("invalid cold failback recovery generation")
@@ -111,11 +137,13 @@ def prepare(root, vm, suffix, generation, definition, plan):
     return operation
 
 
-def seal(root, operation):
+def seal(root, operation, generation=None):
     operation = uuid_of(operation)
     with ledger_lock(root):
         path = root / (operation + ".json")
         record = trusted_request(path)
+        if generation is not None and record["generation"] != generation:
+            raise ReleaseError("failback retention generation differs from the completed operation")
         if record["state"] != "pending":
             return
         record["completed_at"] = int(time.time())
@@ -315,7 +343,7 @@ def move(record, root, pool, peers):
         sync_path(archive)
     validate_manifest(final, record, check_contents=True)
     shared_receipt(final, peers)
-    record.update(state="archived", archive_pool=pool)
+    record.update(state="archived", archive_pool=pool, archive_directory=str(final))
     write_record(root / (record["operation_id"] + ".json"), record)
     # Retrying after a crash removes only members with the recorded identity.
     if present:
@@ -379,6 +407,10 @@ def run(root, vm, request):
     if not isinstance(peers, list) or len(peers) > 100:
         raise ReleaseError("invalid FT peer observations")
     peers = sorted({peer_uri(p) for p in peers})
+    if action == "probe":
+        archive = archive_root(request["archive_pool"])
+        disk = shutil.disk_usage(archive)
+        return {"result": "ok", "free_bytes": disk.free, "used_percent": disk.used * 100 // disk.total}
     if action in {"archive", "expire"} and not peers:
         raise ReleaseError("another registered FT host must confirm the shared storage")
     with ledger_lock(root):
@@ -392,8 +424,10 @@ def run(root, vm, request):
                       "archive_pool": r.get("archive_pool"),
                       "cleanup_pending": r["state"] == "archived" and not r.get("local_removed"),
                       "eligible": r["operation_id"] in expired and bool(r.get("local_removed")),
+                      "references": [d["path"] for d in r["disks"].values() if "path" in d],
+                      "archive_directory": r.get("archive_directory"),
                       "disks": [{"target": key, "size": value["size"]} for key, value in r["disks"].items()
-                                if value.get("format") == "qcow2"]} for r in rows if r["state"] != "expired"]
+                                if value.get("format") == "qcow2" and key != "nvram"]} for r in rows if r["state"] != "expired"]
             disk = shutil.disk_usage(root)
             return {"result": "ok", "copies": views, "local_used_percent": disk.used * 100 // disk.total}
         operation = uuid_of(request["id"])
@@ -413,6 +447,8 @@ def run(root, vm, request):
         elif action == "expire" and row["state"] == "expired":
             pass
         elif action == "restore" and row["state"] == "archived":
+            if request.get("disk_target") == "nvram":
+                raise ReleaseError("NVRAM is retained as metadata for the complete recovery set")
             archive = archive_root(row["archive_pool"])
             validate_manifest(archive / operation, row, check_contents=True)
             request.update(snapshot_id=operation)
@@ -426,13 +462,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
     parser.add_argument("vm")
-    parser.add_argument("action", choices=["prepare", "seal", "request"])
+    parser.add_argument("action", choices=["check-capacity", "prepare", "seal", "request"])
     parser.add_argument("values", nargs="+")
     args = parser.parse_args()
     try:
         if not VM.fullmatch(args.vm) or args.vm in {".", ".."}:
             raise ReleaseError("invalid FT guest name")
-        if args.action == "prepare":
+        if args.action == "check-capacity":
+            check_capacity(*args.values)
+        elif args.action == "prepare":
             print(prepare(args.root, args.vm, *args.values))
         elif args.action == "seal":
             seal(args.root, *args.values)

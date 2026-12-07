@@ -50,3 +50,29 @@ class FailbackRetentionTest(unittest.TestCase):
             with self.assertRaisesRegex(retention.ReleaseError, "another registered"):
                 retention.run(Path(d), "i-2-1-VM", {
                     "source_vm_uuid": "ac8a06c4-e87f-4e83-8d89-0e33709d6e0a", "action": "archive"})
+
+    def test_capacity_accounts_for_staging_and_replacement_on_same_device(self):
+        with TemporaryDirectory() as d:
+            path = Path(d)
+            plan = f"sda|{path}/root.qcow2|qcow2|p|q|1073741824\n" \
+                   f"sdb|{path}/data.qcow2|qcow2|p|q|1073741824"
+            with patch.object(retention, "command", return_value='{"fully-allocated": 100}'):
+                with self.assertRaisesRegex(retention.ReleaseError, "standby scratch"):
+                    retention.check_capacity(d, plan, "99")
+                with patch.object(retention.shutil, "disk_usage") as usage:
+                    usage.return_value.free = 399
+                    with self.assertRaisesRegex(retention.ReleaseError, "local scratch"):
+                        retention.check_capacity(d, plan, "100")
+                    usage.return_value.free = 400
+                    retention.check_capacity(d, plan, "100")
+
+    def test_probe_does_not_publish_a_copy(self):
+        with TemporaryDirectory() as d:
+            pool = "f83b5d34-b1fd-4ea0-8ae1-ff09f6c49b1a"
+            with patch.object(retention, "archive_root", return_value=Path(d)) as probe:
+                result = retention.run(Path(d), "i-2-1-VM", {
+                    "source_vm_uuid": "ac8a06c4-e87f-4e83-8d89-0e33709d6e0a",
+                    "action": "probe", "archive_pool": pool})
+            probe.assert_called_once_with(pool)
+            self.assertEqual(result["result"], "ok")
+            self.assertGreaterEqual(result["free_bytes"], 0)
