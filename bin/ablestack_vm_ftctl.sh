@@ -174,6 +174,7 @@ ftctl_load_libs() {
     xcolo_promotion.sh
     xcolo_incident.py
     xcolo_change.py
+    xcolo_snapshot.py
     xcolo_cold.py
     fencing.sh
     failover.sh
@@ -447,7 +448,7 @@ parse_args() {
         print_version
         exit "${EXIT_OK}"
         ;;
-      protect|protect-start|status|reconcile|incident-cold-boot|incident-observe|incident-reset-guest|incident-plan-begin|incident-plan-status|incident-plan-fence|incident-plan-abort|incident-plan-complete|promote-secondary|failover|failover-prepare|failback|failback-live|failback-sync|failback-finalize|failback-reprotect|unprotect|planned-standby-maintenance|planned-change-begin|planned-change-status|planned-change-standalone|planned-change-complete|planned-change-abort|fence-confirm|fence-clear|pause-protection|resume-protection|resume-standby-live|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
+      protect|protect-start|status|reconcile|incident-cold-boot|incident-observe|incident-reset-guest|incident-plan-begin|incident-plan-status|incident-plan-fence|incident-plan-abort|incident-plan-complete|promote-secondary|failover|failover-prepare|failback|failback-live|failback-sync|failback-finalize|failback-reprotect|unprotect|planned-standby-maintenance|planned-change-begin|planned-change-status|planned-change-standalone|planned-change-snapshot|planned-change-complete|planned-change-abort|fence-confirm|fence-clear|pause-protection|resume-protection|resume-standby-live|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
         [[ -z "${CLI_COMMAND}" ]] || {
           echo "ERROR: multiple commands specified" >&2
           exit "${EXIT_USAGE}"
@@ -1292,7 +1293,7 @@ dispatch() {
         python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_incident.py" remove-arm "${CLI_VM}"
       fi
       ;;
-    planned-change-begin|planned-change-status|planned-change-standalone|planned-change-complete|planned-change-abort)
+    planned-change-begin|planned-change-status|planned-change-standalone|planned-change-snapshot|planned-change-complete|planned-change-abort)
       require_vm
       ftctl_xcolo_promotion_trusted_request "${CLI_PROMOTION_REQUEST}" || exit "${EXIT_USAGE}"
       ftctl_profile_load_vm "${CLI_VM}" || exit "${EXIT_USAGE}"

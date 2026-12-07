@@ -11,6 +11,7 @@ import uuid
 
 from xcolo_incident import VM_NAME, read_record, request_identity, trusted_request, write_record
 from xcolo_live import load_receipt, source_disks, verify_roots
+from xcolo_snapshot import capture
 from xcolo_release import Disk, Domain, LiveDomain, ReleaseError, named_nodes, passive_peer, process_identity
 
 TERMINAL = {"completed", "aborted"}
@@ -83,7 +84,7 @@ def verify_pair(args, primary, peer, plan, generation):
     return [disk.target for disk in disks]
 
 
-def verify_standalone(args, primary, peer, plan):
+def standalone_writers(args, primary, peer, plan, *, idle=True):
     if args.transport != "standby_maintenance" or args.fencing not in {"", "clear"}:
         raise ReleaseError("planned standby maintenance is not confirmed")
     if peer.active():
@@ -91,7 +92,8 @@ def verify_standalone(args, primary, peer, plan):
     if (primary.uuid() != plan["vm_uuid"] or primary.qmp("query-status").get("status") != "running"
             or primary.qmp("query-colo-status").get("mode") != "none"):
         raise ReleaseError("standalone original execution is unconfirmed")
-    require_idle(primary)
+    if idle:
+        require_idle(primary)
     receipt = load_receipt(args, primary)
     if receipt["identity"] != plan["process"]:
         raise ReleaseError("the original process changed before the standby was detached")
@@ -114,7 +116,7 @@ def verify_standalone(args, primary, peer, plan):
     nodes = named_nodes(primary)
     if any(node.get("drv") in {"nbd", "quorum", "replication"} for node in nodes.values()):
         raise ReleaseError("a COLO disk or replica is still present")
-    actual = []
+    actual = {}
     for entry in primary.qmp("query-block"):
         disk = entry.get("inserted")
         if not disk or entry.get("removable"):
@@ -124,10 +126,18 @@ def verify_standalone(args, primary, peer, plan):
             continue
         if disk.get("node-name") not in graph.roots:
             raise ReleaseError("standalone writer is not a guest disk root")
-        actual.append(image_key(disk.get("drv"), filename))
-    if sorted(actual) != sorted((fmt, path) for path, fmt, _ in expected.values()):
+        identity = image_key(disk.get("drv"), filename)
+        size = disk.get("image", {}).get("virtual-size")
+        if identity in actual or disk.get("ro") or not isinstance(size, int) or size <= 0:
+            raise ReleaseError("standalone disk writer is ambiguous")
+        actual[identity] = (disk["node-name"], size)
+    if set(actual) != {(fmt, path) for path, fmt, _ in expected.values()} or len(actual) != len(expected):
         raise ReleaseError("standalone disks do not match the released definition")
-    return sorted(expected)
+    return {target: actual[(fmt, path)] for target, (path, fmt, _) in sorted(expected.items())}
+
+
+def verify_standalone(args, primary, peer, plan):
+    return list(standalone_writers(args, primary, peer, plan))
 
 
 def run(args, primary, peer):
@@ -163,7 +173,12 @@ def run(args, primary, peer):
         raise ReleaseError("FT change request has no verified preparation")
     elif args.action == "standalone":
         record.update(phase="standalone", disks=verify_standalone(args, primary, peer, record))
+    elif args.action == "snapshot":
+        record = capture(primary, record, args.plan, args.runtime.parents[2] / "planned-snapshots", request,
+                         lambda idle=True: standalone_writers(args, primary, peer, record, idle=idle))
     elif args.action == "complete":
+        if record.get("disk_snapshot", {}).get("state") == "pending":
+            raise ReleaseError("snapshot has unconfirmed work; retry the same snapshot request")
         generation = request["replacement_generation"]
         if record["phase"] != "standalone" or generation == plan["generation"]:
             raise ReleaseError("the request needs a verified standalone and replacement generation")
@@ -181,7 +196,7 @@ def run(args, primary, peer):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("begin", "status", "standalone", "complete", "abort"))
+    parser.add_argument("action", choices=("begin", "status", "standalone", "snapshot", "complete", "abort"))
     parser.add_argument("vm")
     parser.add_argument("peer_name")
     parser.add_argument("peer_uri")
@@ -202,7 +217,10 @@ def main():
             or "." in (args.vm, args.peer_name) or not args.peer_uri.startswith("qemu+ssh://")
             or not args.plan.parent.is_dir() or args.plan.parent.is_symlink() or args.plan.is_symlink()):
         raise ReleaseError("invalid Cloud FT runtime binding")
-    print(json.dumps(run(args, LiveDomain("qemu:///system", args.vm), Domain(args.peer_uri, args.peer_name))))
+    record = run(args, LiveDomain("qemu:///system", args.vm), Domain(args.peer_uri, args.peer_name))
+    if record.get("disk_snapshot", {}).get("state") == "pending":
+        record["disk_snapshot"] = {"state": "pending"}
+    print(json.dumps(record))
 
 
 if __name__ == "__main__":

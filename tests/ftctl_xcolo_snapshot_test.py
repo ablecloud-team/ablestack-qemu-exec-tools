@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib" / "ftctl"))
+import xcolo_snapshot as snapshot
+from xcolo_release import ReleaseError
+
+
+class SnapshotTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.ledger = self.root / "operation.json"
+        self.outputs = self.root / "artifacts"
+        self.plan = {"operation": "snapshot", "phase": "standalone", "process": {"pid": os.getpid()},
+                     "operation_id": "8bdf6363-3b4e-400e-b6bf-0487a5a14eba"}
+        self.domain = Mock()
+        self.writers = Mock(return_value={"sda": ("root", 4096), "sdb": ("data", 4096)})
+        self.running_jobs = {}
+        self.transactions = []
+        self.fail = False
+        self.domain.qmp.side_effect = self.qmp
+        mocks = patch.multiple(snapshot, named_nodes=Mock(return_value={}),
+                               process_identity=Mock(return_value=self.plan["process"]),
+                               command=Mock(side_effect=self.tool))
+        mocks.start()
+        self.addCleanup(mocks.stop)
+
+    def tool(self, _, command, *args, timeout=20):
+        if command == "create":
+            Path(args[-2]).write_bytes(b"test")
+        if command == "info":
+            return json.dumps({"format": "qcow2", "virtual-size": 4096})
+        return ""
+
+    def qmp(self, command, **args):
+        if command == "transaction":
+            self.transactions.append(args)
+            for action in args["actions"]:
+                job = action["data"]["job-id"]
+                self.running_jobs[job] = {"id": job, "status": "concluded"}
+            if self.fail:
+                self.running_jobs[job]["error"] = "storage failure"
+        if command == "query-jobs":
+            return list(self.running_jobs.values())
+        if command == "job-dismiss":
+            del self.running_jobs[args["id"]]
+        return {}
+
+    def take(self, **request):
+        result = snapshot.capture(self.domain, self.plan, self.ledger, self.outputs, request, self.writers)
+        return result["disk_snapshot"]
+
+    def test_one_transaction_backs_up_both_actual_writers(self):
+        result = self.take()
+        self.assertEqual({"sda", "sdb"}, set(result["images"]))
+        self.assertEqual(self.transactions[0]["properties"], {"completion-mode": "grouped"})
+        self.assertEqual([a["data"]["device"] for a in self.transactions[0]["actions"]], ["root", "data"])
+        self.assertEqual(self.take(), result)
+        self.assertEqual(len(self.transactions), 1)
+
+    def test_failure_keeps_all_disks_private_and_retries_after_cleanup(self):
+        self.fail = True
+        with self.assertRaisesRegex(ReleaseError, "could not complete all"):
+            self.take()
+        persisted = json.loads(self.ledger.read_text())["disk_snapshot"]
+        self.assertNotIn("images", persisted)
+        self.assertEqual("pending", persisted["state"])
+        self.fail = False
+        self.assertEqual({"sda", "sdb"}, set(self.take()["images"]))
+        self.assertEqual(len(self.transactions), 2)
+        self.assertEqual(self.running_jobs, {})
+
+    def test_selected_disk_must_be_an_actual_writer(self):
+        with self.assertRaisesRegex(ReleaseError, "target is absent"):
+            self.take(disk_targets=["sdc"])
+        self.assertFalse(self.ledger.exists())
+        self.assertEqual(self.transactions, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
