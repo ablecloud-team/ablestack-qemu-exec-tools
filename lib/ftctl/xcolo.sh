@@ -4349,9 +4349,9 @@ ftctl_xcolo_post_migrate_secondary_failure_detected() {
     *) return 1 ;;
   esac
 
-  if [[ -n "${secondary_migrate}" && -n "${secondary_status}" &&
-        "${query_state}" != *"secondary_query_failed"* &&
-        "${query_transient}" != "yes" ]]; then
+  # Live status proves that the peer is present even if query-migrate
+  # or the chardev probe has not returned a complete sample yet.
+  if [[ -n "${secondary_status}" || -n "${secondary_migrate}" ]]; then
     return 1
   fi
 
