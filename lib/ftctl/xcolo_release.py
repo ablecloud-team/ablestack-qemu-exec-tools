@@ -12,6 +12,12 @@ import sys
 import time
 
 
+def frontend_drive(value):
+    # The online cutback starts with the standalone parent. The block graph
+    # validators independently confirm that the guest now uses the COLO root.
+    return re.sub(r"^ftctl-primary-parent-([a-z][a-z0-9]+)$", r"ftctl-colo-\1", value)
+
+
 class ReleaseError(Exception):
     pass
 
@@ -53,6 +59,44 @@ class Domain:
         return BlockGraph(self.qmp("x-debug-query-block-graph"))
 
 
+class LiveDomain(Domain):
+    """Reuse one libvirt connection during time-sensitive guest transitions."""
+
+    def __init__(self, uri, name):
+        super().__init__(uri, name)
+        self.connection = None
+        try:
+            import libvirt
+            import libvirt_qemu
+        except ImportError:
+            self.libvirt = None
+        else:
+            self.libvirt = libvirt
+            self.libvirt_qemu = libvirt_qemu
+
+    def qmp(self, execute, **arguments):
+        if self.libvirt is None:
+            return super().qmp(execute, **arguments)
+        try:
+            if self.connection is None:
+                self.connection = self.libvirt.open(self.uri)
+            domain = self.connection.lookupByName(self.name)
+            request = json.dumps({"execute": execute, "arguments": arguments})
+            response = json.loads(self.libvirt_qemu.qemuMonitorCommand(domain, request, 0))
+        except self.libvirt.libvirtError as error:
+            raise ReleaseError(f"{execute}: {error}") from error
+        if "error" in response:
+            raise ReleaseError(f"{execute}: {response['error'].get('desc', 'QMP failed')}")
+        return response["return"]
+
+
+def process_identity(domain):
+    pid = int(Path(f"/run/libvirt/qemu/{domain.name}.pid").read_text().strip())
+    start = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    return {"uuid": domain.uuid(), "pid": pid, "start": start,
+            "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
+
+
 class BlockGraph:
     def __init__(self, response):
         ids = {node["id"]: node["name"] for node in response["nodes"]}
@@ -67,12 +111,12 @@ class BlockGraph:
         return {(parent, name) for parent, name, child in self.links if child == node}
 
 
-def wait_for(probe, description, timeout):
+def wait_for(probe, description, timeout, interval=1):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if probe():
             return
-        time.sleep(1)
+        time.sleep(interval)
     raise ReleaseError(description)
 
 
@@ -81,11 +125,12 @@ def named_nodes(domain):
             if "node-name" in node}
 
 
-def active_colo_primary(domain):
+def active_colo_primary(domain, allow_initial=False):
     status = domain.qmp("query-colo-status")
     if status.get("mode") == "primary":
         return True
-    if status.get("mode") == "none" and status.get("last-mode") == "primary":
+    previous = {"primary", "none"} if allow_initial else {"primary"}
+    if status.get("mode") == "none" and status.get("last-mode") in previous:
         return False
     raise ReleaseError("primary COLO authority is unconfirmed")
 
@@ -262,7 +307,7 @@ def interrupt_release(signum, _frame):
 
 
 
-def release(primary, peer, peer_uuid, disks, timeout):
+def release(primary, peer, peer_uuid, disks, timeout, allow_initial=False):
     if primary.uri != "qemu:///system":
         raise ReleaseError("primary release requires the local libvirt connection")
     expected_uuids = {primary.uuid(), peer_uuid}
@@ -287,11 +332,14 @@ def release(primary, peer, peer_uuid, disks, timeout):
         raise ReleaseError("release disk plan does not cover all live writable disks")
     wait_for(lambda: primary_checkpoint_complete(primary), "primary COLO checkpoint is still active", 10)
     passive_peer(peer, expected_uuids, disks)
-    if active_colo_primary(primary):
+    if active_colo_primary(primary, allow_initial):
         primary.qmp("x-colo-lost-heartbeat")
-        wait_for(lambda: not active_colo_primary(primary) and primary_checkpoint_complete(primary),
+        wait_for(lambda: not active_colo_primary(primary, allow_initial) and primary_checkpoint_complete(primary),
                  "primary COLO exit is pending", 20)
     passive_peer(peer, expected_uuids, disks)
+    # Switch the primary NIC back to its regular path before retiring the peer or
+    # waiting for disk commits. A compare filter must not wait on an offline peer.
+    retire_network(primary)
 
     if any(disk.base not in graph.roots for disk in disks):
         pid = int(Path(f"/run/libvirt/qemu/{primary.name}.pid").read_text().strip())
@@ -318,7 +366,6 @@ def release(primary, peer, peer_uuid, disks, timeout):
         peer.virsh("destroy", peer.name)
     if peer.active():
         raise ReleaseError("passive peer retirement could not be confirmed")
-    retire_network(primary)
 
     for disk in disks:
         disk.remove_files()
@@ -335,6 +382,7 @@ def main():
     parser.add_argument("timeout", type=int)
     parser.add_argument("nbd_prefix")
     parser.add_argument("volumes", nargs="+")
+    parser.add_argument("--cutback-receipt", type=Path)
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", args.primary) or args.primary in {".", ".."}:
         raise ReleaseError("invalid FT VM name")
@@ -352,8 +400,14 @@ def main():
     disks = [Disk(directory, record, args.nbd_prefix) for record in args.volumes]
     if len(disks) != len({disk.target for disk in disks}):
         raise ReleaseError("duplicate FT disk targets")
-    release(Domain("qemu:///system", args.primary), Domain(args.peer_uri, args.peer),
-            args.peer_uuid, disks, args.timeout)
+    primary = Domain("qemu:///system", args.primary)
+    allow_initial = False
+    if args.cutback_receipt:
+        receipt = json.loads(args.cutback_receipt.read_text())
+        if receipt.get("live_cutback") is not True or receipt["identity"] != process_identity(primary):
+            raise ReleaseError("fresh primary process identity is unconfirmed")
+        allow_initial = True
+    release(primary, Domain(args.peer_uri, args.peer), args.peer_uuid, disks, args.timeout, allow_initial)
 
 
 if __name__ == "__main__":

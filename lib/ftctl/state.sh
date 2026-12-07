@@ -369,10 +369,13 @@ ftctl_state_release_remote_nbd_exports() {
 
 ftctl_state_remove_runtime_files() {
   local vm="${1-}"
+  local retain_profile="${2-0}"
   local key
   key="$(ftctl_state_vm_key "${vm}")"
 
-  rm -f "$(ftctl_profile_path "${vm}")" 2>/dev/null || true
+  if [[ "${retain_profile}" != "1" ]]; then
+    rm -f "$(ftctl_profile_path "${vm}")" 2>/dev/null || true
+  fi
   rm -f "${FTCTL_STATE_DIR}/${key}.state" \
     "${FTCTL_STATE_DIR}/${key}.state.check.json" \
     "${FTCTL_STATE_DIR}/${key}.state.blockcopy" \
@@ -475,7 +478,8 @@ ftctl_state_cloud_ft_unprotect_blocker() (
 ftctl_state_release_cloud_ft_runtime() {
   local vm="$1" secondary secondary_xml secondary_uuid disk_plan dir target entry path format
   local remote_host="" remote_user="" remote_script out="" err="" rc=0
-  local -a records volumes=() peer_files=()
+  local receipt
+  local -a records volumes=() peer_files=() cutback=()
 
   secondary="$(ftctl_profile_secondary_vm_name_resolved "${vm}")"
   [[ "${secondary}" == "$(ftctl_state_get "${vm}" secondary_vm_name)" ]] || return 1
@@ -499,9 +503,13 @@ print(root.findtext("uuid") or "")' "${secondary_xml}" "${secondary}")" || retur
   done
 
   ftctl_blockcopy_remote_target_host_user remote_host remote_user || return 1
+  receipt="$(ftctl_state_cloud_ft_released_definition "${vm}")"
+  if [[ -s "${receipt}" ]] && jq -e '.live_cutback == true' "${receipt}" >/dev/null; then
+    cutback=(--cutback-receipt "${receipt}")
+  fi
   python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_release.py" "${vm}" "${FTCTL_PROFILE_SECONDARY_URI}" \
     "${secondary}" "${secondary_uuid}" "${dir}" "${FTCTL_UNPROTECT_RELEASE_TIMEOUT_SEC:-180}" \
-    "${FTCTL_PROFILE_XCOLO_NBD_NODE:-nbd0}" "${volumes[@]}" >/dev/null || return 1
+    "${FTCTL_PROFILE_XCOLO_NBD_NODE:-nbd0}" "${volumes[@]}" "${cutback[@]}" >/dev/null || return 1
   ftctl_xcolo_unmap_secondary_runtime_rbd "${vm}" || return 1
 
   # The peer domain has exited and these names belong to its verified generation.
@@ -554,6 +562,7 @@ ftctl_state_unprotect_vm() {
   local vm="${1-}"
   local json="${2-0}"
   local force_cleanup="${3-0}"
+  local retain_profile="${4-0}"
   local canceled unmapped remote_nbd_required remote_nbd_released result warnings rc forced_json warnings_json
   local blocker="" release_error="" runtime_release_confirmed="false" receipt
 
@@ -644,7 +653,7 @@ ftctl_state_unprotect_vm() {
     ftctl_state_write_cloud_ft_release_receipt "${vm}" "${receipt}" \
       "${remote_nbd_required}" "${remote_nbd_released}" || return 1
   fi
-  ftctl_state_remove_runtime_files "${vm}"
+  ftctl_state_remove_runtime_files "${vm}" "${retain_profile}"
   result="ok"
   [[ -n "${warnings}" ]] && result="warn"
   [[ "${force_cleanup}" == "1" ]] && forced_json="true" || forced_json="false"
@@ -666,6 +675,27 @@ ftctl_state_unprotect_vm() {
   else
     printf '%s: protection runtime removed\n' "${vm}"
   fi
+}
+
+# Retire the passive replica and pivot the primary back to its ordinary disks
+# without removing the profile required to re-protect it after host maintenance.
+ftctl_state_planned_standby_maintenance() {
+  local vm="${1-}"
+  local result
+
+  if [[ "${FTCTL_PROFILE_MODE:-}" != "ft" || "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" != "cloud-managed" ]]; then
+    printf '%s\n' 'ERROR: planned standby maintenance requires Cloud-managed FT' >&2
+    return 2
+  fi
+  if [[ "$(ftctl_state_get "${vm}" transport_state 2>/dev/null)" != "standby_maintenance" ]]; then
+    if ! result="$(ftctl_state_unprotect_vm "${vm}" 1 0 1)"; then
+      printf '%s\n' "${result}"
+      return 1
+    fi
+    jq -e '.runtime_release_confirmed == true' <<< "${result}" >/dev/null || return 1
+    ftctl_state_set "${vm}" "protection_state=degraded" "transport_state=standby_maintenance" "admin_state=paused"
+  fi
+  printf '{"command":"planned-standby-maintenance","result":"ok","runtime_release_confirmed":true}\n'
 }
 
 ftctl_state_get_elapsed_key_sec() {

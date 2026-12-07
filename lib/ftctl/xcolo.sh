@@ -3639,11 +3639,13 @@ ftctl_xcolo_verify_live_runtime_topology_pair() {
   primary_pci="$(cat "${primary_pci_file}" 2>/dev/null || true)"
   secondary_pci="$(cat "${secondary_pci_file}" 2>/dev/null || true)"
 
-  payload="$(PHASE="${phase}" PRIMARY_ARGV="${primary_argv}" SECONDARY_ARGV="${secondary_argv}" PRIMARY_PCI="${primary_pci}" SECONDARY_PCI="${secondary_pci}" python3 - <<'PY'
+  payload="$(PHASE="${phase}" PRIMARY_ARGV="${primary_argv}" SECONDARY_ARGV="${secondary_argv}" PRIMARY_PCI="${primary_pci}" SECONDARY_PCI="${secondary_pci}" PYTHONPATH="${FTCTL_LIB_BASE}/ftctl${PYTHONPATH:+:${PYTHONPATH}}" python3 - <<'PY'
 import hashlib
 import json
 import os
 import re
+
+from xcolo_release import frontend_drive
 
 phase = os.environ.get("PHASE", "")
 primary_argv = os.environ.get("PRIMARY_ARGV", "")
@@ -3661,6 +3663,8 @@ def normalize_device_arg(value):
     if value.startswith("{"):
         try:
             data = json.loads(value)
+            if isinstance(data.get("drive"), str):
+                data["drive"] = frontend_drive(data["drive"])
             return json.dumps(data, sort_keys=True, separators=(",", ":"))
         except Exception:
             return value
@@ -3674,7 +3678,7 @@ def normalize_device_arg(value):
             opts.append([item, ""])
             continue
         key, val = item.split("=", 1)
-        opts.append([key, val])
+        opts.append([key, frontend_drive(val) if key == "drive" else val])
     return json.dumps([driver, sorted(opts)], sort_keys=True, separators=(",", ":"))
 
 def guest_devices(raw):
@@ -3981,6 +3985,7 @@ ftctl_xcolo_validate_pre_migrate_contract() {
   local phase="${4:-pre_migrate_contract}"
   local primary_argv="" secondary_argv="" payload="" rc=0
   local contract_state="" contract_reason="" contract_error=""
+  local live_primary_network=no
   local primary_block="" primary_block_reason="" secondary_block="" secondary_block_reason=""
 
   [[ -n "${vm}" && -n "${secondary_vm}" ]] || return 1
@@ -3989,6 +3994,13 @@ ftctl_xcolo_validate_pre_migrate_contract() {
     return 0
   fi
 
+  if ftctl_xcolo_using_live_reprotection "${vm}"; then
+    # A cutback receiver starts standalone. Verify the live QMP network
+    # graph instead of expecting its filters in the immutable launch argv.
+    ftctl_xcolo_require_primary_filter_qom_ready "${vm}" "${phase}" off &&
+      ftctl_xcolo_validate_primary_channel_paths "${vm}" || return 1
+    live_primary_network=yes
+  fi
   ftctl_xcolo_capture_qemu_proc_args_pair "${vm}" "${secondary_vm}" "${phase}" primary_argv secondary_argv || true
   ftctl_xcolo_collect_primary_block_graph_state "${vm}" "${disk_plan}" || true
   ftctl_xcolo_collect_secondary_block_graph_state "${vm}" "${secondary_vm}" "${disk_plan}" || true
@@ -3998,14 +4010,17 @@ ftctl_xcolo_validate_pre_migrate_contract() {
   secondary_block="$(ftctl_state_get "${vm}" "xcolo_secondary_block_graph_ready" 2>/dev/null || true)"
   secondary_block_reason="$(ftctl_state_get "${vm}" "xcolo_secondary_block_graph_reason" 2>/dev/null || true)"
 
-  payload="$(PRIMARY_ARGV="${primary_argv}" SECONDARY_ARGV="${secondary_argv}" PRIMARY_BLOCK="${primary_block}" SECONDARY_BLOCK="${secondary_block}" PRIMARY_BLOCK_REASON="${primary_block_reason}" SECONDARY_BLOCK_REASON="${secondary_block_reason}" python3 - <<'PY'
+  payload="$(LIVE_PRIMARY_NETWORK="${live_primary_network}" PRIMARY_ARGV="${primary_argv}" SECONDARY_ARGV="${secondary_argv}" PRIMARY_BLOCK="${primary_block}" SECONDARY_BLOCK="${secondary_block}" PRIMARY_BLOCK_REASON="${primary_block_reason}" SECONDARY_BLOCK_REASON="${secondary_block_reason}" PYTHONPATH="${FTCTL_LIB_BASE}/ftctl${PYTHONPATH:+:${PYTHONPATH}}" python3 - <<'PY'
 import hashlib
 import json
 import os
 import re
 
+from xcolo_release import frontend_drive
+
 primary_argv = os.environ.get("PRIMARY_ARGV", "")
 secondary_argv = os.environ.get("SECONDARY_ARGV", "")
+live_primary_network = os.environ.get("LIVE_PRIMARY_NETWORK") == "yes"
 primary_block = os.environ.get("PRIMARY_BLOCK", "")
 secondary_block = os.environ.get("SECONDARY_BLOCK", "")
 primary_block_reason = os.environ.get("PRIMARY_BLOCK_REASON", "")
@@ -4022,7 +4037,10 @@ def normalize_value(value):
     value = value.strip()
     if value.startswith("{"):
         try:
-            return json.loads(value)
+            parsed = json.loads(value)
+            if isinstance(parsed, dict) and isinstance(parsed.get("drive"), str):
+                parsed["drive"] = frontend_drive(parsed["drive"])
+            return parsed
         except Exception:
             return value
     parts = value.split(",")
@@ -4035,7 +4053,7 @@ def normalize_value(value):
             continue
         if "=" in item:
             key, val = item.split("=", 1)
-            opts[key] = val
+            opts[key] = frontend_drive(val) if key == "drive" else val
         else:
             flags.append(item)
     return {"driver": parts[0], "opts": opts, "flags": sorted(flags)}
@@ -4127,11 +4145,12 @@ primary_forbidden_objects = {"f1", "f2", "rew0"}
 secondary_forbidden_objects = {"m0", "redire0", "redire1", "comp0"}
 
 role_reasons = []
-for item in sorted(primary_required_chardevs - set(p_chardevs)):
-    role_reasons.append(f"primary_chardev_{item}:missing")
-for oid, qtype in primary_required_objects.items():
-    if p_objects.get(oid) != qtype:
-        role_reasons.append(f"primary_object_{oid}:{p_objects.get(oid, 'missing')}")
+if not live_primary_network:
+    for item in sorted(primary_required_chardevs - set(p_chardevs)):
+        role_reasons.append(f"primary_chardev_{item}:missing")
+    for oid, qtype in primary_required_objects.items():
+        if p_objects.get(oid) != qtype:
+            role_reasons.append(f"primary_object_{oid}:{p_objects.get(oid, 'missing')}")
 for item in sorted(primary_forbidden_objects & set(p_objects)):
     role_reasons.append(f"primary_forbidden_object_{item}:present")
 for item in sorted(secondary_required_chardevs - set(s_chardevs)):
@@ -5311,7 +5330,9 @@ ftctl_xcolo_gate_before_guest_traffic() {
 
   primary_running="$(ftctl_state_get "${vm}" "xcolo_pre_guest_traffic_contract_primary_running" 2>/dev/null || true)"
   primary_status="$(ftctl_state_get "${vm}" "xcolo_pre_guest_traffic_contract_primary_status" 2>/dev/null || true)"
-  if [[ "${primary_running}" == "true" ]]; then
+  if [[ "${primary_running}" == "true" ]] &&
+     ! { ftctl_xcolo_using_live_reprotection "${vm}" &&
+         ftctl_xcolo_require_primary_filter_qom_ready "${vm}" "before_live_filter_enable" "off"; }; then
     ftctl_state_set "${vm}" \
       "xcolo_pre_guest_traffic_gate=failed" \
       "xcolo_pre_guest_traffic_gate_reason=primary_running_before_contract" \
@@ -5577,6 +5598,14 @@ ftctl_xcolo_collect_primary_filter_cmdline_state() {
   local mirror_port compare_port compare_local_port compare_out_port mirror_wait compare_wait
   local -a reasons=()
 
+  # Native process arguments do not change when FT filters are attached over QMP.
+  if ftctl_xcolo_using_live_reprotection "${vm}"; then
+    ftctl_state_set "${vm}" \
+      "xcolo_primary_filter_cmdline_ready=not_applicable" \
+      "xcolo_primary_filter_cmdline_reason=runtime_qmp_filters"
+    return 0
+  fi
+
   out=""
   err=""
   rc=0
@@ -5664,7 +5693,7 @@ ftctl_xcolo_require_primary_filter_cmdline_ready() {
   local reason_text
 
   if ftctl_xcolo_using_live_reprotection "${vm}"; then
-    ftctl_xcolo_require_primary_filter_qom_ready "${vm}" "${phase}" "on"
+    ftctl_xcolo_require_primary_filter_qom_ready "${vm}" "${phase}" "${3:-on}"
     return $?
   fi
 
@@ -5756,11 +5785,12 @@ ftctl_xcolo_require_topology_audit_ready() {
   local vm="${1-}"
   local secondary_vm="${2:-$vm}"
   local phase="${3:-pre_migrate}"
+  local filter_status="${4:-on}"
   local primary_qom primary_cmd="not_applicable" primary_check="cmdline" primary_ready=no
   local secondary_cmd secondary_ready=no audit=failed reason reason_text
   local -a reasons=()
 
-  ftctl_xcolo_collect_primary_filter_qom_state "${vm}" "on" || true
+  ftctl_xcolo_collect_primary_filter_qom_state "${vm}" "${filter_status}" || true
   primary_qom="$(ftctl_state_get "${vm}" "xcolo_primary_filter_qom_ready" 2>/dev/null || true)"
   if [[ "${primary_qom}" != "yes" ]]; then
     reason="$(ftctl_state_get "${vm}" "xcolo_primary_filter_qom_reason" 2>/dev/null || true)"
@@ -6126,7 +6156,7 @@ ftctl_xcolo_validate_pair_runtime() {
   local primary_migrate_error_desc="" secondary_migrate_error_desc=""
   local primary_migrate_ok="no"
   local primary_qga="" secondary_qga="" qga_policy health_reason="" health_rc=0
-  local primary_xml="missing" secondary_xml="missing"
+  local primary_xml="missing" secondary_xml="missing" primary_runtime_ready="no" live_reprotect="no"
   local channel_mirror="" channel_compare="" channel_compare_local="" channel_compare_out=""
   local primary_filter_qom="unknown" primary_filter_qom_reason=""
   local primary_filter_cmdline="unknown" primary_filter_cmdline_reason=""
@@ -6145,7 +6175,12 @@ ftctl_xcolo_validate_pair_runtime() {
   qga_policy="${FTCTL_PROFILE_QGA_POLICY:-optional}"
   disk_plan="$(ftctl_state_get "${vm}" "xcolo_disk_plan" 2>/dev/null || true)"
 
+  if ftctl_xcolo_using_live_reprotection "${vm}"; then
+    live_reprotect=yes
+  fi
+
   for ((i=0; i<timeout; i++)); do
+    primary_runtime_ready=no
     reason=""
     primary_running=""
     secondary_running=""
@@ -6202,9 +6237,11 @@ ftctl_xcolo_validate_pair_runtime() {
       ftctl_xcolo_query_guest_ping "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" secondary_qga || true
     fi
 
-    if ftctl_xcolo_domain_xml_has_runtime_markers "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" primary ||
-        ftctl_xcolo_domain_xml_has_primary_chardev_markers "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}"; then
+    if [[ "${live_reprotect}" != "yes" ]] &&
+        { ftctl_xcolo_domain_xml_has_runtime_markers "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" primary ||
+          ftctl_xcolo_domain_xml_has_primary_chardev_markers "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}"; }; then
       primary_xml="ok"
+      primary_runtime_ready=yes
     fi
     if ftctl_xcolo_domain_xml_has_runtime_markers "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" secondary; then
       secondary_xml="ok"
@@ -6217,6 +6254,10 @@ ftctl_xcolo_validate_pair_runtime() {
     ftctl_xcolo_collect_primary_filter_qom_state "${vm}" || true
     primary_filter_qom="$(ftctl_state_get "${vm}" "xcolo_primary_filter_qom_ready" 2>/dev/null || true)"
     primary_filter_qom_reason="$(ftctl_state_get "${vm}" "xcolo_primary_filter_qom_reason" 2>/dev/null || true)"
+    if [[ "${live_reprotect}" == "yes" && "${primary_filter_qom}" == "yes" ]]; then
+      # The topology gate below also requires the four live channels and the replica block graph.
+      primary_runtime_ready=yes
+    fi
     ftctl_xcolo_collect_primary_filter_cmdline_state "${vm}" || true
     primary_filter_cmdline="$(ftctl_state_get "${vm}" "xcolo_primary_filter_cmdline_ready" 2>/dev/null || true)"
     primary_filter_cmdline_reason="$(ftctl_state_get "${vm}" "xcolo_primary_filter_cmdline_reason" 2>/dev/null || true)"
@@ -6285,7 +6326,7 @@ ftctl_xcolo_validate_pair_runtime() {
       ftctl_xcolo_capture_socket_snapshot "${vm}" "failure" || true
       reason="secondary_migrate_failed"
       break
-    elif [[ "${primary_xml}" == "ok" &&
+    elif [[ "${primary_runtime_ready}" == "yes" &&
             "${secondary_xml}" == "ok" &&
             "${primary_running}" == "true" &&
             "${secondary_running}" == "true" &&
@@ -6387,7 +6428,7 @@ ftctl_xcolo_validate_pair_runtime() {
   done
 
   if [[ -z "${reason}" ]]; then
-    if [[ "${primary_xml}" == "ok" &&
+    if [[ "${primary_runtime_ready}" == "yes" &&
           "${secondary_xml}" == "ok" &&
           "${primary_migrate_ok}" == "yes" &&
           "${secondary_migrate}" == "colo" ]]; then
@@ -6500,7 +6541,7 @@ ftctl_xcolo_validate_pair_runtime() {
   fi
 
   if [[ -z "${reason}" ]]; then
-    if [[ "${primary_xml}" == "ok" &&
+    if [[ "${primary_runtime_ready}" == "yes" &&
           "${secondary_xml}" == "ok" &&
           "${primary_migrate_ok}" == "yes" &&
           "${secondary_migrate}" == "colo" ]]; then
@@ -6553,8 +6594,12 @@ ftctl_xcolo_validate_pair_runtime() {
       reason="primary_not_running"
     elif [[ "${secondary_running}" != "true" ]]; then
       reason="secondary_not_running"
-    elif [[ "${primary_xml}" != "ok" ]]; then
-      reason="primary_runtime_xml_missing_colo_markers"
+    elif [[ "${primary_runtime_ready}" != "yes" ]]; then
+      if [[ "${live_reprotect}" == "yes" ]]; then
+        reason="primary_colo_filter_qom_incomplete"
+      else
+        reason="primary_runtime_xml_missing_colo_markers"
+      fi
     elif [[ "${secondary_xml}" != "ok" ]]; then
       reason="secondary_runtime_xml_missing_colo_markers"
     elif [[ "${primary_migrate_ok}" != "yes" ]]; then
@@ -10181,7 +10226,8 @@ ftctl_xcolo_attach_primary_block_graph_with_remote() {
 
 ftctl_xcolo_primary_net_filters_qmp_rebuild() {
   local vm="${1-}"
-  local source="${2:-runtime_repair}"
+  local source="${2:-runtime_repair}" status="${3:-on}" activated=true
+  [[ "${status}" == "on" ]] || activated=false
   local netdev_id mirror_port compare_port compare_local_port compare_out_port
   local vnet_hdr_qmp
 
@@ -10236,20 +10282,20 @@ ftctl_xcolo_primary_net_filters_qmp_rebuild() {
     "colo" "primary.chardev_add.compare_out_client" || return 1
 
   ftctl_xcolo_qmp_require_ok_or_exists "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" \
-    "{\"execute\":\"object-add\",\"arguments\":{\"qom-type\":\"filter-mirror\",\"id\":\"m0\",\"netdev\":\"${netdev_id}\",\"queue\":\"tx\",\"outdev\":\"mirror0\",\"insert\":\"behind\",\"position\":\"tail\"${vnet_hdr_qmp}}}" \
+    "{\"execute\":\"object-add\",\"arguments\":{\"qom-type\":\"filter-mirror\",\"status\":\"${status}\",\"id\":\"m0\",\"netdev\":\"${netdev_id}\",\"queue\":\"tx\",\"outdev\":\"mirror0\",\"insert\":\"behind\",\"position\":\"tail\"${vnet_hdr_qmp}}}" \
     "colo" "primary.object_add_filter_mirror" || return 1
   ftctl_xcolo_qmp_require_ok_or_exists "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" \
-    "{\"execute\":\"object-add\",\"arguments\":{\"qom-type\":\"filter-redirector\",\"id\":\"redire0\",\"netdev\":\"${netdev_id}\",\"queue\":\"rx\",\"indev\":\"compare_out\",\"insert\":\"behind\",\"position\":\"tail\"${vnet_hdr_qmp}}}" \
+    "{\"execute\":\"object-add\",\"arguments\":{\"qom-type\":\"filter-redirector\",\"status\":\"${status}\",\"id\":\"redire0\",\"netdev\":\"${netdev_id}\",\"queue\":\"rx\",\"indev\":\"compare_out\",\"insert\":\"behind\",\"position\":\"tail\"${vnet_hdr_qmp}}}" \
     "colo" "primary.object_add_redirector_in" || return 1
   ftctl_xcolo_qmp_require_ok_or_exists "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" \
-    "{\"execute\":\"object-add\",\"arguments\":{\"qom-type\":\"filter-redirector\",\"id\":\"redire1\",\"netdev\":\"${netdev_id}\",\"queue\":\"rx\",\"outdev\":\"compare0\",\"insert\":\"behind\",\"position\":\"tail\"${vnet_hdr_qmp}}}" \
+    "{\"execute\":\"object-add\",\"arguments\":{\"qom-type\":\"filter-redirector\",\"status\":\"${status}\",\"id\":\"redire1\",\"netdev\":\"${netdev_id}\",\"queue\":\"rx\",\"outdev\":\"compare0\",\"insert\":\"behind\",\"position\":\"tail\"${vnet_hdr_qmp}}}" \
     "colo" "primary.object_add_redirector_out" || return 1
   ftctl_xcolo_qmp_require_ok_or_exists "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" \
     "{\"execute\":\"object-add\",\"arguments\":{\"qom-type\":\"colo-compare\",\"id\":\"comp0\",\"primary_in\":\"compare0-0\",\"secondary_in\":\"compare1\",\"outdev\":\"compare_out0\",\"iothread\":\"iothread1\"${vnet_hdr_qmp}}}" \
     "colo" "primary.object_add_colo_compare" || return 1
 
   ftctl_xcolo_collect_primary_chardev_binding_state "${vm}" || true
-  ftctl_xcolo_require_primary_filter_qom_ready "${vm}" "qmp-rebuild" "on" || return 1
+  ftctl_xcolo_require_primary_filter_qom_ready "${vm}" "qmp-rebuild" "${status}" || return 1
   ftctl_state_set "${vm}" \
     "xcolo_primary_net_filters_attached=true" \
     "xcolo_primary_net_filters_attach_mode=qmp-rebuild" \
@@ -10257,8 +10303,8 @@ ftctl_xcolo_primary_net_filters_qmp_rebuild() {
     "xcolo_primary_filter_qmp_attach_order=qemu-doc-primary" \
     "xcolo_primary_filter_runtime_repair_attempted=yes" \
     "xcolo_primary_filter_runtime_repair_source=${source}" \
-    "xcolo_primary_net_filters_activated=true" \
-    "xcolo_primary_filter_runtime_status=on" \
+    "xcolo_primary_net_filters_activated=${activated}" \
+    "xcolo_primary_filter_runtime_status=${status}" \
     "xcolo_primary_net_filters_activation_mode=startup-active"
   ftctl_log_event "colo" "primary.net_filters.rebuild" "ok" "${vm}" "" \
     "source=${source} netdev=${netdev_id}"
@@ -10550,14 +10596,14 @@ ftctl_xcolo_attach_primary_net_filters() {
   local vm="${1-}"
   local netdev_id attach_mode chardev_ready chardev_reason
 
-  ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" \
-    '{"execute":"stop"}' "colo" "primary.stop_before_filter_attach" || return 1
-
   if ftctl_xcolo_using_live_reprotection "${vm}"; then
     ftctl_xcolo_validate_primary_channel_paths "${vm}" &&
-      ftctl_xcolo_require_primary_filter_qom_ready "${vm}" "live_reprotect" "on"
+      ftctl_xcolo_require_primary_filter_qom_ready "${vm}" "live_reprotect" "off"
     return $?
   fi
+
+  ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" \
+    '{"execute":"stop"}' "colo" "primary.stop_before_filter_attach" || return 1
 
   if ftctl_xcolo_domain_xml_has_runtime_markers "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" primary; then
     ftctl_xcolo_validate_primary_channel_paths "${vm}" || return 1
@@ -11045,10 +11091,15 @@ ftctl_xcolo_execute_handshake_with_disk_plan() {
   local suffix primary_base_node primary_qdev primary_overlay secondary_base_node nbd_node colo_node export_node
   local -a _ftctl_xcolo_plan_entries=()
 
-  local primary_status=""
+  local primary_status="" filter_status=on live=no
+  if ftctl_xcolo_using_live_reprotection "${vm}"; then
+    live=yes
+    filter_status=off
+  fi
   if [[ "${FTCTL_DRY_RUN}" != "1" ]]; then
     if ! ftctl_xcolo_query_status_name "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" primary_status ||
-        [[ "${primary_status}" != "paused" && "${primary_status}" != "prelaunch" ]]; then
+        { [[ "${live}" == yes && "${primary_status}" != "running" ]] ||
+          [[ "${live}" != yes && "${primary_status}" != "paused" && "${primary_status}" != "prelaunch" ]]; }; then
       ftctl_state_set "${vm}" "last_error=xcolo_primary_not_paused_before_replication"
       ftctl_log_event colo primary.pre_replication_pause fail "${vm}" "" "status=${primary_status:-unknown}"
       return 1
@@ -11101,17 +11152,19 @@ ftctl_xcolo_execute_handshake_with_disk_plan() {
     ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" \
       "{\"execute\":\"blockdev-add\",\"arguments\":{\"driver\":\"nbd\",\"node-name\":\"${nbd_node}\",\"server\":{\"type\":\"inet\",\"host\":\"${nbd_host}\",\"port\":\"${nbd_port}\"},\"export\":\"${export_node}\",\"detect-zeroes\":\"on\"}}" \
       "colo" "primary.blockdev_add.${suffix}" || return 1
-    ftctl_xcolo_attach_primary_nbd_child "${vm}" "${target}" "${nbd_node}" || return 1
+    if [[ "${live}" != yes ]]; then
+      ftctl_xcolo_attach_primary_nbd_child "${vm}" "${target}" "${nbd_node}" || return 1
+    fi
   done
 
   ftctl_xcolo_validate_pre_migrate_contract "${vm}" "${secondary_vm}" "${disk_plan}" "pre_migrate_contract" || return 1
   ftctl_xcolo_attach_primary_net_filters "${vm}" || return 1
   ftctl_xcolo_set_and_verify_migrate_capabilities "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" "${vm}" "primary" "primary" || return 1
   ftctl_xcolo_require_checkpoint_delay_before_migrate "${vm}" || return 1
-  ftctl_xcolo_record_pre_migrate_evidence "${vm}" "on" || true
+  ftctl_xcolo_record_pre_migrate_evidence "${vm}" "${filter_status}" || true
   ftctl_xcolo_preflight_firewall_contract "${vm}" || return 1
-  ftctl_xcolo_require_primary_filter_cmdline_ready "${vm}" "pre_migrate" || return 1
-  ftctl_xcolo_require_topology_audit_ready "${vm}" "${secondary_vm}" "pre_migrate" || return 1
+  ftctl_xcolo_require_primary_filter_cmdline_ready "${vm}" "pre_migrate" "${filter_status}" || return 1
+  ftctl_xcolo_require_topology_audit_ready "${vm}" "${secondary_vm}" "pre_migrate" "${filter_status}" || return 1
   ftctl_xcolo_require_secondary_startup_materialization_gate "${vm}" "${secondary_vm}" "secondary_startup_materialization" || return 1
   ftctl_xcolo_secondary_accept_deferred_incoming "${vm}" "${secondary_vm}" "pre_migrate" || return 1
   ftctl_xcolo_require_pre_migrate_receiver_ready "${vm}" "${secondary_vm}" "pre_migrate_receiver" || return 1
@@ -11120,11 +11173,19 @@ ftctl_xcolo_execute_handshake_with_disk_plan() {
   ftctl_xcolo_record_pre_migrate_materialization_result "${vm}"
   ftctl_xcolo_assert_no_premigrate_filter_mirror_send "${vm}" "before_migrate" || return 1
   ftctl_xcolo_gate_before_guest_traffic "${vm}" "${secondary_vm}" || return 1
-  ftctl_xcolo_resume_primary_before_migrate "${vm}" || return 1
+  if [[ "${live}" != yes ]]; then
+    ftctl_xcolo_resume_primary_before_migrate "${vm}" || return 1
+  fi
   ftctl_xcolo_wait_primary_premigrate_boot_ready "${vm}" "${secondary_vm}" "${disk_plan}" || return 1
-  ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" \
-    "{\"execute\":\"migrate\",\"arguments\":{\"uri\":\"${FTCTL_PROFILE_XCOLO_MIGRATE_URI}\"}}" \
-    "colo" "primary.migrate" || return 1
+  if [[ "${live}" == yes ]]; then
+    ftctl_state_set "${vm}" "conversion_stage=live_disk_mirroring"
+    ftctl_xcolo_live_primary_graph "${vm}" migrate "${disk_plan}" || return 1
+    ftctl_log_event colo live_seed.mirror_attached ok "${vm}" "" "phase=pre_switchover"
+  else
+    ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" \
+      "{\"execute\":\"migrate\",\"arguments\":{\"uri\":\"${FTCTL_PROFILE_XCOLO_MIGRATE_URI}\"}}" \
+      "colo" "primary.migrate" || return 1
+  fi
   ftctl_xcolo_activate_primary_filters_after_migrate "${vm}" "${secondary_vm}" || return 1
 }
 
@@ -14089,6 +14150,70 @@ ftctl_xcolo_using_live_reprotection() {
   [[ "$(ftctl_state_get "$1" xcolo_live_reprotect 2>/dev/null || true)" == "yes" ]]
 }
 
+# KVM's bitmap mode marks the whole slot dirty at startup. A new COLO
+# receiver can avoid that first full RAM-cache flush by logging via dirty rings.
+ftctl_xcolo_enable_live_standby_dirty_ring() {
+  local vm="$1" xml="$2" candidate host user out="" err="" rc=0
+  local probe
+  probe="$(cat <<'PROBE'
+python3 - <<'PYTHON'
+import fcntl
+import platform
+
+KVM_CHECK_EXTENSION = 0xAE03
+KVM_CAP_DIRTY_LOG_RING = 192
+KVM_CAP_DIRTY_LOG_RING_ACQ_REL = 223
+if platform.machine() != "x86_64":
+    raise SystemExit(1)
+with open("/dev/kvm", "rb") as kvm:
+    capacity = max(fcntl.ioctl(kvm, KVM_CHECK_EXTENSION, capability)
+                   for capability in (KVM_CAP_DIRTY_LOG_RING, KVM_CAP_DIRTY_LOG_RING_ACQ_REL))
+# Each of the requested 4096 entries is a 16-byte struct kvm_dirty_gfn.
+raise SystemExit(capacity < 4096 * 16)
+PYTHON
+PROBE
+)"
+  ftctl_blockcopy_remote_target_host_user host user || return 0
+  ftctl_blockcopy_remote_exec "${host}" "${user}" out err rc "${probe}" || true
+  [[ "${rc}" == 0 ]] || return 0
+
+  candidate="$(mktemp "${xml}.dirty-ring.XXXXXXXX")" || return 0
+  if python3 - "${xml}" "${candidate}" <<'PYTHON'
+import sys
+import xml.etree.ElementTree as ET
+
+ET.register_namespace("qemu", "http://libvirt.org/schemas/domain/qemu/1.0")
+tree = ET.parse(sys.argv[1])
+root = tree.getroot()
+machine = root.find("./os/type")
+if (root.get("type") != "kvm" or machine is None or machine.get("arch") != "x86_64"
+        or root.find("./features/kvm/dirty-ring") is not None
+        or root.find(".//hostdev") is not None
+        or root.find('./devices/interface[@type="hostdev"]') is not None):
+    sys.exit(1)
+features = root.find("features")
+if features is None:
+    features = ET.SubElement(root, "features")
+kvm = features.find("kvm")
+if kvm is None:
+    kvm = ET.SubElement(features, "kvm")
+ET.SubElement(kvm, "dirty-ring", state="on", size="4096")
+tree.write(sys.argv[2], encoding="utf-8")
+PYTHON
+  then
+    out=""
+    err=""
+    rc=0
+    ftctl_virsh 12 out err rc -- -c "${FTCTL_PROFILE_SECONDARY_URI}" domxml-to-native qemu-argv "${candidate}" || true
+    if [[ "${rc}" == 0 ]] && grep -Eq '(^|[ ,])dirty-ring-size=4096([ ,]|$)' <<<"${out}" &&
+        chmod --reference="${xml}" "${candidate}" && mv -f -- "${candidate}" "${xml}"; then
+      ftctl_log_event colo secondary.dirty_ring ok "${vm}" "" "size=4096"
+      return 0
+    fi
+  fi
+  rm -f -- "${candidate}"
+}
+
 ftctl_xcolo_live_source_size() {
   local vm="$1" target="$2" response="" status=0
   ftctl_xcolo_qmp "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" '{"execute":"query-named-block-nodes"}' response status
@@ -14111,7 +14236,7 @@ ftctl_xcolo_live_primary_graph() {
   done
   python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_live.py" "${operation}" "${vm}" \
     "$(ftctl_state_cloud_ft_released_definition "${vm}")" "$(ftctl_inventory_xml_backup_path "${vm}")/primary.xml" \
-    --runtime "${directory}" --nbd-prefix "${FTCTL_PROFILE_XCOLO_NBD_NODE:-nbd0}" "${volumes[@]}"
+    --runtime "${directory}" --migration-uri "${FTCTL_PROFILE_XCOLO_MIGRATE_URI:-}" --nbd-prefix "${FTCTL_PROFILE_XCOLO_NBD_NODE:-nbd0}" "${volumes[@]}"
 }
 
 ftctl_xcolo_retire_unstarted_live_peer() {
@@ -14143,7 +14268,7 @@ ftctl_xcolo_recover_live_reprotection() {
 
 ftctl_xcolo_start_live_reprotection_peer() {
   local vm="$1" attempt
-  ftctl_xcolo_primary_net_filters_qmp_rebuild "${vm}" live_reprotect || return 1
+  ftctl_xcolo_primary_net_filters_qmp_rebuild "${vm}" live_reprotect off || return 1
   ftctl_standby_activate "${vm}" || return 1
   for ((attempt=0; attempt<20; attempt++)); do
     ftctl_xcolo_validate_primary_channel_paths "${vm}" && return 0
@@ -14182,7 +14307,8 @@ ftctl_xcolo_execute_block_cold_conversion() {
       ftctl_state_set "${vm}" "last_error=xcolo_live_primary_graph_attach_failed"
       return 1
     fi
-    ftctl_state_set "${vm}" "xcolo_live_primary_attached=yes" "conversion_stage=live_primary_paused"
+    ftctl_state_set "${vm}" "xcolo_live_primary_attached=yes" "conversion_stage=live_primary_attached"
+    ftctl_xcolo_live_primary_graph "${vm}" resume "${disk_plan}" || return 1
   else
     ftctl_xcolo_begin_primary_krbd_shutdown_guard "${vm}" "${primary_generated_xml}" "before_primary_shutdown" || {
       local guard_error
@@ -14408,6 +14534,9 @@ ftctl_xcolo_execute_block_cold_conversion() {
     ftctl_xcolo_rollback_startup_gate_failure "${vm}" "${startup_error}" || true
     return 1
   }
+  if [[ "${live}" == "yes" ]]; then
+    ftctl_xcolo_enable_live_standby_dirty_ring "${vm}" "${standby_generated_xml}"
+  fi
   ftctl_state_set "${vm}" "conversion_stage=startup_disk_graph_ready"
 
   ftctl_state_set "${vm}" "conversion_stage=primary_rbd_runtime_ownership_preparing"
@@ -15126,6 +15255,12 @@ ftctl_xcolo_plan_protect() {
       ftctl_xcolo_recover_live_reprotection "${vm}" "${detect_error:-xcolo_live_reprotection_failed}"
       return 1
     fi
+  fi
+
+  if [[ "${FTCTL_REQUIRE_RELEASED_GRAPH:-0}" == "1" ]]; then
+    ftctl_state_set "${vm}" "protection_state=error" "transport_state=failed" \
+      "last_error=xcolo_live_source_graph_unconfirmed"
+    return 1
   fi
 
   ftctl_xcolo_detect_cold_conversion_ft "${vm}" disk_kind primary_target primary_source primary_format || detect_rc=$?
@@ -15977,23 +16112,42 @@ ftctl_xcolo_reconcile_reprotect_retry() {
   ftctl_log_event failback reprotect.retry_available ok "${vm}" "" "generation=${generation}"
 }
 
+ftctl_xcolo_complete_cutback_reprotection() {
+  local vm="$1" generation="$2"
+  ftctl_state_set "${vm}" \
+    "active_side=primary" "protection_state=colo_running" "transport_state=mirroring" "fencing_state=clear" \
+    "last_error=" "xcolo_failback_stage=complete" "xcolo_failback_retry=" || return 1
+  ftctl_log_event failback xcolo.failback.block ok "${vm}" "" "reason=cutback_complete generation=${generation}"
+}
+
 ftctl_xcolo_reprotect_after_cutback() {
-  local vm="${1}" secondary="${2}" policy="block-ft-cold-cutback"
+  local vm="${1}" secondary="${2}" policy released=
   local previous generation retry="operator"
+  policy="$(ftctl_state_get "${vm}" xcolo_failback_policy 2>/dev/null || true)"
+  policy="${policy:-block-ft-cold-cutback}"
   previous="$(ftctl_state_get "${vm}" xcolo_overlay_generation 2>/dev/null || true)"
+  if [[ "${policy}" == "block-ft-live-cutback" &&
+        "$(ftctl_state_get "${vm}" xcolo_live_primary_attached 2>/dev/null || true)" == yes ]]; then
+    ftctl_xcolo_recover_live_reprotection "${vm}" "xcolo_live_cutback_reprotect_retry" || return 1
+    [[ "$(ftctl_state_get "${vm}" xcolo_live_primary_attached 2>/dev/null || true)" == no ]] || return 1
+  fi
   generation="$(ftctl_xcolo_new_overlay_generation "${vm}")" || return 1
   # A restored original must never mount the overlay from the old protection generation.
   ftctl_xcolo_failback_record_state "${vm}" "${policy}" reprotect ft_cutback_switching ""
   if ftctl_state_set "${vm}" "xcolo_overlay_generation=${generation}"; then
     ftctl_log_event failback reprotect.overlay_generation ok "${vm}" "" \
       "previous=${previous} generation=${generation}"
-    if ftctl_xcolo_plan_protect_block_cold_conversion "${vm}" &&
-       ftctl_xcolo_failback_pair_is_mirroring "${vm}" "${secondary}"; then
-      ftctl_state_set "${vm}" \
-        "active_side=primary" "protection_state=colo_running" "transport_state=mirroring" "fencing_state=clear" \
-        "last_error=" "xcolo_failback_stage=complete" "xcolo_failback_retry="
-      ftctl_log_event failback xcolo.failback.block ok "${vm}" "" "reason=cold_cutback_complete generation=${generation}"
-      return 0
+    if [[ "${policy}" == "block-ft-live-cutback" ]]; then
+      local FTCTL_REQUIRE_RELEASED_GRAPH=1
+      if ftctl_xcolo_plan_protect "${vm}"; then
+        released=yes
+      fi
+    elif ftctl_xcolo_plan_protect_block_cold_conversion "${vm}"; then
+      released=yes
+    fi
+    if [[ "${released}" == yes ]] && ftctl_xcolo_failback_pair_is_mirroring "${vm}" "${secondary}"; then
+      ftctl_xcolo_complete_cutback_reprotection "${vm}" "${generation}"
+      return $?
     fi
   fi
   if ftctl_xcolo_cutback_primary_can_reprotect "${vm}" "${secondary}"; then
@@ -16282,6 +16436,130 @@ ftctl_xcolo_recover_promoted_failback_authority() {
     "xcolo_disk_plan=${recovered_plan}" "conversion_policy=block-backed-cold-restart" \
     "xcolo_runtime_recovery_required=false" "fencing_state=${fence_state}"
 }
+
+ftctl_xcolo_failback_live() (
+  local vm="${1}" policy="block-ft-live-cutback"
+  local secondary generation disk_plan verified primary_xml template original_host peer_host user
+  local workdir nbd_host nbd_port migrate_host migrate_port state lib incident_status
+  local firewall_rule entry failure=""
+  local -a added=()
+  [[ "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == cloud-managed &&
+     "${FTCTL_PROFILE_PRIMARY_URI}" == qemu:///system ]] || return 1
+  lib="${FTCTL_LIB_BASE}/ftctl"
+  # Revalidate an accepted live handshake if the last command was interrupted
+  # after cutback. Never start a second transfer for that generation.
+  if [[ "$(ftctl_state_get "${vm}" xcolo_failback_policy 2>/dev/null || true)" == "${policy}" &&
+        "$(ftctl_state_get "${vm}" xcolo_failback_stage 2>/dev/null || true)" == reprotect &&
+        "$(ftctl_state_get "${vm}" xcolo_handshake_command_state 2>/dev/null || true)" == accepted ]] &&
+      ftctl_xcolo_using_live_reprotection "${vm}"; then
+    generation="$(ftctl_state_get "${vm}" xcolo_overlay_generation)"
+    local prior_generation
+    prior_generation="$(ftctl_state_get "${vm}" xcolo_failback_from_generation)"
+    secondary="$(ftctl_state_get "${vm}" secondary_vm_name)"
+    if [[ "${generation}" == protect-"${vm}"-* &&
+          "${prior_generation}" == protect-"${vm}"-* &&
+          "${generation}" != "${prior_generation}" && -n "${secondary}" ]] &&
+        ftctl_xcolo_failback_pair_is_mirroring "${vm}" "${secondary}"; then
+      ftctl_xcolo_validate_pair_runtime "${vm}" "${secondary}" || return $?
+      ftctl_xcolo_mark_runtime_steady_ok "${vm}" runtime_reconcile || return $?
+      ftctl_xcolo_complete_cutback_reprotection "${vm}" "${generation}"
+      return $?
+    fi
+  fi
+  # A Cloud-planned promotion is recorded on the peer. The stopped
+  # original can still have its previous local "primary" snapshot.
+  if ftctl_xcolo_failback_original_is_inactive "${vm}"; then
+    ftctl_xcolo_recover_promoted_failback_authority "${vm}" || return 1
+  fi
+  secondary="$(ftctl_state_get "${vm}" secondary_vm_name 2>/dev/null || true)"
+  if [[ "$(ftctl_state_get "${vm}" active_side 2>/dev/null || true)" == primary ]]; then
+    if [[ "$(ftctl_state_get "${vm}" xcolo_failback_stage 2>/dev/null || true)" == complete ]]; then
+      ftctl_xcolo_failback_pair_is_mirroring "${vm}" "${secondary}"
+      return $?
+    fi
+    if [[ "$(ftctl_state_get "${vm}" xcolo_failback_retry 2>/dev/null || true)" == reprotect &&
+          "$(ftctl_state_get "${vm}" xcolo_failback_policy 2>/dev/null || true)" == "${policy}" ]] &&
+        ftctl_xcolo_cutback_primary_can_reprotect "${vm}" "${secondary}"; then
+      ftctl_xcolo_reprotect_after_cutback "${vm}" "${secondary}"
+      return $?
+    fi
+    return 1
+  fi
+  if ! ftctl_verify_xcolo_failback_ready "${vm}" 2>/dev/null; then
+    ftctl_xcolo_recover_promoted_failback_authority "${vm}" || return 1
+    ftctl_verify_xcolo_failback_ready "${vm}" || return 1
+  fi
+  secondary="$(ftctl_state_get "${vm}" secondary_vm_name)" || return 1
+  generation="$(ftctl_state_get "${vm}" xcolo_overlay_generation)" || return 1
+  disk_plan="$(ftctl_state_get "${vm}" xcolo_disk_plan)" || return 1
+  primary_xml="$(ftctl_state_get "${vm}" primary_xml_backup)" || return 1
+  template="$(ftctl_inventory_xml_backup_path "${vm}")/primary.generated.xml"
+  [[ -s "${primary_xml}" && -s "${template}" && "${generation}" == protect-"${vm}"-* ]] || {
+    ftctl_xcolo_failback_record_state "${vm}" "${policy}" prepare-failed \
+      colo_failover xcolo_live_cutback_startup_xml_missing cutback
+    return 1
+  }
+  verified="$(ftctl_xcolo_resolve_promoted_disk_plan "${vm}" "${secondary}" "${disk_plan}")" &&
+    ftctl_xcolo_failback_original_is_inactive "${vm}" || return 1
+  original_host="$(ftctl_xcolo_primary_connect_host)" || return 1
+  ftctl_xcolo_parse_tcp_endpoint "${FTCTL_PROFILE_XCOLO_NBD_ENDPOINT}" nbd_host nbd_port || return 1
+  ftctl_xcolo_parse_tcp_endpoint "${FTCTL_PROFILE_XCOLO_MIGRATE_URI}" migrate_host migrate_port || return 1
+  ftctl_blockcopy_remote_target_host_user peer_host user || return 1
+  ftctl_blockcopy_remote_nbd_host_only "${peer_host}" peer_host || return 1
+  [[ "${original_host}" != "${peer_host}" && "${peer_host}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  workdir="$(mktemp -d /var/tmp/ablestack-ftctl-live-cutback.XXXXXXXX)" || return 1
+  clean_live_cutback() {
+    for entry in "${added[@]}"; do
+      firewall-cmd --quiet --remove-rich-rule="${entry}" >/dev/null 2>&1 || true
+    done
+    rm -f -- "${workdir}/plan" "${workdir}/incoming.xml"
+    rmdir -- "${workdir}"
+  }
+  trap clean_live_cutback EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  umask 077
+  if command -v firewall-cmd >/dev/null && systemctl is-active --quiet firewalld; then
+    for entry in "${nbd_port}" "${migrate_port}"; do
+      firewall_rule="rule family=\"ipv4\" source address=\"${peer_host}/32\" port port=\"${entry}\" protocol=\"tcp\" accept"
+      if ! firewall-cmd --quiet --query-rich-rule="${firewall_rule}" >/dev/null 2>&1; then
+        firewall-cmd --quiet --add-rich-rule="${firewall_rule}" --timeout=900 >/dev/null || return 1
+        added+=("${firewall_rule}")
+      fi
+    done
+  fi
+  printf '%s\n' "${verified}" > "${workdir}/plan"
+  incident_status="$(ftctl_state_get "${vm}" fencing_state 2>/dev/null || true)"
+  if [[ "${incident_status}" == vm-fenced ]]; then
+    python3 "${lib}/xcolo_incident.py" allow-cutback "${vm}" "${generation}" || return 1
+  fi
+  ftctl_state_set "${vm}" "xcolo_failback_from_generation=${generation}" "xcolo_failback_retry="
+  ftctl_xcolo_failback_record_state "${vm}" "${policy}" live-precopy ft_reverse_syncing ""
+  if ! python3 "${lib}/xcolo_cutback.py" "${vm}" "${secondary}" "${FTCTL_PROFILE_SECONDARY_URI}" \
+      "${primary_xml}" "${template}" "${workdir}/incoming.xml" \
+      "$(ftctl_state_cloud_ft_released_definition "${vm}")" "${workdir}/plan" \
+      "${original_host}" "${nbd_port}" "${migrate_port}" 180; then
+    if ftctl_xcolo_failback_original_is_inactive "${vm}" &&
+        ftctl_xcolo_query_status_name "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary}" state &&
+        [[ "${state}" == running ]]; then
+      if [[ "${incident_status}" == vm-fenced ]]; then
+        python3 "${lib}/xcolo_incident.py" revoke-cutback "${vm}" "${generation}" || return 1
+      fi
+      ftctl_xcolo_failback_record_state "${vm}" "${policy}" live-precopy-failed \
+        colo_failover xcolo_live_cutback_precommit_failed cutback
+    else
+      ftctl_xcolo_failback_record_state "${vm}" "${policy}" authority-unconfirmed \
+        ft_cutback_switching xcolo_live_cutback_authority_unconfirmed operator
+    fi
+    return 1
+  fi
+  ftctl_state_set "${vm}" "active_side=primary"
+  if [[ "${incident_status}" == vm-fenced ]]; then
+    python3 "${lib}/xcolo_incident.py" complete-cutback "${vm}" "${generation}" || return 1
+  fi
+  ftctl_log_event failback xcolo.live_cutback ok "${vm}" "" "generation=${generation}"
+  ftctl_xcolo_reprotect_after_cutback "${vm}" "${secondary}"
+)
 
 ftctl_xcolo_failback() {
   local vm="${1-}"
