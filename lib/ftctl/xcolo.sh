@@ -16260,6 +16260,17 @@ ftctl_xcolo_failback_block() (
   trap 'exit 130' INT
   trap 'exit 143' TERM
   recovery_id="ftctl-before-failback-${workdir##*.}"
+  local retention_operation="" retention_root
+  if [[ "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == cloud-managed ]]; then
+    retention_root="$(dirname -- "${FTCTL_XML_BACKUP_DIR}")/failback-retention"
+    retention_operation="$(python3 "${BASH_SOURCE[0]%/*}/xcolo_retention.py" "${retention_root}" "${vm}" prepare \
+      "${recovery_id}" "$(ftctl_state_get "${vm}" xcolo_overlay_generation)" \
+      "$(ftctl_state_get "${vm}" primary_xml_backup)" "${verified_plan}")" || {
+      ftctl_xcolo_failback_record_state "${vm}" "${policy}" recovery-ledger-failed \
+        colo_failover xcolo_failback_recovery_ledger_unavailable cutback
+      return 1
+    }
+  fi
   mapfile -t disk_records <<< "${verified_plan}"
   ftctl_xcolo_failback_record_state "${vm}" "${policy}" secondary-quiesce ft_reverse_syncing ""
   resume_secondary=yes
@@ -16347,7 +16358,12 @@ ftctl_xcolo_failback_block() (
   if [[ -n "${incident_lib}" ]]; then
     python3 "${incident_lib}" complete-cutback "${vm}" "${incident_generation}" || return 1
   fi
-  ftctl_xcolo_reprotect_after_cutback "${vm}" "${secondary}"
+  ftctl_xcolo_reprotect_after_cutback "${vm}" "${secondary}" || return $?
+  if [[ -n "${retention_operation}" ]] &&
+    ! python3 "${BASH_SOURCE[0]%/*}/xcolo_retention.py" "${retention_root}" "${vm}" seal "${retention_operation}"; then
+    ftctl_log_event failback recovery.ledger_pending warn "${vm}" "" "operation=${retention_operation}"
+  fi
+  return 0
 )
 
 ftctl_xcolo_failback_plan_from_definition() {
