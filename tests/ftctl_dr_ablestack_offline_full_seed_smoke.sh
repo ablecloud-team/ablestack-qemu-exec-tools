@@ -148,7 +148,7 @@ Path(sys.argv[2]).write_text(json.dumps(data))
 MAP
 ftctl_dr_ablestack_rbd_snapshot() {
   case "$1" in
-    create) printf 'rbd snap create %s@%s\n' "$2" "$3" >> "${TRACE}" ;;
+    create) printf 'rbd snap create %s@%s %s\n' "$2" "$3" "$7" >> "${TRACE}" ;;
     prune) printf 'rbd snap rm %s@%s\n' "$2" "$3" >> "${TRACE}" ;;
   esac
 }
@@ -161,7 +161,7 @@ ftctl_cmd_run() {
   printf -v "${rc_var}" '%s' "${RBD_COPY_EXIT:-0}"
 }
 run_rbd_seed() {
-  ftctl_dr_ablestack_full_seed_once plan-rbd run-rbd unused "${rbd_map}" \
+  FTCTL_DR_PRODUCER_RUN_UUID=run-rbd ftctl_dr_ablestack_full_seed_once plan-rbd run-rbd-cycle-10 unused "${rbd_map}" \
     "${TMP}/manifest-rbd.json" "${TMP}/checkpoint-rbd.json" FULL_SEED FULL_SEED '' 10
 }
 : > "${TRACE}"
@@ -172,7 +172,7 @@ seed="$(cat "${rbd_baseline}")"
 [[ "$(head -n 3 "${TRACE}" | grep -c '^rbd snap create ')" == "3" ]]
 for device in vda vdb vdc; do
   [[ "$(cat "$(ftctl_dr_ablestack_baseline_path plan-rbd "${device}")")" == "${seed}" ]]
-  grep -Fq "rbd snap create rbd/${device}@${seed}" "${TRACE}"
+  grep -Fxq "rbd snap create rbd/${device}@${seed} ftctl:plan-rbd:run-rbd:10" "${TRACE}"
   grep -E '^command qemu-img convert ' "${TRACE}" | grep -F "rbd:rbd/${device}@${seed}" >/dev/null
 done
 ! grep -q '^rbd snap rm ' "${TRACE}"

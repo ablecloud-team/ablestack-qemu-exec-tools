@@ -2662,7 +2662,7 @@ ftctl_dr_ablestack_full_seed_once() (
       source_path="$(ftctl_dr_ablestack_disk_json_field "${disk_json}" sourcePath)"
       ftctl_dr_ablestack_rbd_spec_from_path "${source_path}" source_spec || return 32
       baseline="$(ftctl_dr_ablestack_baseline_path "${plan}" "${device}")"
-      ftctl_dr_ablestack_rbd_snapshot create "${source_spec}" "${seed_snapshot}" "${plan}" "${device}" source "ftctl:${plan}:${run}:${cycle_sequence:-0}" "${dr_write_authority:-0}" || return $?
+      ftctl_dr_ablestack_rbd_snapshot create "${source_spec}" "${seed_snapshot}" "${plan}" "${device}" source "ftctl:${plan}:${FTCTL_DR_PRODUCER_RUN_UUID:-${run}}:${cycle_sequence:-0}" "${dr_write_authority:-0}" || return $?
       seed_sources["${device}"]="${source_spec}"
       seed_baselines["${device}"]="${baseline}"
       previous_seeds["${device}"]=""
@@ -2925,11 +2925,11 @@ ftctl_dr_ablestack_incremental_once() {
     [[ -s "${baseline}" ]] || return 91
     previous="$(head -n 1 "${baseline}")"
     ftctl_dr_ablestack_rbd_snapshot verify-if-recorded "${source_spec}" "${previous}" "${plan}" "${device}" source || return $?
-    ftctl_dr_ablestack_rbd_snapshot create "${source_spec}" "${current}" "${plan}" "${device}" source "ftctl:${plan}:${run}:${sequence}" "${dr_write_authority:-0}" || return $?
+    ftctl_dr_ablestack_rbd_snapshot create "${source_spec}" "${current}" "${plan}" "${device}" source "ftctl:${plan}:${FTCTL_DR_PRODUCER_RUN_UUID:-${run}}:${sequence}" "${dr_write_authority:-0}" || return $?
     changed_bytes="$(rbd diff --from-snap "${previous}" --format json "${source_spec}@${current}" 2>/dev/null | python3 -c 'import json,sys; print(sum(int(x.get("length",0)) for x in json.load(sys.stdin)))' 2>/dev/null || printf '0')"
     total_changed_bytes="$((total_changed_bytes + changed_bytes))"
     ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
-    import_command="$(ftctl_dr_ablestack_remote_snapshot_command import-diff "${target_spec}" "${current}" "${plan}" "${device}" target "ftctl:${plan}:${run}:${sequence}" "${dr_write_authority:-0}")"
+    import_command="$(ftctl_dr_ablestack_remote_snapshot_command import-diff "${target_spec}" "${current}" "${plan}" "${device}" target "ftctl:${plan}:${FTCTL_DR_PRODUCER_RUN_UUID:-${run}}:${sequence}" "${dr_write_authority:-0}")"
     ftctl_cmd_run "${FTCTL_DR_FULL_SEED_TIMEOUT_SEC:-3600}" out err rc -- bash -lc \
       "rbd export-diff --from-snap $(printf '%q' "${previous}") $(printf '%q' "${source_spec}@${current}") - | ssh ${ssh_port_args}${identity_args}-o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC:-30} $(printf '%q' "${user}@${ssh_host}") ${import_command}" || true
     if [[ "${rc}" != "0" ]]; then
@@ -3047,7 +3047,7 @@ ftctl_dr_ablestack_site_agent_incremental_once() {
     [[ -n "${host}" && "${port}" =~ ^[0-9]+$ && -n "${name}" ]] || return 100
     ftctl_dr_ablestack_target_export_reachable "${host}" "${port}" || return 100
     ftctl_dr_ablestack_rbd_snapshot verify-if-recorded "${source_spec}" "${previous}" "${plan}" "${device}" source || return $?
-    ftctl_dr_ablestack_rbd_snapshot create "${source_spec}" "${current}" "${plan}" "${device}" source "ftctl:${plan}:${run}:${sequence}" "${dr_write_authority:-0}" || return $?
+    ftctl_dr_ablestack_rbd_snapshot create "${source_spec}" "${current}" "${plan}" "${device}" source "ftctl:${plan}:${FTCTL_DR_PRODUCER_RUN_UUID:-${run}}:${sequence}" "${dr_write_authority:-0}" || return $?
     diff_json="$(ftctl_dr_ablestack_checkpoint_dir "${plan}")/diff-$(ftctl_dr_runtime_key "${device}")-${sequence}.json"
     rbd diff --from-snap "${previous}" --format json "${source_spec}@${current}" > "${diff_json}" || return $?
     changed_bytes="$(python3 -c 'import json,sys; print(sum(int(x.get("length",0)) for x in json.load(open(sys.argv[1]))))' "${diff_json}")"
