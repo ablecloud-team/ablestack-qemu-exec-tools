@@ -79,6 +79,19 @@ def rbd_spec(path):
     return None
 
 
+def mapped_rbd_disk(disks, locator, size=None):
+    image = rbd_spec(locator)
+    if image is None:
+        return None
+    matching = [disk for disk in disks if disk.get("sourceType") == "rbd"
+                and rbd_spec(disk.get("sourcePath")) == image
+                and (size is None or disk.get("sizeBytes") == size)]
+    if len(matching) != 1:
+        return None
+    key = matching[0].get("device")
+    return matching[0] if isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_./:-]+", key) else None
+
+
 def rbd_baseline_devices(request, mapping):
     require(mapping["planUuid"] == request["planUuid"]
             and mapping["source"]["externalRef"] == request["sourceVmUuid"],
@@ -88,21 +101,19 @@ def rbd_baseline_devices(request, mapping):
     for disk in request["disks"]:
         if disk["sourceType"] != "rbd":
             continue
-        image = rbd_spec(disk["sourcePath"])
-        matches = [entry for entry in mapping["disks"] if entry.get("sourceType") == "rbd"
-                   and rbd_spec(entry.get("sourcePath")) == image
-                   and entry.get("sizeBytes") == disk["sizeBytes"]]
-        require(len(matches) == 1, "The live RBD image does not have exactly one current replication mapping",
+        mapped = mapped_rbd_disk(mapping["disks"], disk["sourcePath"], disk["sizeBytes"])
+        require(mapped is not None, "The live RBD image does not have exactly one current replication mapping",
                 "DR_MIGRATION_DISK_MISMATCH")
-        key = matches[0].get("device")
-        require(isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_./:-]+", key) and key not in result.values(),
-                "The replication device key is missing or repeated", "DR_MIGRATION_DISK_MISMATCH")
-        result[disk["device"]] = key
+        require(mapped["device"] not in result.values(), "The replication device key is repeated",
+                "DR_MIGRATION_DISK_MISMATCH")
+        result[disk["device"]] = mapped["device"]
     return result
 
 
 def matches_rbd(node_path, source_path):
     image = rbd_spec(source_path)
+    if image is None:
+        return False
     if rbd_spec(node_path) == image:
         return True
     if re.fullmatch(r"/dev/rbd[0-9]+", node_path):

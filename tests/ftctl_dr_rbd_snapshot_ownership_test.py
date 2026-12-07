@@ -5,7 +5,9 @@
 import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib" / "ftctl"))
 from dr_rbd_snapshot import RbdSnapshot, SnapshotOwnershipError, metadata_key, owner
@@ -117,11 +119,41 @@ class UserSnapshotBaselineTest(unittest.TestCase):
         for state, pending in (("WAITING_CHECKPOINT", False), ("IDLE", True)):
             with self.subTest(state=state, pending=pending):
                 with self.assertRaises(SnapshotDenied) as denied:
-                    classify(request, profile, dict(status, cycle_state=state), {}, "ftctl-dr-newer-point", None,
+                    classify(request, profile, dict(status, cycle_state=state), [], None, None,
                              publication_pending=pending)
                 self.assertEqual("DR_USER_SNAPSHOT_WORKER_BUSY", denied.exception.code)
                 self.assertTrue(denied.exception.retryable)
 
+
+    def test_cloud_locator_uses_exact_replication_device_and_ownership(self):
+        request = {"planUuid": "plan", "sourceVmUuid": "vm", "sourceInstanceName": "i-1-2-VM",
+                   "authorityGeneration": 7, "checkpointRef": "ftctl:plan:run:39", "kind": "VOLUME",
+                   "operation": "CREATE", "device": "rbd:rbd/guest"}
+        profile = {"planUuid": "plan", "source": {"externalRef": "vm", "instanceName": "i-1-2-VM"}}
+        status = {"latest_completed_checkpoint_ref": request["checkpointRef"],
+                  "latest_completed_checkpoint_state": "READY", "cycle_state": "IDLE"}
+        disk = {"device": "volume-uuid", "sourceType": "rbd", "sourceFormat": "raw",
+                "sourcePath": "/dev/rbd/rbd/guest", "sizeBytes": 4096}
+        qmp = Mock()
+        results = {"query-migrate": {}, "query-block-jobs": [], "query-jobs": [],
+                   "query-block": [{"inserted": {"node-name": "guest-node"}}],
+                   "query-named-block-nodes": [{"node-name": "guest-node", "active": True,
+                       "image": {"filename": "rbd:rbd/guest", "virtual-size": 4096}}]}
+        qmp.execute.side_effect = results.__getitem__
+        native = Mock()
+        native.metadata.return_value = {metadata_key("actual-baseline"): "owned"}
+        point = {"image": "rbd/guest", "imageId": "guest-id", "snapshotId": 23}
+        native.read.return_value = {**point, "checkpointRef": request["checkpointRef"]}
+        with TemporaryDirectory() as directory, patch("dr_user_snapshot.rbd_identity", return_value=point) as identity:
+            checkpoint_dir = Path(directory)
+            (checkpoint_dir / "baseline-volume-uuid.snap").write_text("actual-baseline\n")
+            proof = classify(request, profile, status, [disk], checkpoint_dir, qmp, native)
+            self.assertEqual(request["device"], proof["device"])
+            identity.assert_called_once_with(disk, "actual-baseline")
+            self.assertEqual("volume-uuid", native.read.call_args.args[2]["device"])
+            with self.assertRaises(SnapshotDenied) as denied:
+                classify(request, profile, status, [disk, dict(disk, device="other")], checkpoint_dir, qmp, native)
+            self.assertEqual("DR_USER_SNAPSHOT_STORAGE_UNSUPPORTED", denied.exception.code)
 
 if __name__ == "__main__":
     unittest.main()

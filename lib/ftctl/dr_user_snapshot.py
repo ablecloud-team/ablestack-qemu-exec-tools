@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 from dr_rbd_snapshot import RbdSnapshot, metadata_key, SnapshotOwnershipError
-from dr_source_migration import MigrationError, file_identity, filename, matches_rbd, rbd_identity, run
+from dr_source_migration import MigrationError, file_identity, filename, mapped_rbd_disk, matches_rbd, rbd_identity, run
 from qcow2_bitmap_backup import BackupError, QmpClient
 
 
@@ -35,7 +35,7 @@ def read_runtime(path):
     return dict(line.split("=", 1) for line in Path(path).read_text().splitlines() if "=" in line)
 
 
-def classify(request, profile, status, disks, baseline, client, rbd=None, *, publication_pending=False):
+def classify(request, profile, status, disks, checkpoint_dir, client, rbd=None, *, publication_pending=False):
     rbd = RbdSnapshot() if rbd is None else rbd
     require(profile.get("planUuid") == request["planUuid"]
             and profile.get("source", {}).get("externalRef") == request["sourceVmUuid"]
@@ -60,7 +60,7 @@ def classify(request, profile, status, disks, baseline, client, rbd=None, *, pub
              if node.get("node-name") in leaves and node.get("active") is True and not node.get("ro")]
     if request["kind"] != "VOLUME":
         evidence = {"volumes": []}
-        for disk in disks.values():
+        for disk in disks:
             active = next((n for n in nodes if filename(n) == disk.get("sourcePath")), None)
             if disk.get("sourceType") == "file" and active:
                 entry = file_identity(active, disk, request["planUuid"])
@@ -70,12 +70,17 @@ def classify(request, profile, status, disks, baseline, client, rbd=None, *, pub
                              "Protected VM snapshots that change the block graph or memory state are blocked",
                              evidence=evidence)
 
-    disk = disks.get(request.get("device"))
+    disk = mapped_rbd_disk(disks, request.get("device"))
     require(disk is not None and disk.get("sourceType") == "rbd" and disk.get("sourceFormat") == "raw",
             "DR_USER_SNAPSHOT_STORAGE_UNSUPPORTED", "The protected volume must use RBD RAW")
     matching = [node for node in nodes if matches_rbd(filename(node), disk["sourcePath"])]
     require(len(matching) == 1 and matching[0].get("image", {}).get("virtual-size") == disk.get("sizeBytes"),
             "DR_USER_SNAPSHOT_VOLUME_CHANGED", "The active volume identity or size changed")
+    device_key = re.sub(r"[^a-zA-Z0-9._-]", "_", disk["device"])
+    baseline_path = checkpoint_dir / f"baseline-{device_key}.snap"
+    require(baseline_path.is_file(), "DR_USER_SNAPSHOT_BASELINE_CHANGED",
+            "The replication disk has no recorded source baseline", retryable=True)
+    baseline = baseline_path.read_text().splitlines()[0]
     point = rbd_identity(disk, baseline)
     name = request.get("snapshotName")
     if request["operation"] == "REVERT":
@@ -102,7 +107,7 @@ def classify(request, profile, status, disks, baseline, client, rbd=None, *, pub
             require(request["operation"] != "CREATE", "DR_USER_SNAPSHOT_NAME_OCCUPIED", "The storage snapshot name already exists")
     require(not client.execute("query-block-jobs") and not client.execute("query-jobs"),
             "DR_USER_SNAPSHOT_BLOCK_JOB_ACTIVE", "A QEMU block job started during inspection", retryable=True)
-    return {"provider": "RBD", "device": disk["device"], "baseline": point, "checkpointRef": request["checkpointRef"],
+    return {"provider": "RBD", "device": request["device"], "baseline": point, "checkpointRef": request["checkpointRef"],
             "snapshotOwner": "USER_OR_UNASSIGNED"}
 
 
@@ -123,19 +128,16 @@ def main():
                 "DR_USER_SNAPSHOT_CONTRACT_INVALID", "The snapshot request is incomplete")
         profile = json.loads(Path(profile_path).read_text())
         status = read_runtime(status_path)
-        disks = {disk["device"]: disk for disk in json.loads(Path(disk_map_path).read_text())["disks"]}
+        mapping = json.loads(Path(disk_map_path).read_text())
+        require(mapping.get("planUuid") == plan
+                and mapping.get("source", {}).get("externalRef") == request["sourceVmUuid"],
+                "DR_USER_SNAPSHOT_AUTHORITY_CHANGED", "The current replication map belongs to another Plan or VM")
         uri = os.environ.get("FTCTL_PROFILE_PRIMARY_URI", "qemu:///system")
         domain = request["sourceInstanceName"]
         require(run("virsh", "-c", uri, "domuuid", domain).lower() == request["sourceVmUuid"].lower(),
                 "DR_USER_SNAPSHOT_VM_MISMATCH", "The host domain does not belong to the protected VM")
-        baseline = None
-        if request["kind"] == "VOLUME":
-            device = re.sub(r"[^a-zA-Z0-9._-]", "_", str(request.get("device", "")))
-            path = Path(disk_map_path).parent / "checkpoints" / f"baseline-{device}.snap"
-            if path.is_file():
-                baseline = path.read_text().splitlines()[0]
-        evidence = classify(request, profile, status, disks, baseline, QmpClient(domain, uri=uri, timeout=12),
-                            publication_pending=Path(pending_path).exists())
+        evidence = classify(request, profile, status, mapping["disks"], Path(disk_map_path).parent / "checkpoints",
+                            QmpClient(domain, uri=uri, timeout=12), publication_pending=Path(pending_path).exists())
         require(not Path(pending_path).exists(), "DR_USER_SNAPSHOT_WORKER_BUSY",
                 "A newer checkpoint started publishing during inspection", retryable=True)
         updated = read_runtime(status_path)
