@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib" / "ftctl"))
 from dr_checkpoint import atomic_json, digest, CheckpointError, Backend
-from dr_checkpoint_store import execute, Store, storage_lock, overlay_guard
+from dr_checkpoint_store import execute, RetentionIndex, Store, storage_lock, overlay_guard
 
 
 class CleanupTest(unittest.TestCase):
@@ -48,6 +48,67 @@ class CleanupTest(unittest.TestCase):
         request = copy.deepcopy(self.request)
         request.update(selected=[{k: entry[k] for k in ["checkpointRef", "manifestSha256"]}], reason="test cleanup")
         return request
+
+    def test_versioned_prepare_and_commit_reconcile_without_touching_retained_sets(self):
+        request = dict(self.request, retentionProtocol=2, phase="prepare", budget=2)
+        prepared = execute(request)
+        self.assertEqual([1, 2], [e["sequence"] for e in prepared["sets"]])
+        self.assertTrue((self.root / ".ftctl-dr-checkpoints/plan-a/1/sda.qcow2").exists())
+        keys = ("checkpointRef", "manifestSha256", "producerRunUuid", "sequence")
+        selection = [{key: entry[key] for key in keys} for entry in prepared["sets"]]
+        result = execute(dict(request, phase="commit", selection=selection, reason="retention test"))
+        self.assertEqual(["DELETED", "DELETED"], [e["state"] for e in result["sets"]])
+        status = execute(dict(request, phase="status", selection=selection))
+        self.assertEqual(["DELETED", "DELETED"], [e["state"] for e in status["sets"]])
+        preview = execute(dict(request, phase="preview"))
+        self.assertEqual(0, preview["summary"]["candidateEstimate"])
+        self.assertEqual(2, preview["summary"]["recoverableFloor"])
+
+    def test_index_is_shared_and_updates_a_shard_without_loading_all_manifests(self):
+        request = dict(self.request, retentionProtocol=2, phase="preview")
+        before = execute(request)["summary"]
+        self.assertTrue(before["indexRebuilt"])
+        with patch.object(Store, "proofs", side_effect=AssertionError("unexpected manifest scan")):
+            self.assertFalse(execute(request)["summary"]["indexRebuilt"])
+            selected = execute(dict(request, phase="prepare", budget=1))["sets"][0]
+            keys = ("checkpointRef", "manifestSha256", "producerRunUuid", "sequence")
+            saved = execute(dict(request, phase="commit", reason="index update",
+                                 selection=[{key: selected[key] for key in keys}]))
+            self.assertEqual("DELETED", saved["sets"][0]["state"])
+            after = execute(request)["summary"]
+        self.assertEqual(before["indexGeneration"], after["indexGeneration"])
+        self.assertEqual(before["deleted"] + 1, after["deleted"])
+
+    def test_dirty_shard_rebuilds_from_current_journal(self):
+        request = dict(self.request, retentionProtocol=2, phase="preview")
+        before = execute(request)["summary"]
+        store = Store(request)
+        with RetentionIndex(store) as index, storage_lock(store.contract):
+            index.write(index.shard("ref-1"), {"generation": before["indexGeneration"], "dirty": True})
+            store.record(store.gc_key("ref-1"), {"state": "DELETING", "completed": []})
+        recovered = execute(request)["summary"]
+        self.assertTrue(recovered["indexRebuilt"])
+        self.assertNotEqual(before["indexGeneration"], recovered["indexGeneration"])
+        self.assertEqual(1, recovered["deleting"])
+
+    def test_reuse_checks_target_proof_and_increasing_cycle(self):
+        from dr_checkpoint import remember_verified_publication, try_reuse_publication, verify_reused_publication
+        store = Store(self.request)
+        previous = next(proof for proof in store.proofs() if proof["contract"]["checkpointSequence"] == 4)
+        context = dict(sourceShape="shape", exportGeneration=3)
+        remember_verified_publication(store, previous, context)
+        request = dict(previous["contract"], checkpointSequence=5, checkpointRef="ref-5")
+        ref = {key: previous[key] for key in ("contract", "manifestSha256")}
+        self.assertIsNone(try_reuse_publication(store, request, ref, dict(context, exportGeneration=4), None))
+        with storage_lock(store.contract):
+            receipt = try_reuse_publication(store, request, ref, context, None)
+        self.assertEqual("REUSED_VERIFIED", receipt["publication"])
+        self.assertEqual(ref, receipt["reusedCheckpoint"])
+        self.assertEqual(4, len(store.proofs()))
+        verify_reused_publication(receipt)
+        latest = execute(dict(self.request, retentionProtocol=2, phase="preview"))
+        point = next(entry for entry in latest["sets"] if entry["checkpointRef"] == "ref-4")
+        self.assertIn("ACTIVE_REFERENCE", point["protectedReasons"])
 
     def test_only_selected_set_removed_and_target_preserved(self):
         result = execute(self.select())

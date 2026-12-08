@@ -167,7 +167,86 @@ class Backend:
         atomic_json(paths[0].parent / "checkpoint-set.json", manifest)
 
 
-def publish(request, directory, backend=None, *, nutanix_baseline=None, disk_shape=None):
+VERIFIED_PUBLICATION_KEY = "ftctl-dr-verified-publication"
+
+
+def matching_physical_proof(store, contract, manifest_sha256):
+    proof = store.backend.shared_manifest(contract)
+    if proof is None or proof.get("state") != "COMMITTED" or proof.get("contract") != contract:
+        raise CheckpointError("DR_CHECKPOINT_COMMITTED_SET_MISSING")
+    store.validate(proof)
+    if proof["manifestSha256"] != manifest_sha256 or store.record(store.gc_key(contract["checkpointRef"])):
+        raise CheckpointError("DR_CHECKPOINT_EXPIRED_OR_MISMATCHED")
+    for disk in proof["records"]:
+        store.backend.verify(contract, disk)
+    return proof
+
+
+def remember_verified_publication(store, result, context):
+    if not context:
+        return
+    previous = store.record(VERIFIED_PUBLICATION_KEY) or {}
+    if previous.get("cycleSequence", 0) > result["contract"]["checkpointSequence"]:
+        return
+    physical = result.get("reusedCheckpoint")
+    contract = physical["contract"] if physical else result["contract"]
+    store.record(VERIFIED_PUBLICATION_KEY, {
+        "physicalContract": contract,
+        "physicalDigest": physical["manifestSha256"] if physical else result["manifestSha256"],
+        "cycleSequence": result["contract"]["checkpointSequence"],
+        "cycleContract": result["contract"],
+        "sourceShape": context["sourceShape"],
+        "exportGeneration": context["exportGeneration"],
+        "receipt": result if physical else None,
+    })
+
+
+def try_reuse_publication(store, contract, previous, context, disk_shape):
+    latest = store.record(VERIFIED_PUBLICATION_KEY) or {}
+    if not context or not previous or not latest:
+        return None
+    if latest.get("cycleContract") == contract and latest.get("receipt"):
+        result = latest["receipt"]
+        matching_physical_proof(store, result["reusedCheckpoint"]["contract"],
+                                result["reusedCheckpoint"]["manifestSha256"])
+        return result
+    if (latest["cycleSequence"] + 1 != contract["checkpointSequence"]
+            or latest["cycleContract"]["producerRunUuid"] != contract["producerRunUuid"]
+            or latest["physicalContract"]["disks"] != contract["disks"]
+            or latest["physicalDigest"] != previous.get("manifestSha256")
+            or latest["physicalContract"] != previous.get("contract")
+            or latest["sourceShape"] != context["sourceShape"]
+            or latest["exportGeneration"] != context["exportGeneration"]):
+        return None
+    try:
+        proof = matching_physical_proof(store, latest["physicalContract"], latest["physicalDigest"])
+    except (CheckpointError, SnapshotOwnershipError, qcow.CheckpointError, OSError, ValueError, KeyError):
+        return None
+    shape_generation = (disk_shape or {}).get("generation")
+    if proof.get("diskShapeGeneration") != shape_generation:
+        return None
+    reused = {"state": "COMMITTED", "contract": contract, "publication": "REUSED_VERIFIED",
+              "reusedCheckpoint": {"contract": proof["contract"], "manifestSha256": proof["manifestSha256"]}}
+    if shape_generation is not None:
+        reused["diskShapeGeneration"] = shape_generation
+    reused["manifestSha256"] = digest(reused)
+    remember_verified_publication(store, reused, context)
+    return reused
+
+
+def verify_reused_publication(result):
+    from dr_checkpoint_store import Store
+    physical = result["reusedCheckpoint"]
+    store = Store(result["contract"])
+    with store.backend.storage_lock(result["contract"]):
+        current = store.record(VERIFIED_PUBLICATION_KEY) or {}
+        if current.get("receipt") != result:
+            raise CheckpointError("DR_CHECKPOINT_REUSE_RECEIPT_STALE")
+        matching_physical_proof(store, physical["contract"], physical["manifestSha256"])
+
+
+def publish(request, directory, backend=None, *, nutanix_baseline=None, disk_shape=None,
+            reuse=None, context=None):
     contract = identity(request)
     backend = backend or Backend()
     directory = Path(directory)
@@ -177,7 +256,7 @@ def publish(request, directory, backend=None, *, nutanix_baseline=None, disk_sha
     with (backend.storage_lock(contract) if hasattr(backend, "storage_lock") else contextlib.nullcontext()), (directory / "publication.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if isinstance(backend, Backend):
-            from dr_checkpoint_store import Store
+            from dr_checkpoint_store import RetentionIndex, Store
             store = Store(contract)
             if store.record(store.gc_key(contract["checkpointRef"])):
                 raise CheckpointError("DR_CHECKPOINT_EXPIRED")
@@ -191,6 +270,10 @@ def publish(request, directory, backend=None, *, nutanix_baseline=None, disk_sha
         if nutanix_baseline is not None:
             from dr_nutanix_baseline import confirm_for_publication
             promote_baseline = confirm_for_publication(store, contract, nutanix_baseline, result)
+        if result is None and isinstance(backend, Backend) and nutanix_baseline is None:
+            reused = try_reuse_publication(store, contract, reuse, context, disk_shape)
+            if reused:
+                return reused
         if result is not None:
             proof = dict(result)
             supplied = proof.pop("manifestSha256", None)
@@ -222,7 +305,14 @@ def publish(request, directory, backend=None, *, nutanix_baseline=None, disk_sha
         if shape_generation is not None:
             result["diskShapeGeneration"] = shape_generation
         result["manifestSha256"] = digest(result)
-        backend.shared_manifest(contract, result)
+        if isinstance(backend, Backend):
+            with RetentionIndex(store) as index, index.update(contract["checkpointRef"]):
+                backend.shared_manifest(contract, result)
+                # Backend writes RBD image metadata outside Store's in-process read cache.
+                store.meta = None
+            remember_verified_publication(store, result, context)
+        else:
+            backend.shared_manifest(contract, result)
         if promote_baseline:
             from dr_nutanix_baseline import commit_baseline
             commit_baseline(store, nutanix_baseline, result)
@@ -343,7 +433,8 @@ def main():
             result = restore(request, args.directory)
         else:
             result = publish(request.get("request", request), args.directory,
-                             nutanix_baseline=request.get("nutanixBaseline"), disk_shape=request.get("diskShape"))
+                             nutanix_baseline=request.get("nutanixBaseline"), disk_shape=request.get("diskShape"),
+                             reuse=request.get("reuse"), context=request.get("publicationContext"))
         print(json.dumps(result, separators=(",", ":")))
     except (CheckpointError, SnapshotOwnershipError, qcow.CheckpointError, OSError,
             ValueError, KeyError, subprocess.SubprocessError) as exc:

@@ -2999,7 +2999,13 @@ ftctl_dr_scheduler_worker() {
           "plan=${plan} run=${cycle_run} sequence=${sequence} reason=previous_baseline_cleanup_pending"
       fi
     fi
-    ftctl_dr_scheduler_append_restore_point "${restore_points_path}" "${plan}" "${cycle_run}" "${sequence}" "${cycle_type}" "${driver}" "${manifest_path}" "${checkpoint_path}" "${cycle_wall_duration_seconds}" || return $?
+    local checkpoint_publication="SEALED_NEW"
+    if [[ "$(ftctl_dr_scheduler_checkpoint_value "${checkpoint_path}" publication || true)" == "REUSED_VERIFIED" ]]; then
+      checkpoint_publication="REUSED_VERIFIED"
+      checkpoint_ref="$(jq -er '.reusedCheckpoint.contract.checkpointRef' "${checkpoint_path}")" || return 108
+    else
+      ftctl_dr_scheduler_append_restore_point "${restore_points_path}" "${plan}" "${cycle_run}" "${sequence}" "${cycle_type}" "${driver}" "${manifest_path}" "${checkpoint_path}" "${cycle_wall_duration_seconds}" || return $?
+    fi
     if ftctl_dr_checkpoint_enabled "${profile_file}"; then
       rm -f "${checkpoint_pending_path}"
     fi
@@ -3115,6 +3121,7 @@ ftctl_dr_scheduler_worker() {
       "latest_completed_baseline_generation=${baseline_generation}" \
       "latest_completed_cycle_token=${cycle_token}" \
       "latest_completed_cycle_metrics_path=${cycle_metrics_path}" \
+      "latest_completed_checkpoint_publication=${checkpoint_publication}" \
       "latest_completed_nbd_teardown_state=${nbd_teardown_state}" \
       "latest_completed_nbd_teardown_started_at_ms=${nbd_teardown_started_at_ms}" \
       "latest_completed_nbd_teardown_completed_at_ms=${nbd_teardown_completed_at_ms}" \
