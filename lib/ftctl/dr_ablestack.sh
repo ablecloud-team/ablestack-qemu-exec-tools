@@ -2970,7 +2970,12 @@ ftctl_dr_ablestack_incremental_once() {
     ftctl_dr_ablestack_rbd_snapshot verify-if-recorded "${source_spec}" "${previous}" "${plan}" "${device}" source || return $?
     current="$(ftctl_dr_ablestack_create_rbd_cycle_snapshot "${plan}" "${FTCTL_DR_PRODUCER_RUN_UUID:-${run}}" \
       "${sequence}" "${source_spec}" "${device}" "${previous}")" || return $?
-    changed_bytes="$(rbd diff --from-snap "${previous}" --format json "${source_spec}@${current}" 2>/dev/null | python3 -c 'import json,sys; print(sum(int(x.get("length",0)) for x in json.load(sys.stdin)))' 2>/dev/null || printf '0')"
+    local diff_output
+    if ! diff_output="$(rbd diff --from-snap "${previous}" --format json "${source_spec}@${current}")" ||
+       ! changed_bytes="$(ftctl_dr_ablestack_changed_extent_bytes <<< "${diff_output}")"; then
+      ftctl_dr_ablestack_rbd_snapshot prune "${source_spec}" "${current}" "${plan}" "${device}" source || true
+      return 114
+    fi
     total_changed_bytes="$((total_changed_bytes + changed_bytes))"
     ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
     import_command="$(ftctl_dr_ablestack_remote_snapshot_command import-diff "${target_spec}" "${current}" "${plan}" "${device}" target "ftctl:${plan}:${FTCTL_DR_PRODUCER_RUN_UUID:-${run}}:${sequence}" "${dr_write_authority:-0}")"
@@ -2990,7 +2995,7 @@ ftctl_dr_ablestack_incremental_once() {
       "plan=${plan} run=${run} device=${device} from=${previous} to=${current} bytes=${changed_bytes}"
   done < <(ftctl_dr_ablestack_disk_rows "${disk_map}")
   completed_at="$(ftctl_now_iso8601)"
-  effective_mode="$(ftctl_dr_ablestack_incremental_effective_mode "${total_changed_bytes}")"
+  effective_mode="$(ftctl_dr_ablestack_incremental_effective_mode "${total_changed_bytes}")" || return $?
   ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
   ftctl_dr_ablestack_write_manifest "${disk_map}" "${manifest_path}.records.jsonl" "${manifest_path}" "incremental-complete" || return $?
   ftctl_dr_ablestack_write_checkpoint "${disk_map}" "${manifest_path}" "${checkpoint_path}" "TARGET_READY" \
@@ -2998,9 +3003,17 @@ ftctl_dr_ablestack_incremental_once() {
     "${sequence}" 0 0 || return $?
 }
 
+ftctl_dr_ablestack_changed_extent_bytes() {
+  python3 -c 'import json, sys
+extents = json.load(sys.stdin)
+if not isinstance(extents, list) or any(type(e["length"]) is not int or e["length"] <= 0 for e in extents):
+    raise ValueError("invalid RBD extent evidence")
+print(sum(e["length"] for e in extents))'
+}
+
 ftctl_dr_ablestack_incremental_effective_mode() {
-  local changed_bytes="${1-0}"
-  [[ "${changed_bytes}" =~ ^[0-9]+$ ]] || changed_bytes=0
+  local changed_bytes="${1-}"
+  [[ "${changed_bytes}" =~ ^[0-9]+$ ]] || return 114
   if [[ "${changed_bytes}" == "0" ]]; then
     printf 'NO_CHANGE\n'
   else
@@ -3039,8 +3052,11 @@ ftctl_dr_ablestack_qcow2_incremental_once() {
         "${disk_map}" "${disk_json}" "$((disk_index - 1))" "${disk_count}" result || rc=$?
     fi
     [[ "${rc}" == "0" ]] || return "${rc}"
-    changed_bytes="$(python3 -c 'import json,sys; print(int(json.loads(sys.argv[1]).get("changedBytes",0)))' "${result}" 2>/dev/null || printf '0')"
-    [[ "${changed_bytes}" =~ ^[0-9]+$ ]] || changed_bytes=0
+    changed_bytes="$(python3 -c 'import json, sys
+value = json.loads(sys.argv[1])["changedBytes"]
+if type(value) is not int or value < 0:
+    raise ValueError("invalid QCOW2 changed-bytes evidence")
+print(value)' "${result}")" || return 114
     total_changed_bytes=$((total_changed_bytes + changed_bytes))
     device="$(ftctl_dr_ablestack_disk_json_field "${disk_json}" device)"
     ftctl_log_event "dr-runtime" "dr.ablestack.incremental_disk" "ok" "" "" \
@@ -3052,7 +3068,7 @@ ftctl_dr_ablestack_qcow2_incremental_once() {
     ftctl_dr_ablestack_clear_qcow2_source_baselines "${plan}" "${sequence}" "${disk_map}" || return $?
   fi
   completed_at="$(ftctl_now_iso8601)"
-  effective_mode="$(ftctl_dr_ablestack_incremental_effective_mode "${total_changed_bytes}")"
+  effective_mode="$(ftctl_dr_ablestack_incremental_effective_mode "${total_changed_bytes}")" || return $?
   ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
   ftctl_dr_ablestack_write_manifest "${disk_map}" "${manifest_path}.records.jsonl" "${manifest_path}" "incremental-complete" || return $?
   ftctl_dr_ablestack_write_checkpoint "${disk_map}" "${manifest_path}" "${checkpoint_path}" "TARGET_READY" \
@@ -3112,7 +3128,10 @@ ftctl_dr_ablestack_site_agent_incremental_once() (
       [[ "${baseline_rc}" != "91" ]] || return 91
       return "${diff_rc}"
     fi
-    changed_bytes="$(python3 -c 'import json,sys; print(sum(int(x.get("length",0)) for x in json.load(open(sys.argv[1]))))' "${diff_json}")"
+    if ! changed_bytes="$(ftctl_dr_ablestack_changed_extent_bytes < "${diff_json}")"; then
+      rm -f -- "${diff_json}"
+      return 114
+    fi
     total_changed_bytes="$((total_changed_bytes + changed_bytes))"
     local apply_rc=0
     ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
@@ -3147,7 +3166,7 @@ ftctl_dr_ablestack_site_agent_incremental_once() (
   done
   completed_at="$(ftctl_now_iso8601)"
   disk_count="$(ftctl_dr_ablestack_disk_count "${disk_map}")" || return $?
-  effective_mode="$(ftctl_dr_ablestack_incremental_effective_mode "${total_changed_bytes}")"
+  effective_mode="$(ftctl_dr_ablestack_incremental_effective_mode "${total_changed_bytes}")" || return $?
   ftctl_dr_ablestack_check_cycle_write "${plan}" || return $?
   ftctl_dr_ablestack_write_manifest "${disk_map}" "${manifest_path}.records.jsonl" "${manifest_path}" "incremental-complete" || return $?
   ftctl_dr_ablestack_write_checkpoint "${disk_map}" "${manifest_path}" "${checkpoint_path}" "TARGET_READY" \

@@ -49,6 +49,40 @@ class CleanupTest(unittest.TestCase):
         request.update(selected=[{k: entry[k] for k in ["checkpointRef", "manifestSha256"]}], reason="test cleanup")
         return request
 
+    def test_versioned_prepare_and_commit_reconcile_without_touching_retained_sets(self):
+        request = dict(self.request, retentionProtocol=2, phase="prepare", budget=2)
+        prepared = execute(request)
+        self.assertEqual([1, 2], [e["sequence"] for e in prepared["sets"]])
+        self.assertTrue((self.root / ".ftctl-dr-checkpoints/plan-a/1/sda.qcow2").exists())
+        keys = ("checkpointRef", "manifestSha256", "producerRunUuid", "sequence")
+        selection = [{key: entry[key] for key in keys} for entry in prepared["sets"]]
+        result = execute(dict(request, phase="commit", selection=selection, reason="retention test"))
+        self.assertEqual(["DELETED", "DELETED"], [e["state"] for e in result["sets"]])
+        status = execute(dict(request, phase="status", selection=selection))
+        self.assertEqual(["DELETED", "DELETED"], [e["state"] for e in status["sets"]])
+        preview = execute(dict(request, phase="preview"))
+        self.assertEqual(0, preview["summary"]["candidateEstimate"])
+        self.assertEqual(2, preview["summary"]["recoverableFloor"])
+
+    def test_reuse_checks_target_proof_and_increasing_cycle(self):
+        from dr_checkpoint import remember_verified_publication, try_reuse_publication, verify_reused_publication
+        store = Store(self.request)
+        previous = next(proof for proof in store.proofs() if proof["contract"]["checkpointSequence"] == 4)
+        context = dict(sourceShape="shape", exportGeneration=3)
+        remember_verified_publication(store, previous, context)
+        request = dict(previous["contract"], checkpointSequence=5, checkpointRef="ref-5")
+        ref = {key: previous[key] for key in ("contract", "manifestSha256")}
+        self.assertIsNone(try_reuse_publication(store, request, ref, dict(context, exportGeneration=4), None))
+        with storage_lock(store.contract):
+            receipt = try_reuse_publication(store, request, ref, context, None)
+        self.assertEqual("REUSED_VERIFIED", receipt["publication"])
+        self.assertEqual(ref, receipt["reusedCheckpoint"])
+        self.assertEqual(4, len(store.proofs()))
+        verify_reused_publication(receipt)
+        latest = execute(dict(self.request, retentionProtocol=2, phase="preview"))
+        point = next(entry for entry in latest["sets"] if entry["checkpointRef"] == "ref-4")
+        self.assertIn("ACTIVE_REFERENCE", point["protectedReasons"])
+
     def test_only_selected_set_removed_and_target_preserved(self):
         result = execute(self.select())
         self.assertEqual("DELETED", next(e for e in result["sets"] if e["sequence"] == 1)["state"])

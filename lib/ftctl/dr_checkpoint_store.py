@@ -7,6 +7,7 @@ import contextlib
 import concurrent.futures
 import fcntl
 import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -256,6 +257,8 @@ class Store:
                         except ValueError:
                             stamp = datetime.datetime.strptime(found["timestamp"], "%a %b %d %H:%M:%S %Y")
                         entry["createdEpoch"] = stamp.timestamp()
+                    if locator not in self.children:
+                        self.children[locator] = json.loads(command("rbd", "children", locator, "--format", "json") or "[]")
                     children = self.children[locator]
                     if isinstance(children, Exception):
                         raise children
@@ -400,8 +403,162 @@ def automatic_cleanup(store, pairs, attempt, check):
     return receipt
 
 
+RETENTION_PROTOCOL = 2
+MAX_CLEANUP_SETS = 10
+FILE_BATCH_BYTES = 64 * 1024 ** 3
+BATCH_SECONDS = 25
+
+
+def proof_identity(proof):
+    contract = proof["contract"]
+    return {"checkpointRef": contract["checkpointRef"], "manifestSha256": proof["manifestSha256"],
+            "producerRunUuid": contract["producerRunUuid"], "sequence": contract["checkpointSequence"]}
+
+
+def retention_inventory(store, count):
+    """Only validate the recent retention floor and requested page/selection on storage."""
+    from dr_checkpoint import CheckpointError, VERIFIED_PUBLICATION_KEY
+    proofs = sorted(store.proofs(), key=lambda p: (p["createdEpoch"], p["contract"]["checkpointSequence"],
+                                                  p["contract"]["checkpointRef"]), reverse=True)
+    journal = {}
+    candidates = []
+    keep = set()
+    for proof in proofs:
+        ref = proof["contract"]["checkpointRef"]
+        try:
+            store.validate(proof)
+        except (CheckpointError, KeyError, TypeError, ValueError):
+            continue
+        state = (store.record(store.gc_key(ref)) or {}).get("state", "COMMITTED")
+        journal[ref] = state
+        candidates.append(proof)
+        if state == "COMMITTED" and len(keep) < count:
+            entry = store.inspect(proof)
+            if not ({"ARTIFACT_UNVERIFIED", "RBD_OWNERSHIP_LEGACY"} & set(entry["protectedReasons"])):
+                keep.add(ref)
+    latest = store.record(VERIFIED_PUBLICATION_KEY) or {}
+    protected = set(store.request.get("protectedRefs", []))
+    if latest:
+        protected.add(latest["physicalContract"]["checkpointRef"])
+    return candidates, journal, keep, protected, len(proofs) - len(candidates)
+
+
+def classify_entry(store, proof, keep, protected, cutoff, floor):
+    entry = store.inspect(proof)
+    if entry["state"] == "DELETED":
+        entry["eligible"] = False
+        return entry
+    ref = entry["checkpointRef"]
+    if ref in keep:
+        entry["protectedReasons"].append("RETENTION_COUNT")
+    if ref in protected:
+        entry["protectedReasons"].append("ACTIVE_REFERENCE")
+    if cutoff and (not entry["createdEpoch"] or entry["createdEpoch"] >= cutoff):
+        entry["protectedReasons"].append("RETENTION_AGE")
+    if not floor:
+        entry["protectedReasons"].append("RECOVERABLE_FLOOR_UNVERIFIED")
+    entry["eligible"] = not entry["protectedReasons"]
+    return entry
+
+
+def execute_retention(request):
+    from dr_checkpoint import CheckpointError, digest
+    phase = request.get("phase")
+    count, days = request.get("keepCount"), request.get("keepDays")
+    limit, offset = request.get("limit", 30), request.get("offset", 0)
+    selection = request.get("selection", [])
+    if (phase not in {"preview", "prepare", "commit", "status"}
+            or type(count) is not int or not 2 <= count <= 10000
+            or type(days) is not int or not 0 <= days <= 36500
+            or type(limit) is not int or not 1 <= limit <= 100
+            or type(offset) is not int or offset < 0
+            or not isinstance(selection, list) or len(selection) > MAX_CLEANUP_SETS):
+        raise CheckpointError("DR_CHECKPOINT_POLICY_INVALID")
+    refs = [item.get("checkpointRef") for item in selection]
+    if len(set(refs)) != len(refs) or (phase == "preview" and refs):
+        raise CheckpointError("DR_CHECKPOINT_SELECTION_INVALID")
+    budget = request.get("budget", MAX_CLEANUP_SETS)
+    if type(budget) is not int or not 1 <= budget <= MAX_CLEANUP_SETS or len(refs) > budget:
+        raise CheckpointError("DR_CHECKPOINT_BUDGET_INVALID")
+    if phase == "commit" and (not refs or not str(request.get("reason", "")).strip()):
+        raise CheckpointError("DR_CHECKPOINT_SELECTION_INVALID")
+    store = Store(request)
+    result = {"state": "READY", "planUuid": request["planUuid"], "retentionProtocol": RETENTION_PROTOCOL,
+              "sets": [], "physicalBytesMeaning": "ALLOCATED_NOT_EXCLUSIVE" if store.file else "UNAVAILABLE"}
+    if phase == "status":
+        for item in selection:
+            ref = item["checkpointRef"]
+            proof = store.record("ftctl-dr-set-" + digest(ref)[:32])
+            if not proof or proof_identity(proof) != item:
+                continue
+            store.validate(proof)
+            result["sets"].append(store.inspect(proof))
+        return result
+
+    cutoff = time.time() - days * 86400 if days else 0
+    guard = storage_lock(store.contract) if phase == "commit" else contextlib.nullcontext(lambda: None)
+    with guard as check:
+        started = time.monotonic()
+        proofs, journal, keep, protected, invalid = retention_inventory(store, count)
+        floor = len(keep) >= count
+        lookup = {proof["contract"]["checkpointRef"]: proof for proof in proofs}
+        possible = [p for p in reversed(proofs) if journal[p["contract"]["checkpointRef"]] != "DELETED"
+                    and p["contract"]["checkpointRef"] not in keep | protected and p["createdEpoch"] < (cutoff or float("inf"))]
+        if phase == "preview":
+            # Page only the requested category. Counts are metadata estimates until media is checked.
+            view = request.get("view", "active")
+            rows = (possible if view == "candidates" else
+                    [p for p in proofs if (journal[p["contract"]["checkpointRef"]] == "DELETED") == (view == "deleted")])
+            result["sets"] = [classify_entry(store, proof, keep, protected, cutoff, floor)
+                              for proof in rows[offset:offset + limit]]
+            result["summary"] = {"total": len(rows), "recoverableFloor": len(keep),
+                                 "candidateEstimate": len(possible), "invalidManifests": invalid,
+                                 "deleted": sum(state == "DELETED" for state in journal.values()),
+                                 "deleting": sum(state == "DELETING" for state in journal.values()),
+                                 "oldestCandidateEpoch": possible[0]["createdEpoch"] if possible else None,
+                                 "measuredAt": int(time.time() * 1000)}
+            if store.file and store.root.exists():
+                stat = os.statvfs(store.root)
+                result["summary"].update(storageCapacityBytes=stat.f_blocks * stat.f_frsize,
+                                         storageAvailableBytes=stat.f_bavail * stat.f_frsize)
+            return result
+
+        chosen = [(lookup.get(ref), item) for ref, item in zip(refs, selection)] if selection else [
+            (proof, proof_identity(proof)) for proof in possible[offset:offset + 60]]
+        if phase == "prepare":
+            result["nextCandidateOffset"] = offset + 60 if offset + 60 < len(possible) else 0
+        allocated = 0
+        for proof, item in chosen:
+            expected = proof_identity(proof) if proof else {}
+            matches = (expected and all(expected.get(key) == item.get(key) for key in
+                       ("checkpointRef", "manifestSha256"))) if phase == "prepare" else expected == item
+            if not matches:
+                result["sets"].append(dict(item, state="UNVERIFIED", eligible=False))
+                continue
+            entry = classify_entry(store, proof, keep, protected, cutoff, floor)
+            if phase == "commit" and entry["state"] != "DELETED" and entry["eligible"]:
+                if time.monotonic() - started >= BATCH_SECONDS or (
+                        allocated and allocated + (entry["allocatedBytes"] or 0) > FILE_BATCH_BYTES):
+                    entry["deferred"] = True
+                else:
+                    allocated += entry["allocatedBytes"] or 0
+                    try:
+                        entry = store.delete(proof, entry, check)
+                    except (RuntimeError, OSError, ValueError) as exc:
+                        entry = store.inspect(proof)
+                        entry.update(error=str(exc)[:500], eligible=False)
+            if phase == "prepare" and not selection and not entry["eligible"]:
+                continue
+            result["sets"].append(entry)
+            if len(result["sets"]) >= budget:
+                break
+        return result
+
+
 def execute(request, *, detached=False):
     from dr_checkpoint import CheckpointError
+    if not detached and request.get("retentionProtocol") == RETENTION_PROTOCOL:
+        return execute_retention(request)
     selected = request.get("selected", [])
     attempt = request.get("automatic")
     if attempt is not None:
