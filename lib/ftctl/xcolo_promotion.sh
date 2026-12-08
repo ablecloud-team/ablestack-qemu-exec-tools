@@ -80,12 +80,16 @@ ftctl_xcolo_promote_secondary() (
     return 0
   fi
 
-  lock="$(ftctl_lock_path_for_command "failover" "${standby}")"
+  lock="$(ftctl_lock_path_for_command "failover" "${source}")"
   CLI_COMMAND="failover" CLI_VM="${standby}" ftctl_lock_acquire "${lock}" >/dev/null || {
     ftctl_xcolo_promotion_reply fail promotion_locked "${standby}" "${operation}"
     return 1
   }
   trap ftctl_lock_release EXIT
+  if ! ftctl_xcolo_overlay_gc_call "${source}" check-reuse "${generation}" >/dev/null; then
+    ftctl_xcolo_promotion_reply fail generation_already_retired "${standby}" "${operation}"
+    return 1
+  fi
   ftctl_virsh 5 path_uuid _lookup_error rc -- -c "qemu:///system" domuuid "${standby}" || true
   if [[ "${rc}" != "0" || "${path_uuid}" != "${uuid}" ]]; then
     ftctl_xcolo_promotion_reply fail secondary_identity_mismatch "${standby}" "${operation}"

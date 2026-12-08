@@ -67,6 +67,8 @@ install -m 0644 etc/ablestack-ftctl-nbd.conf %{buildroot}/etc/modprobe.d/ablesta
 install -d %{buildroot}%{_unitdir}
 install -m 0644 lib/ftctl/systemd/ablestack-vm-ftctl.service %{buildroot}%{_unitdir}/ablestack-vm-ftctl.service
 install -m 0644 lib/ftctl/systemd/ablestack-vm-ftctl.timer %{buildroot}%{_unitdir}/ablestack-vm-ftctl.timer
+install -m 0644 lib/ftctl/systemd/ablestack-vm-ftctl-overlay-gc.service %{buildroot}%{_unitdir}/ablestack-vm-ftctl-overlay-gc.service
+install -m 0644 lib/ftctl/systemd/ablestack-vm-ftctl-overlay-gc.timer %{buildroot}%{_unitdir}/ablestack-vm-ftctl-overlay-gc.timer
 install -m 0644 lib/ftctl/systemd/ablestack-vm-ftctl-dr@.service %{buildroot}%{_unitdir}/ablestack-vm-ftctl-dr@.service
 
 install -d %{buildroot}%{_datadir}/bash-completion/completions
@@ -75,6 +77,7 @@ install -m 0644 completions/%{name} %{buildroot}%{_datadir}/bash-completion/comp
 %post
 %systemd_post ablestack-vm-ftctl.service
 %systemd_post ablestack-vm-ftctl.timer
+%systemd_post ablestack-vm-ftctl-overlay-gc.timer
 if [ -x /usr/local/bin/ablestack_vm_ftctl_firewalld ]; then
   /usr/local/bin/ablestack_vm_ftctl_firewalld apply >/dev/null 2>&1 || true
 fi
@@ -114,10 +117,12 @@ fi
 %preun
 %systemd_preun ablestack-vm-ftctl.service
 %systemd_preun ablestack-vm-ftctl.timer
+%systemd_preun ablestack-vm-ftctl-overlay-gc.timer
 
 %postun
 %systemd_postun_with_restart ablestack-vm-ftctl.service
 %systemd_postun_with_restart ablestack-vm-ftctl.timer
+%systemd_postun_with_restart ablestack-vm-ftctl-overlay-gc.timer
 if [ "$1" -eq 0 ] && [ -x /usr/local/bin/ablestack_vm_ftctl_firewalld ]; then
   /usr/local/bin/ablestack_vm_ftctl_firewalld remove >/dev/null 2>&1 || true
 fi
@@ -141,6 +146,8 @@ fi
 %config(noreplace) /etc/modprobe.d/ablestack-ftctl-nbd.conf
 %{_unitdir}/ablestack-vm-ftctl.service
 %{_unitdir}/ablestack-vm-ftctl.timer
+%{_unitdir}/ablestack-vm-ftctl-overlay-gc.service
+%{_unitdir}/ablestack-vm-ftctl-overlay-gc.timer
 %{_unitdir}/ablestack-vm-ftctl-dr@.service
 %{_datadir}/bash-completion/completions/%{name}
 

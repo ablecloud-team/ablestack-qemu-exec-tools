@@ -254,13 +254,13 @@ def peer_uri(value):
     return value
 
 
-def guard(paths, peers):
+def guard(paths, peers, extra_dirs=()):
     """Fail closed when a domain, QMP, file or backing reference cannot be checked."""
     if not paths:
         return
     names = {str(p) for p in paths} | {p.name for p in paths if ".ftctl-before-failback-" in p.name}
     inodes = {tuple(identity(p)) for p in paths}
-    all_dirs = {p.parent for p in paths}
+    all_dirs = {p.parent for p in paths} | set(extra_dirs)
     for uri in [LOCAL, *map(peer_uri, peers)]:
         ctl = Domain(uri, "")
         active = set(ctl.virsh("list", "--name").splitlines())
@@ -323,6 +323,13 @@ def guard(paths, peers):
                     backing = stream.read(length).decode("utf-8", "surrogateescape")
                     if any(n in backing for n in names):
                         raise ReleaseError("a QCOW2 image references the recovery member")
+                    if not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", backing):
+                        try:
+                            backing_stat = (path.parent / backing).stat()
+                            if (backing_stat.st_dev, backing_stat.st_ino) in inodes:
+                                raise ReleaseError("a QCOW2 image references the recovery member")
+                        except FileNotFoundError:
+                            continue
 
 
 def archive_root(pool_uuid):

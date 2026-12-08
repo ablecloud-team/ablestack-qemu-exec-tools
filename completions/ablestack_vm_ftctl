@@ -22,7 +22,7 @@ _ablestack_vm_ftctl()
   _init_completion -n : || return
 
   local -a commands=(
-    protect status reconcile failover failover-prepare failback failback-sync failback-reprotect unprotect fence-confirm fence-clear
+    protect status reconcile overlay-gc failover failover-prepare failback failback-sync failback-reprotect unprotect fence-confirm fence-clear
     pause-protection resume-protection check health
     dr-plan-apply dr-sync-start dr-sync-pause dr-sync-resume dr-test-failover dr-test-cleanup
     dr-failover dr-failback dr-reprotect dr-target-materialized dr-cutover-commit dr-release dr-status dr-transition-preflight dr-capabilities dr-cancel

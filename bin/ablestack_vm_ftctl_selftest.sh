@@ -80,6 +80,10 @@ source "${LIB_BASE}/ftctl/dr_key.sh"
 source "${LIB_BASE}/ftctl/standby.sh"
 # shellcheck source=/dev/null
 source "${LIB_BASE}/ftctl/xcolo.sh"
+# shellcheck source=/dev/null
+source "${LIB_BASE}/ftctl/xcolo_overlay_gc.sh"
+FTCTL_LIB_BASE="${LIB_BASE}"
+FTCTL_SELF_BIN="${SELFTEST_INSTALLED_CLI:-${ROOT_DIR}/bin/ablestack_vm_ftctl.sh}"
 source "${LIB_BASE}/ftctl/xcolo_promotion.sh"
 # shellcheck source=/dev/null
 source "${LIB_BASE}/ftctl/fencing.sh"

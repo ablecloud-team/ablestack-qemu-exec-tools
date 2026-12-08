@@ -1,0 +1,9 @@
+[Unit]
+Description=Retry reclamation of retired ABLESTACK FT overlays
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target

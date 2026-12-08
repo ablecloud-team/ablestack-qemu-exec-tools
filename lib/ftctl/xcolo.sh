@@ -6734,6 +6734,8 @@ ftctl_xcolo_recover_runtime_convergence_failure() {
     "cloud_runtime_restore_needs_reconcile=yes" \
     "xcolo_last_runtime_error=${reason}" \
     "last_error=${reason}"
+  ftctl_xcolo_overlay_gc_generation_event "${vm}" claim || true
+  ftctl_xcolo_overlay_gc_generation_event "${vm}" unused_rollback || true
   ftctl_log_event "colo" "xcolo.runtime_recover" "ok" "${vm}" "" \
     "cause=${reason}"
 }
@@ -13341,6 +13343,8 @@ ftctl_xcolo_rollback_block_primary_create_failure() {
     "peer_domain_expected=false" \
     "xcolo_last_runtime_error=${reason}" \
     "last_error=${reason}"
+  ftctl_xcolo_overlay_gc_generation_event "${vm}" claim || true
+  ftctl_xcolo_overlay_gc_generation_event "${vm}" unused_rollback || true
   ftctl_log_event "colo" "block_conversion.rollback" "ok" "${vm}" "" "cause=${reason}"
 }
 
@@ -14301,8 +14305,10 @@ ftctl_xcolo_execute_block_cold_conversion() {
   ftctl_log_event "colo" "block_conversion.start" "ok" "${vm}" "" \
     "primary_generated=${primary_generated_xml} standby_generated=${standby_generated_xml}"
 
+  ftctl_xcolo_overlay_gc_begin "${vm}" "${primary_generated_xml}" "${standby_generated_xml}" "${disk_plan}" || return 1
   if ftctl_xcolo_using_live_reprotection "${vm}"; then
     live=yes
+    ftctl_xcolo_overlay_gc_generation_event "${vm}" exposed || return 1
     if ! ftctl_xcolo_live_primary_graph "${vm}" attach "${disk_plan}"; then
       ftctl_state_set "${vm}" "last_error=xcolo_live_primary_graph_attach_failed"
       return 1
@@ -14522,6 +14528,7 @@ ftctl_xcolo_execute_block_cold_conversion() {
       "target=${target} primary_overlay=${primary_overlay} secondary_hidden=${secondary_hidden} secondary_active=${secondary_active} secondary_baseline_format=${secondary_baseline_format}"
   done
 
+  ftctl_xcolo_overlay_gc_generation_event "${vm}" claim || true
   ftctl_xcolo_apply_startup_disk_graphs "${vm}" "${primary_generated_xml}" "${standby_generated_xml}" "${disk_runtime}" "${primary_qemu_args}" "${secondary_qemu_args}" || {
     startup_error="$(ftctl_state_get "${vm}" "last_error" 2>/dev/null || true)"
     [[ -n "${startup_error}" ]] || startup_error="xcolo_startup_disk_graph_prepare_failed"
@@ -14581,6 +14588,10 @@ ftctl_xcolo_execute_block_cold_conversion() {
     ftctl_state_set "${vm}" "conversion_stage=primary_vhost_guard_passed"
     ftctl_xcolo_require_primary_netdev_vhost_off "${vm}" || return 1
   else
+    ftctl_xcolo_overlay_gc_generation_event "${vm}" exposed || {
+      ftctl_xcolo_rollback_startup_gate_failure "${vm}" "xcolo_overlay_owner_record_failed" || true
+      return 1
+    }
     bootstrap_max="$(ftctl_xcolo_bootstrap_generation_attempts)"
     bootstrap_success="0"
     bootstrap_error=""
@@ -16134,6 +16145,11 @@ ftctl_xcolo_complete_cutback_reprotection() {
     "active_side=primary" "protection_state=colo_running" "transport_state=mirroring" "fencing_state=clear" \
     "last_error=" "xcolo_failback_stage=complete" "xcolo_failback_retry=" || return 1
   ftctl_xcolo_seal_failback_retention "${vm}"
+  local previous
+  previous="$(ftctl_state_get "${vm}" xcolo_failback_from_generation 2>/dev/null || true)"
+  if [[ -n "${previous}" && "${previous}" != "${generation}" ]]; then
+    ftctl_xcolo_overlay_gc_generation_event "${vm}" superseded "${previous}" || true
+  fi
   ftctl_log_event failback xcolo.failback.block ok "${vm}" "" "reason=cutback_complete generation=${generation}"
 }
 

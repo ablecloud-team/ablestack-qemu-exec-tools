@@ -47,3 +47,10 @@ FTCTL은 오버레이를 만들 때 각 호스트에 세대 매니페스트를 �
 4. 실제 Mold Local→Local과 Local→GFS2 테스트에서 UI·API의 미러링 상태와 양쪽 QEMU 블록 그래프를 확인한다. 동시 게스트 쓰기·읽기와 데이터 일치, 활성 파일과 복구 보존본 유지, 대상 파일 개수와 회수 바이트를 함께 확인한다.
 
 호스트 FTCTL이 정리 소유권과 파일 판정을 맡는다. Mold의 기존 보호 상태와 이벤트 조회를 사용해 시험 결과를 확인한다.
+
+## 호스트 작업 명령
+
+- `overlay-gc --vm NAME --operation list --json`은 현재 프로필의 양쪽 호스트에서 세대별 파일과 소유권 기록을 조회한다.
+- 기존 세대 점검은 `overlay-gc --vm NAME --operation check-legacy --promotion-request FILE --json`을 사용한다. 승인된 세대는 같은 요청으로 `adopt-legacy`를 호출해 정리 대상으로 기록한다.
+- 요청은 root가 소유하는 0600 JSON 파일로 준비한다. `vm`, `generation`, `source_uuid`, `standby`, `standby_uuid`, `primary_files`, `secondary_files`, `evidence`에 확인한 소유권과 쓰기 및 폐기 증거를 담는다. 두 UUID는 각 호스트의 libvirt 런타임에서 확인한다. COLO는 호스트가 서로 다르면 같은 런타임 UUID를 사용할 수 있다. 파일 항목은 디스크별 정확한 파일명이다.
+- `overlay-gc --vm NAME --operation reconcile --json`은 보류된 정리를 재시도한다. `ablestack-vm-ftctl-overlay-gc.timer`는 호스트 큐를 주기적으로 처리한다. 재시도는 타이머가 동작하는 호스트에서 자동 실행된다. `overlay_gc.reclaim` 이벤트와 세대별 영속 기록에서 정리 결과를 확인한다.
