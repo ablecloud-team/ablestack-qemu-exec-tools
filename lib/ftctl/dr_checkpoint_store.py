@@ -496,14 +496,18 @@ def execute_retention(request):
         return result
 
     cutoff = time.time() - days * 86400 if days else 0
-    guard = storage_lock(store.contract) if phase == "commit" else contextlib.nullcontext(lambda: None)
+    guard = storage_lock(store.contract, wait_seconds=3) if phase == "commit" else contextlib.nullcontext(lambda: None)
     with guard as check:
         started = time.monotonic()
         proofs, journal, keep, protected, invalid = retention_inventory(store, count)
         floor = len(keep) >= count
         lookup = {proof["contract"]["checkpointRef"]: proof for proof in proofs}
+        legacy_refs = {p["contract"]["checkpointRef"] for p in proofs
+                       if not store.file and any(not record.get("snapshotOwnership") for record in p["records"])}
+        excluded = keep | protected | legacy_refs
         possible = [p for p in reversed(proofs) if journal[p["contract"]["checkpointRef"]] != "DELETED"
-                    and p["contract"]["checkpointRef"] not in keep | protected and p["createdEpoch"] < (cutoff or float("inf"))]
+                    and p["contract"]["checkpointRef"] not in excluded
+                    and p["createdEpoch"] < (cutoff or float("inf"))]
         if phase == "preview":
             # Page only the requested category. Counts are metadata estimates until media is checked.
             view = request.get("view", "active")
@@ -513,6 +517,7 @@ def execute_retention(request):
                               for proof in rows[offset:offset + limit]]
             result["summary"] = {"total": len(rows), "recoverableFloor": len(keep),
                                  "candidateEstimate": len(possible), "invalidManifests": invalid,
+                                 "legacyOwnership": sum(journal[ref] != "DELETED" for ref in legacy_refs),
                                  "deleted": sum(state == "DELETED" for state in journal.values()),
                                  "deleting": sum(state == "DELETING" for state in journal.values()),
                                  "oldestCandidateEpoch": possible[0]["createdEpoch"] if possible else None,
