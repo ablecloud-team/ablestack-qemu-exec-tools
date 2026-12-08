@@ -544,6 +544,7 @@ def execute_retention(request):
                     allocated += entry["allocatedBytes"] or 0
                     try:
                         entry = store.delete(proof, entry, check)
+                        entry["eligible"] = False
                     except (RuntimeError, OSError, ValueError) as exc:
                         entry = store.inspect(proof)
                         entry.update(error=str(exc)[:500], eligible=False)

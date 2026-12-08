@@ -350,7 +350,7 @@ ftctl_dr_ablestack_transfer_target_format \
 [[ "$(ftctl_dr_ablestack_full_seed_transferred_bytes 'invalid-json' 8192)" == "8192" ]]
 [[ "$(ftctl_dr_ablestack_incremental_effective_mode 0)" == "NO_CHANGE" ]]
 [[ "$(ftctl_dr_ablestack_incremental_effective_mode 4096)" == "CBT_INCREMENTAL" ]]
-[[ "$(ftctl_dr_ablestack_incremental_effective_mode invalid)" == "NO_CHANGE" ]]
+! ftctl_dr_ablestack_incremental_effective_mode invalid
 
 checkpoint_manifest="${TMP}/full-seed-manifest.json"
 checkpoint_path="${TMP}/full-seed-checkpoint.json"
