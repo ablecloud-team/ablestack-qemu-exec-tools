@@ -256,7 +256,7 @@ def publish(request, directory, backend=None, *, nutanix_baseline=None, disk_sha
     with (backend.storage_lock(contract) if hasattr(backend, "storage_lock") else contextlib.nullcontext()), (directory / "publication.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if isinstance(backend, Backend):
-            from dr_checkpoint_store import Store
+            from dr_checkpoint_store import RetentionIndex, Store
             store = Store(contract)
             if store.record(store.gc_key(contract["checkpointRef"])):
                 raise CheckpointError("DR_CHECKPOINT_EXPIRED")
@@ -305,9 +305,14 @@ def publish(request, directory, backend=None, *, nutanix_baseline=None, disk_sha
         if shape_generation is not None:
             result["diskShapeGeneration"] = shape_generation
         result["manifestSha256"] = digest(result)
-        backend.shared_manifest(contract, result)
         if isinstance(backend, Backend):
+            with RetentionIndex(store) as index, index.update(contract["checkpointRef"]):
+                backend.shared_manifest(contract, result)
+                # Backend writes RBD image metadata outside Store's in-process read cache.
+                store.meta = None
             remember_verified_publication(store, result, context)
+        else:
+            backend.shared_manifest(contract, result)
         if promote_baseline:
             from dr_nutanix_baseline import commit_baseline
             commit_baseline(store, nutanix_baseline, result)

@@ -106,6 +106,7 @@ class Store:
         self.images = {}
         self.children = {}
         self.meta = None
+        self.retention_index = None
         self.request = request
         self.contract = {"planUuid": request["planUuid"], "disks": request["disks"]}
         self.backend = Backend()
@@ -123,6 +124,12 @@ class Store:
             if value is not None:
                 atomic_json(path, value)
             return json.loads(path.read_text()) if path.exists() else None
+        if self.retention_index is not None:
+            if value is not None:
+                self.retention_index.image.metadata_set(key, json.dumps(value, separators=(",", ":")))
+                return value
+            raw = self.retention_index.metadata(key)
+            return json.loads(raw) if raw is not None else None
         if value is not None:
             command("rbd", "image-meta", "set", self.image, key, json.dumps(value, separators=(",", ":")))
             if self.meta is not None:
@@ -139,6 +146,10 @@ class Store:
         if self.meta is None:
             self.meta = json.loads(command("rbd", "image-meta", "list", self.image, "--format", "json") or "{}")
         return [json.loads(v) for k, v in self.meta.items() if k.startswith("ftctl-dr-set-")]
+
+    def proof(self, ref):
+        from dr_checkpoint import digest
+        return self.record("ftctl-dr-set-" + digest(ref)[:32])
 
     def gc_key(self, ref):
         from dr_checkpoint import digest
@@ -183,10 +194,15 @@ class Store:
                                        contract["checkpointSequence"], "checkpoint"),
                         image=image, imageId=info.get("id"), snapshot=snap, snapshotId=found.get("id"),
                         clusterFsid=self.cluster_fsid)
-        stored = json.loads(meta.get(metadata_key(snap), "null"))
+        stored = json.loads(self.snapshot_meta(image, meta, metadata_key(snap)) or "null")
         if not expected["imageId"] or type(expected["snapshotId"]) is not int or not self.cluster_fsid \
                 or record["snapshotOwnership"] != expected or stored != expected:
             raise CheckpointError("DR_CHECKPOINT_OWNERSHIP_UNPROVEN")
+
+    def snapshot_meta(self, image, meta, key):
+        if image == self.image and self.retention_index is not None:
+            return self.retention_index.metadata(key)
+        return meta.get(key)
 
     def inspect(self, proof):
         from dr_checkpoint import command
@@ -237,13 +253,14 @@ class Store:
                         self.images[image] = (
                             json.loads(command("rbd", "info", image, "--format", "json")),
                             json.loads(command("rbd", "snap", "ls", image, "--format", "json")),
-                            self.meta if image == self.image else json.loads(command("rbd", "image-meta", "list", image, "--format", "json") or "{}"))
+                            None if image == self.image and self.retention_index is not None else
+                            json.loads(command("rbd", "image-meta", "list", image, "--format", "json") or "{}"))
                     info, snaps, meta = self.images[image]
                     snap = locator.rsplit("@", 1)[1]
                     found = next((x for x in snaps if x["name"] == snap), None)
                     if not found and entry["state"] == "DELETING":
                         continue
-                    if not found or meta.get(snap) != contract["checkpointRef"]:
+                    if not found or self.snapshot_meta(image, meta, snap) != contract["checkpointRef"]:
                         raise RuntimeError("DR_CHECKPOINT_OWNERSHIP_UNPROVEN")
                     if record.get("snapshotOwnership"):
                         self.validate_rbd_owner(contract, record, image, snap, found, info, meta)
@@ -309,6 +326,11 @@ class Store:
         return pairs
 
     def delete(self, proof, entry, check):
+        scope = contextlib.nullcontext(self.retention_index) if self.retention_index else RetentionIndex(self)
+        with scope as index, index.update(entry["checkpointRef"]):
+            return self.delete_artifacts(proof, entry, check)
+
+    def delete_artifacts(self, proof, entry, check):
         from dr_checkpoint import CheckpointError, command
         if entry["state"] == "DELETED":
             return entry
@@ -415,32 +437,187 @@ def proof_identity(proof):
             "producerRunUuid": contract["producerRunUuid"], "sequence": contract["checkpointSequence"]}
 
 
-def retention_inventory(store, count):
-    """Only validate the recent retention floor and requested page/selection on storage."""
-    from dr_checkpoint import CheckpointError, VERIFIED_PUBLICATION_KEY
-    proofs = sorted(store.proofs(), key=lambda p: (p["createdEpoch"], p["contract"]["checkpointSequence"],
-                                                  p["contract"]["checkpointRef"]), reverse=True)
-    journal = {}
-    candidates = []
-    keep = set()
-    for proof in proofs:
-        ref = proof["contract"]["checkpointRef"]
+class RetentionIndex:
+    """Shared, sharded materialized view of immutable manifests and the deletion journal."""
+
+    PREFIX = "ftctl-dr-retention-index-v1"
+    SHARDS = 16
+    REBUILD_SECONDS = 900
+
+    def __init__(self, store):
+        from dr_checkpoint import digest
+        self.store = store
+        self.scope = digest({"planUuid": store.contract["planUuid"],
+                             "disks": sorted((d["provider"], d["canonicalLocator"], d.get("storageRoot") or "")
+                                             for d in store.contract["disks"])})
+        self.image = None
+        self.resources = contextlib.ExitStack()
+
+    def __enter__(self):
+        if not self.store.file:
+            import rados
+            import rbd
+            pool, image = self.store.image.split("/", 1)
+            with contextlib.ExitStack() as resources:
+                cluster = rados.Rados(conffile="")
+                resources.callback(cluster.shutdown)
+                cluster.connect(timeout=10)
+                io = resources.enter_context(cluster.open_ioctx(pool))
+                self.image = resources.enter_context(rbd.Image(io, image))
+                self.resources = resources.pop_all()
+        self.previous_index = self.store.retention_index
+        self.store.retention_index = self
+        return self
+
+    def __exit__(self, *exc):
+        self.store.retention_index = self.previous_index
+        return self.resources.__exit__(*exc)
+
+    def metadata(self, key):
         try:
-            store.validate(proof)
-        except (CheckpointError, KeyError, TypeError, ValueError):
+            return self.image.metadata_get(key)
+        except KeyError:
+            return None
+
+    def read(self, suffix):
+        key = self.PREFIX + suffix
+        try:
+            if self.store.file:
+                return json.loads((self.store.root / ".retention-index" / (key + ".json")).read_text())
+            raw = self.metadata(key)
+            return json.loads(raw) if raw is not None else None
+        except (FileNotFoundError, UnicodeError, ValueError):
+            return None
+
+    def write(self, suffix, value):
+        from dr_checkpoint import atomic_json
+        key = self.PREFIX + suffix
+        if self.store.file:
+            atomic_json(self.store.root / ".retention-index" / (key + ".json"), value)
+        else:
+            self.image.metadata_set(key, json.dumps(value, sort_keys=True, separators=(",", ":")))
+
+    def header(self):
+        header = self.read("")
+        if (isinstance(header, dict) and header.get("scope") == self.scope
+                and isinstance(header.get("generation"), str)
+                and type(header.get("rebuiltAt")) in (float, int)
+                and time.time() - self.REBUILD_SECONDS <= header["rebuiltAt"] <= time.time()):
+            return header
+        return None
+
+    def shard(self, ref):
+        from dr_checkpoint import digest
+        return "-" + str(int(digest(ref)[:8], 16) % self.SHARDS)
+
+    def read_shard(self, header, suffix):
+        from dr_checkpoint import digest
+        shard = self.read(suffix)
+        if isinstance(shard, dict) and shard.get("generation") == header["generation"]:
+            rows = shard.get("rows")
+            if isinstance(rows, dict) and shard.get("digest") == digest(rows):
+                return rows
+        return None
+
+    def write_shard(self, header, suffix, rows):
+        from dr_checkpoint import digest
+        self.write(suffix, {"generation": header["generation"], "rows": rows, "digest": digest(rows)})
+
+    def row(self, proof):
+        ref = proof["contract"]["checkpointRef"]
+        state = (self.store.record(self.store.gc_key(ref)) or {}).get("state", "COMMITTED")
+        legacy = not self.store.file and any(not record.get("snapshotOwnership") for record in proof["records"])
+        return dict(proof_identity(proof), createdEpoch=proof.get("createdEpoch", 0), state=state, legacy=legacy)
+
+    def rebuild(self, check):
+        from dr_checkpoint import CheckpointError
+        header = {"scope": self.scope, "generation": str(uuid.uuid4()), "rebuiltAt": time.time(), "invalid": 0}
+        shards = {"-" + str(n): {} for n in range(self.SHARDS)}
+        for proof in self.store.proofs():
+            try:
+                self.store.validate(proof)
+                row = self.row(proof)
+                ref = row["checkpointRef"]
+                shards[self.shard(ref)][ref] = row
+            except (CheckpointError, KeyError, TypeError, ValueError):
+                header["invalid"] += 1
+        for suffix, rows in shards.items():
+            check()
+            self.write_shard(header, suffix, rows)
+        check()
+        # Publish the generation last. An interrupted rebuild cannot expose partial data.
+        self.write("", header)
+        return header, [row for rows in shards.values() for row in rows.values()]
+
+    def load(self):
+        header = self.header()
+        if header is None:
+            return None
+        rows = []
+        for shard in range(self.SHARDS):
+            records = self.read_shard(header, "-" + str(shard))
+            if records is None:
+                return None
+            rows.extend(records.values())
+        return header, rows
+
+    @contextlib.contextmanager
+    def update(self, ref):
+        header = self.header()
+        suffix = self.shard(ref)
+        rows = self.read_shard(header, suffix) if header else None
+        if rows is None:
+            # Missing, dirty and expired generations are reconstructed from the storage records.
+            yield
+            return
+        # The caller holds the storage lock. Persist the invalidation before changing the
+        # authoritative records so a crashed worker cannot leave a usable stale shard.
+        self.write(suffix, {"generation": header["generation"], "dirty": True})
+        try:
+            yield
+        finally:
+            proof = self.store.proof(ref)
+            if proof is not None:
+                self.store.validate(proof)
+                rows[ref] = self.row(proof)
+            else:
+                rows.pop(ref, None)
+            self.write_shard(header, suffix, rows)
+
+
+def retention_inventory(store, count, rows):
+    """Only read authoritative manifests for the verified floor and selected/page rows."""
+    from dr_checkpoint import VERIFIED_PUBLICATION_KEY
+    rows = sorted(rows, key=lambda p: (p["createdEpoch"], p["sequence"], p["checkpointRef"]), reverse=True)
+    keep = set()
+    for row in rows:
+        if row["state"] != "COMMITTED" or row["legacy"] or len(keep) >= count:
             continue
-        state = (store.record(store.gc_key(ref)) or {}).get("state", "COMMITTED")
-        journal[ref] = state
-        candidates.append(proof)
-        if state == "COMMITTED" and len(keep) < count:
+        proof = retained_proof(store, row)
+        if proof is not None:
             entry = store.inspect(proof)
-            if not ({"ARTIFACT_UNVERIFIED", "RBD_OWNERSHIP_LEGACY"} & set(entry["protectedReasons"])):
-                keep.add(ref)
+            if entry["state"] == "COMMITTED" and not (
+                    {"ARTIFACT_UNVERIFIED", "RBD_OWNERSHIP_LEGACY"} & set(entry["protectedReasons"])):
+                keep.add(row["checkpointRef"])
     latest = store.record(VERIFIED_PUBLICATION_KEY) or {}
     protected = set(store.request.get("protectedRefs", []))
     if latest:
         protected.add(latest["physicalContract"]["checkpointRef"])
-    return candidates, journal, keep, protected, len(proofs) - len(candidates)
+    return rows, keep, protected
+
+
+def retained_proof(store, row):
+    from dr_checkpoint import CheckpointError
+    try:
+        proof = store.proof(row["checkpointRef"])
+        if proof is not None:
+            store.validate(proof)
+            identity = proof_identity(proof)
+            if all(row.get(k) == v for k, v in identity.items()):
+                return proof
+    except (CheckpointError, KeyError, TypeError, ValueError):
+        pass
+    return None
 
 
 def classify_entry(store, proof, keep, protected, cutoff, floor):
@@ -496,69 +673,90 @@ def execute_retention(request):
         return result
 
     cutoff = time.time() - days * 86400 if days else 0
-    guard = storage_lock(store.contract, wait_seconds=3) if phase == "commit" else contextlib.nullcontext(lambda: None)
-    with guard as check:
-        started = time.monotonic()
-        proofs, journal, keep, protected, invalid = retention_inventory(store, count)
-        floor = len(keep) >= count
-        lookup = {proof["contract"]["checkpointRef"]: proof for proof in proofs}
-        legacy_refs = {p["contract"]["checkpointRef"] for p in proofs
-                       if not store.file and any(not record.get("snapshotOwnership") for record in p["records"])}
-        excluded = keep | protected | legacy_refs
-        possible = [p for p in reversed(proofs) if journal[p["contract"]["checkpointRef"]] != "DELETED"
-                    and p["contract"]["checkpointRef"] not in excluded
-                    and p["createdEpoch"] < (cutoff or float("inf"))]
-        if phase == "preview":
-            # Page only the requested category. Counts are metadata estimates until media is checked.
-            view = request.get("view", "active")
-            rows = (possible if view == "candidates" else
-                    [p for p in proofs if (journal[p["contract"]["checkpointRef"]] == "DELETED") == (view == "deleted")])
-            result["sets"] = [classify_entry(store, proof, keep, protected, cutoff, floor)
-                              for proof in rows[offset:offset + limit]]
-            result["summary"] = {"total": len(rows), "recoverableFloor": len(keep),
-                                 "candidateEstimate": len(possible), "invalidManifests": invalid,
-                                 "legacyOwnership": sum(journal[ref] != "DELETED" for ref in legacy_refs),
-                                 "deleted": sum(state == "DELETED" for state in journal.values()),
-                                 "deleting": sum(state == "DELETING" for state in journal.values()),
-                                 "oldestCandidateEpoch": possible[0]["createdEpoch"] if possible else None,
-                                 "measuredAt": int(time.time() * 1000)}
-            if store.file and store.root.exists():
-                stat = os.statvfs(store.root)
-                result["summary"].update(storageCapacityBytes=stat.f_blocks * stat.f_frsize,
-                                         storageAvailableBytes=stat.f_bavail * stat.f_frsize)
-            return result
+    with RetentionIndex(store) as index:
+        indexed = index.load()
+        rebuilt = False
+        if indexed is None:
+            with storage_lock(store.contract, wait_seconds=3) as check:
+                indexed = index.load()
+                if indexed is None:
+                    check()
+                    indexed = index.rebuild(check)
+                    rebuilt = True
+        guard = storage_lock(store.contract, wait_seconds=3) if phase == "commit" else contextlib.nullcontext(lambda: None)
+        with guard as check:
+            if phase == "commit":
+                # Another host may publish or delete while prepare is in flight. Admit only
+                # a clean generation and re-read each affected manifest and journal under lock.
+                indexed = index.load()
+                if indexed is None:
+                    raise CheckpointError("DR_CHECKPOINT_INDEX_REBUILD_REQUIRED")
+            started = time.monotonic()
+            header, data = indexed
+            proofs, keep, protected = retention_inventory(store, count, data)
+            floor = len(keep) >= count
+            lookup = {row["checkpointRef"]: row for row in proofs}
+            legacy_refs = {row["checkpointRef"] for row in proofs if row["legacy"]}
+            excluded = keep | protected | legacy_refs
+            possible = [row for row in reversed(proofs) if row["state"] != "DELETED"
+                        and row["checkpointRef"] not in excluded and row["createdEpoch"] < (cutoff or float("inf"))]
+            if phase == "preview":
+                view = request.get("view", "active")
+                rows = (possible if view == "candidates" else
+                        [row for row in proofs if (row["state"] == "DELETED") == (view == "deleted")])
+                for row in rows[offset:offset + limit]:
+                    proof = retained_proof(store, row)
+                    entry = classify_entry(store, proof, keep, protected, cutoff, floor) if proof else dict(
+                        row, eligible=False, state="UNVERIFIED", protectedReasons=["ARTIFACT_UNVERIFIED"],
+                        logicalBytes=None, allocatedBytes=None, disks=[])
+                    result["sets"].append(entry)
+                result["summary"] = {"total": len(rows), "recoverableFloor": len(keep),
+                                     "candidateEstimate": len(possible), "invalidManifests": header["invalid"],
+                                     "legacyOwnership": sum(lookup[ref]["state"] != "DELETED" for ref in legacy_refs),
+                                     "deleted": sum(row["state"] == "DELETED" for row in proofs),
+                                     "deleting": sum(row["state"] == "DELETING" for row in proofs),
+                                     "oldestCandidateEpoch": possible[0]["createdEpoch"] if possible else None,
+                                     "measuredAt": int(time.time() * 1000),
+                                     "indexGeneration": header["generation"], "indexRebuilt": rebuilt}
+                if store.file and store.root.exists():
+                    stat = os.statvfs(store.root)
+                    result["summary"].update(storageCapacityBytes=stat.f_blocks * stat.f_frsize,
+                                             storageAvailableBytes=stat.f_bavail * stat.f_frsize)
+                return result
 
-        chosen = [(lookup.get(ref), item) for ref, item in zip(refs, selection)] if selection else [
-            (proof, proof_identity(proof)) for proof in possible[offset:offset + 60]]
-        if phase == "prepare":
-            result["nextCandidateOffset"] = offset + 60 if offset + 60 < len(possible) else 0
-        allocated = 0
-        for proof, item in chosen:
-            expected = proof_identity(proof) if proof else {}
-            matches = (expected and all(expected.get(key) == item.get(key) for key in
-                       ("checkpointRef", "manifestSha256"))) if phase == "prepare" else expected == item
-            if not matches:
-                result["sets"].append(dict(item, state="UNVERIFIED", eligible=False))
-                continue
-            entry = classify_entry(store, proof, keep, protected, cutoff, floor)
-            if phase == "commit" and entry["state"] != "DELETED" and entry["eligible"]:
-                if time.monotonic() - started >= BATCH_SECONDS or (
-                        allocated and allocated + (entry["allocatedBytes"] or 0) > FILE_BATCH_BYTES):
-                    entry["deferred"] = True
-                else:
-                    allocated += entry["allocatedBytes"] or 0
-                    try:
-                        entry = store.delete(proof, entry, check)
-                        entry["eligible"] = False
-                    except (RuntimeError, OSError, ValueError) as exc:
-                        entry = store.inspect(proof)
-                        entry.update(error=str(exc)[:500], eligible=False)
-            if phase == "prepare" and not selection and not entry["eligible"]:
-                continue
-            result["sets"].append(entry)
-            if len(result["sets"]) >= budget:
-                break
-        return result
+            keys = ("checkpointRef", "producerRunUuid", "sequence", "manifestSha256")
+            chosen = [(lookup.get(ref), item) for ref, item in zip(refs, selection)] if selection else [
+                (row, {key: row[key] for key in keys}) for row in possible[offset:offset + 60]]
+            if phase == "prepare":
+                result["nextCandidateOffset"] = offset + 60 if offset + 60 < len(possible) else 0
+            allocated = 0
+            for row, item in chosen:
+                proof = retained_proof(store, row) if row else None
+                expected = proof_identity(proof) if proof else {}
+                matches = (expected and all(expected.get(key) == item.get(key) for key in
+                           ("checkpointRef", "manifestSha256"))) if phase == "prepare" else expected == item
+                if not matches:
+                    result["sets"].append(dict(item, state="UNVERIFIED", eligible=False))
+                    continue
+                entry = classify_entry(store, proof, keep, protected, cutoff, floor)
+                if phase == "commit" and entry["state"] != "DELETED" and entry["eligible"]:
+                    if time.monotonic() - started >= BATCH_SECONDS or (
+                            allocated and allocated + (entry["allocatedBytes"] or 0) > FILE_BATCH_BYTES):
+                        entry["deferred"] = True
+                    else:
+                        allocated += entry["allocatedBytes"] or 0
+                        try:
+                            entry = store.delete(proof, entry, check)
+                            entry["eligible"] = False
+                        except (RuntimeError, OSError, ValueError) as exc:
+                            entry = store.inspect(proof)
+                            entry.update(error=str(exc)[:500], eligible=False)
+                if phase == "prepare" and not selection and not entry["eligible"]:
+                    continue
+                result["sets"].append(entry)
+                if len(result["sets"]) >= budget:
+                    break
+            return result
 
 
 def execute(request, *, detached=False):

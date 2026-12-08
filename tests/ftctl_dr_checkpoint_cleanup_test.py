@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib" / "ftctl"))
 from dr_checkpoint import atomic_json, digest, CheckpointError, Backend
-from dr_checkpoint_store import execute, Store, storage_lock, overlay_guard
+from dr_checkpoint_store import execute, RetentionIndex, Store, storage_lock, overlay_guard
 
 
 class CleanupTest(unittest.TestCase):
@@ -63,6 +63,33 @@ class CleanupTest(unittest.TestCase):
         preview = execute(dict(request, phase="preview"))
         self.assertEqual(0, preview["summary"]["candidateEstimate"])
         self.assertEqual(2, preview["summary"]["recoverableFloor"])
+
+    def test_index_is_shared_and_updates_a_shard_without_loading_all_manifests(self):
+        request = dict(self.request, retentionProtocol=2, phase="preview")
+        before = execute(request)["summary"]
+        self.assertTrue(before["indexRebuilt"])
+        with patch.object(Store, "proofs", side_effect=AssertionError("unexpected manifest scan")):
+            self.assertFalse(execute(request)["summary"]["indexRebuilt"])
+            selected = execute(dict(request, phase="prepare", budget=1))["sets"][0]
+            keys = ("checkpointRef", "manifestSha256", "producerRunUuid", "sequence")
+            saved = execute(dict(request, phase="commit", reason="index update",
+                                 selection=[{key: selected[key] for key in keys}]))
+            self.assertEqual("DELETED", saved["sets"][0]["state"])
+            after = execute(request)["summary"]
+        self.assertEqual(before["indexGeneration"], after["indexGeneration"])
+        self.assertEqual(before["deleted"] + 1, after["deleted"])
+
+    def test_dirty_shard_rebuilds_from_current_journal(self):
+        request = dict(self.request, retentionProtocol=2, phase="preview")
+        before = execute(request)["summary"]
+        store = Store(request)
+        with RetentionIndex(store) as index, storage_lock(store.contract):
+            index.write(index.shard("ref-1"), {"generation": before["indexGeneration"], "dirty": True})
+            store.record(store.gc_key("ref-1"), {"state": "DELETING", "completed": []})
+        recovered = execute(request)["summary"]
+        self.assertTrue(recovered["indexRebuilt"])
+        self.assertNotEqual(before["indexGeneration"], recovered["indexGeneration"])
+        self.assertEqual(1, recovered["deleting"])
 
     def test_reuse_checks_target_proof_and_increasing_cycle(self):
         from dr_checkpoint import remember_verified_publication, try_reuse_publication, verify_reused_publication
