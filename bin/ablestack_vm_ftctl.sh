@@ -170,6 +170,8 @@ ftctl_load_libs() {
     standby.sh
     xcolo.sh
     xcolo_release.py
+    xcolo_overlay_gc.sh
+    xcolo_overlay_gc.py
     xcolo_live.py
     xcolo_promotion.sh
     xcolo_incident.py
@@ -224,6 +226,8 @@ ftctl_load_libs() {
   # shellcheck source=/dev/null
   source "${FTCTL_LIB_BASE}/ftctl/xcolo.sh"
   # shellcheck source=/dev/null
+  source "${FTCTL_LIB_BASE}/ftctl/xcolo_overlay_gc.sh"
+  # shellcheck source=/dev/null
   source "${FTCTL_LIB_BASE}/ftctl/xcolo_promotion.sh"
   # shellcheck source=/dev/null
   source "${FTCTL_LIB_BASE}/ftctl/fencing.sh"
@@ -263,6 +267,8 @@ Commands:
   protect-start      Start protection asynchronously and return a job id
   status             Show current protection status
   reconcile          Keep or re-arm replication state
+  overlay-gc         List, review or reclaim retired Cloud-managed FT overlays
+                     --vm NAME --operation list|check-legacy|adopt-legacy|reconcile
   failover           Start failover workflow
   failover-prepare   Release replication handles before cloud-managed standby start
   failback-live      Live Cloud FT cutback and reprotection
@@ -453,7 +459,7 @@ parse_args() {
         print_version
         exit "${EXIT_OK}"
         ;;
-      protect|protect-start|status|reconcile|incident-cold-boot|incident-observe|incident-reset-guest|incident-plan-begin|incident-plan-status|incident-plan-fence|incident-plan-abort|incident-plan-complete|promote-secondary|failover|failover-prepare|failback|failback-live|failback-sync|failback-finalize|failback-reprotect|unprotect|planned-standby-maintenance|planned-change-capabilities|failback-retention|planned-change-restore|planned-change-restore-memory|planned-change-describe-shape|planned-change-begin|planned-change-status|planned-change-standalone|planned-change-shape|planned-change-snapshot|planned-change-complete|planned-change-abort|fence-confirm|fence-clear|pause-protection|resume-protection|resume-standby-live|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-source-migration-check|dr-user-snapshot-check|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
+      protect|protect-start|status|reconcile|incident-cold-boot|incident-observe|incident-reset-guest|incident-plan-begin|incident-plan-status|incident-plan-fence|incident-plan-abort|incident-plan-complete|promote-secondary|failover|failover-prepare|failback|failback-live|failback-sync|failback-finalize|failback-reprotect|unprotect|planned-standby-maintenance|planned-change-capabilities|failback-retention|overlay-gc|overlay-gc-peer|planned-change-restore|planned-change-restore-memory|planned-change-describe-shape|planned-change-begin|planned-change-status|planned-change-standalone|planned-change-shape|planned-change-snapshot|planned-change-complete|planned-change-abort|fence-confirm|fence-clear|pause-protection|resume-protection|resume-standby-live|preflight-remote|dr-key-ensure|dr-key-install|dr-key-remove|check|health|events|snapshot|dr-plan-apply|dr-sync-start|dr-sync-recover|dr-sync-pause|dr-sync-resume|dr-scheduler-run|dr-reconcile|dr-test-failover|dr-test-cleanup|dr-test-prepare|dr-test-artifact-cleanup|dr-failover|dr-failover-abort|dr-failback|dr-reprotect|dr-target-materialized|dr-checkpoint-restore|dr-checkpoint-publish-worker|dr-checkpoint-manage|dr-checkpoint-publish|dr-checkpoint-ack|dr-target-export-start|dr-target-export-stop|dr-cutover-commit|dr-cutover-commit-status|dr-failback-commit|dr-failback-commit-status|dr-failback-abort|dr-release|dr-retire-detached-plan|dr-status|dr-source-migration-check|dr-user-snapshot-check|dr-transition-preflight|dr-reverse-preflight|dr-capabilities|dr-cancel|config)
         [[ -z "${CLI_COMMAND}" ]] || {
           echo "ERROR: multiple commands specified" >&2
           exit "${EXIT_USAGE}"
@@ -1330,6 +1336,31 @@ except (ReleaseError, OSError, ValueError, KeyError) as error:
     print(json.dumps({"result":"fail","reason":str(error)}))
     sys.exit(1)
 PYTHON
+      ;;
+    overlay-gc)
+      case "${CLI_OPERATION:-list}" in
+        reconcile)
+          [[ "${FTCTL_DRY_RUN}" != "1" ]] || return 0
+          ftctl_xcolo_overlay_gc_reconcile "${CLI_VM}"
+          ;;
+        list|check-legacy|adopt-legacy)
+          require_vm
+          ftctl_profile_load_vm "${CLI_VM}" 2>/dev/null || true
+          if [[ "${CLI_OPERATION}" == adopt-legacy ]]; then
+            [[ "${FTCTL_DRY_RUN}" != "1" ]] || return 0
+          fi
+          ftctl_xcolo_overlay_gc_call "${CLI_VM}" "${CLI_OPERATION:-list}" \
+            "${CLI_PROMOTION_REQUEST}" "${FTCTL_PROFILE_SECONDARY_URI:-}"
+          ;;
+        *)
+          exit "${EXIT_USAGE}"
+          ;;
+      esac
+      ;;
+    overlay-gc-peer)
+      require_vm
+      [[ "${FTCTL_DRY_RUN}" != "1" ]] || return 0
+      ftctl_xcolo_overlay_gc_call "${CLI_VM}" "peer:${CLI_OPERATION}" "${CLI_OPERATION_INTENT}"
       ;;
     failback-retention)
       require_vm

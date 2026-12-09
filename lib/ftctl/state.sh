@@ -527,6 +527,7 @@ print(root.findtext("uuid") or "")' "${secondary_xml}" "${secondary}")" || retur
     printf '%s\n' "${err:-secondary overlay removal failed}" >&2
     return 1
   }
+  ftctl_xcolo_overlay_gc_generation_event "${vm}" released || true
 }
 
 ftctl_state_cloud_ft_released_definition() {
@@ -657,6 +658,7 @@ ftctl_state_unprotect_vm() {
     ftctl_state_capture_released_definition "${vm}" || true
     ftctl_state_write_cloud_ft_release_receipt "${vm}" "${receipt}" \
       "${remote_nbd_required}" "${remote_nbd_released}" || return 1
+    ftctl_xcolo_overlay_gc_generation_event "${vm}" released || true
   fi
   ftctl_state_remove_runtime_files "${vm}" "${retain_profile}"
   result="ok"

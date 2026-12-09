@@ -60,8 +60,11 @@ ftctl_lock_release() {
     meta_pid="${pid:-}"
   fi
   if [[ -z "${meta_pid}" || "${meta_pid}" == "$$" ]]; then
-    rm -f -- "${lock_file}.meta" "${lock_file}" 2>/dev/null || true
+    rm -f -- "${lock_file}.meta" 2>/dev/null || true
   fi
+  # Keep the lock inode stable for another lifecycle command opening the same path.
+  flock -u 201 2>/dev/null || true
+  exec 201>&-
   FTCTL_HELD_LOCK_FILE=""
 }
 

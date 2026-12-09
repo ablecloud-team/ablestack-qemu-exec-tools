@@ -1,0 +1,7 @@
+[Unit]
+Description=Reclaim retired ABLESTACK FT overlays
+After=network-online.target libvirtd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ablestack_vm_ftctl overlay-gc --operation reconcile --json
