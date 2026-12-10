@@ -27,15 +27,8 @@ $ErrorActionPreference = "Stop"
 
 $cloudbaseInitDir = Join-Path (Split-Path -Parent $PSScriptRoot) "cloudbase-init"
 $cloudbaseInitMsi = Join-Path $cloudbaseInitDir "CloudbaseInitSetup_x64.msi"
-$expectedHash = ([string](Get-Content -LiteralPath "$cloudbaseInitMsi.sha256" -Raw)).Trim()
-if ($expectedHash -notmatch '\A[0-9a-f]{64}\z') {
-    throw "Invalid Cloudbase-Init MSI checksum file: $cloudbaseInitMsi.sha256"
-}
-$actualHash = (Get-FileHash -LiteralPath $cloudbaseInitMsi -Algorithm SHA256).Hash
-if ($actualHash -ne $expectedHash) {
-    throw "Cloudbase-Init MSI SHA-256 mismatch: $cloudbaseInitMsi (expected $expectedHash, got $actualHash)"
-}
-
+$verifier = Join-Path $cloudbaseInitDir "Verify-CloudbaseInitMsi.ps1"
+$actualHash = & $verifier -MsiPath $cloudbaseInitMsi
 Write-Host "[OK] Cloudbase-Init MSI SHA-256 verified: $actualHash"
 
 $wix = (Get-Command wix -ErrorAction Stop).Source

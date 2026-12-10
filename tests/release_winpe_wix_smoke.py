@@ -45,8 +45,13 @@ cloudbase_sources = {
     file.get("Id"): file.get("Source")
     for file in cloudbase_component.findall("wix:File", wix_namespace)
 }
-for file_id, suffix in (("filCloudbaseMsi", ""), ("filCloudbaseMsiChecksum", ".sha256")):
-    source = rf"$(var.CloudbaseInitDir)\CloudbaseInitSetup_x64.msi{suffix}"
+cloudbase_files = {
+    "filCloudbaseMsi": "CloudbaseInitSetup_x64.msi",
+    "filCloudbaseMsiChecksum": "CloudbaseInitSetup_x64.msi.sha256",
+    "filCloudbaseMsiVerifier": "Verify-CloudbaseInitMsi.ps1",
+}
+for file_id, filename in cloudbase_files.items():
+    source = rf"$(var.CloudbaseInitDir)\{filename}"
     if cloudbase_sources.get(file_id) != source:
         fail(f"Windows MSI must package the verified Cloudbase-Init input: {file_id}")
 

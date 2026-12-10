@@ -41,8 +41,8 @@ Logs are written to `C:\ProgramData\AbleStack\CloudInit\Logs\phase-runner_*.log`
 
 The build writes `out\ablestack-qemu-exec-tools-<version>-<release>-<git-hash>.msi`.
 It verifies the SHA-256 of `..\cloudbase-init\CloudbaseInitSetup_x64.msi`
-and embeds that installer and its `.sha256` file. Phase 2 verifies the installed
-copy before invoking Windows Installer.
+and embeds that installer, its `.sha256` file, and the shared verifier. Phase 2
+uses the same verifier before invoking Windows Installer.
 
 ## Customize Phase1/Phase2
 

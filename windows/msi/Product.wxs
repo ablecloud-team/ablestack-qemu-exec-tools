@@ -134,6 +134,7 @@
       <File Id="filInstallCbiPs1" Source="$(var.SourceDir)\assets\install_cloudbase_init.ps1" />
       <File Id="filCloudbaseMsi" Source="$(var.CloudbaseInitDir)\CloudbaseInitSetup_x64.msi" />
       <File Id="filCloudbaseMsiChecksum" Source="$(var.CloudbaseInitDir)\CloudbaseInitSetup_x64.msi.sha256" />
+      <File Id="filCloudbaseMsiVerifier" Source="$(var.CloudbaseInitDir)\Verify-CloudbaseInitMsi.ps1" />
     </Component>
 
     <Component Id="cmpUnattendServer" Directory="INSTALLDIR" Condition="MsiNTProductType=3" Guid="{D4F5E6A7-B8C9-4D0E-9F1A-2B3C4D5E6F70}">

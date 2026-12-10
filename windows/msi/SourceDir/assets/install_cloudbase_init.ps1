@@ -194,18 +194,11 @@ function Phase1-Preclean {
 # ---------- Phase 2 - install, deploy configs, sysprep ----------
 function Install-CloudbaseInit {
   Write-Host "[INFO] Installing Cloudbase-Init MSI..."
-  if (-not (Test-Path -LiteralPath $MsiPath -PathType Leaf)) { Abort "[ERROR] MSI file not found - $MsiPath" }
-  $checksumPath = "$MsiPath.sha256"
-  if (-not (Test-Path -LiteralPath $checksumPath -PathType Leaf)) {
-    Abort "[ERROR] Cloudbase-Init MSI checksum file not found - $checksumPath"
-  }
-  $expectedHash = ([string](Get-Content -LiteralPath $checksumPath -Raw -ErrorAction Stop)).Trim()
-  if ($expectedHash -notmatch '\A[0-9a-f]{64}\z') {
-    Abort "[ERROR] Invalid Cloudbase-Init MSI checksum file - $checksumPath"
-  }
-  $actualHash = (Get-FileHash -LiteralPath $MsiPath -Algorithm SHA256 -ErrorAction Stop).Hash
-  if ($actualHash -ne $expectedHash) {
-    Abort "[ERROR] Cloudbase-Init MSI SHA-256 mismatch - $MsiPath (expected $expectedHash, got $actualHash)"
+  try {
+    $verifier = Join-Path $ScriptDir "Verify-CloudbaseInitMsi.ps1"
+    $null = & $verifier -MsiPath $MsiPath
+  } catch {
+    Abort "[ERROR] $($_.Exception.Message)"
   }
   Unblock-File -Path $MsiPath -ErrorAction SilentlyContinue
   $absMsi = (Resolve-Path $MsiPath).Path
