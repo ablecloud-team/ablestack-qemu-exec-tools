@@ -36,12 +36,13 @@ Logs are written to `C:\ProgramData\AbleStack\CloudInit\Logs\phase-runner_*.log`
 
 ## Build
 
-1. Install **WiX Toolset v4**.
-2. From `windows\msi` run one of:
-   - `build-msi.bat`
-   - `pwsh -File .\build-msi.ps1 -WixBin "C:\Program Files\WiX Toolset v4.0\bin"`
+1. Install **WiX Toolset v4** and put `wix` on PATH.
+2. From `windows\msi` run `build-msi.bat` or `powershell.exe -File .\build-msi.ps1`.
 
-Output: `windows\msi\out\AbleStack-CloudInit-Automator.msi`
+The build writes `out\ablestack-qemu-exec-tools-<version>-<release>-<git-hash>.msi`.
+It verifies the SHA-256 of `..\cloudbase-init\CloudbaseInitSetup_x64.msi`
+and embeds that installer and its `.sha256` file. Phase 2 verifies the installed
+copy before invoking Windows Installer.
 
 ## Customize Phase1/Phase2
 
@@ -50,10 +51,10 @@ Edit `SourceDir\phase-runner.ps1`:
 - `Invoke-Phase2`: post-config steps; on success sets Phase=Done and (optionally) runs Sysprep.
 - Both phases are **idempotent** and **heavily logged**.
 
-## Integrating Cloudbase-Init
+## Cloudbase-Init package
 
-If you want the MSI to **configure/install Cloudbase-Init** in-line, either:
-- Embed your Cloudbase-Init MSI as another `File` in `Product.wxs` and add a CustomAction, **or**
-- Keep using `assets\install_cloudbase_init.ps1` from `phase-runner.ps1`.
-
-This repository version keeps the MSI **agnostic** and only ships reference assets.
+The bundled vendor installer is [Cloudbase-Init 1.1.6 x64](https://www.cloudbase.it/downloads/CloudbaseInitSetup_1_1_6_x64.msi).
+To update the vendor version,
+replace the installer in `windows/cloudbase-init` and update its SHA-256 file
+together. The phase runner starts the bundled installer after the Windows guest
+reboots.
