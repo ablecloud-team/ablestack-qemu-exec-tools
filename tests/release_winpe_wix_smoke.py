@@ -2,6 +2,7 @@
 """Static smoke checks for release WinPE and Windows MSI build guards."""
 
 from pathlib import Path
+import hashlib
 import sys
 import xml.etree.ElementTree as ET
 
@@ -35,6 +36,35 @@ wix_namespace = {"wix": "http://wixtoolset.org/schemas/v4/wxs"}
 media_template = product.find("wix:Package/wix:MediaTemplate", wix_namespace)
 if media_template is None or media_template.get("EmbedCab") != "yes":
     fail("Windows Tools MSI must embed its cabinet for ISO distribution")
+
+cloudbase_msi = "windows/cloudbase-init/CloudbaseInitSetup_x64.msi"
+cloudbase_component = product.find("wix:Fragment/wix:Component[@Id='cmpAssets']", wix_namespace)
+if cloudbase_component is None:
+    fail("Windows MSI is missing the Cloudbase-Init component")
+cloudbase_sources = {
+    file.get("Id"): file.get("Source")
+    for file in cloudbase_component.findall("wix:File", wix_namespace)
+}
+cloudbase_files = {
+    "filCloudbaseMsi": "CloudbaseInitSetup_x64.msi",
+    "filCloudbaseMsiChecksum": "CloudbaseInitSetup_x64.msi.sha256",
+    "filCloudbaseMsiVerifier": "Verify-CloudbaseInitMsi.ps1",
+}
+for file_id, filename in cloudbase_files.items():
+    source = rf"$(var.CloudbaseInitDir)\{filename}"
+    if cloudbase_sources.get(file_id) != source:
+        fail(f"Windows MSI must package the verified Cloudbase-Init input: {file_id}")
+
+expected_hash = read_utf8(f"{cloudbase_msi}.sha256").strip()
+with (ROOT / cloudbase_msi).open("rb") as installer:
+    if installer.read(8) != bytes.fromhex("d0cf11e0a1b11ae1"):
+        fail("Cloudbase-Init input is not an MSI compound document")
+    installer.seek(0)
+    digest = hashlib.sha256()
+    for block in iter(lambda: installer.read(1024 * 1024), b""):
+        digest.update(block)
+if digest.hexdigest() != expected_hash:
+    fail("Cloudbase-Init MSI input does not match its SHA-256")
 
 build_script = read_utf8("windows/msi/build-msi.ps1")
 for required in (

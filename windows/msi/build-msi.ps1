@@ -25,6 +25,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+$cloudbaseInitDir = Join-Path (Split-Path -Parent $PSScriptRoot) "cloudbase-init"
+$cloudbaseInitMsi = Join-Path $cloudbaseInitDir "CloudbaseInitSetup_x64.msi"
+$verifier = Join-Path $cloudbaseInitDir "Verify-CloudbaseInitMsi.ps1"
+$actualHash = & $verifier -MsiPath $cloudbaseInitMsi
+Write-Host "[OK] Cloudbase-Init MSI SHA-256 verified: $actualHash"
+
 $wix = (Get-Command wix -ErrorAction Stop).Source
 
 $out = Join-Path $PSScriptRoot "out"
@@ -60,6 +66,7 @@ if (Test-Path -LiteralPath $outMsi) {
 & $wix build $wxs `
     -arch x64 `
     -d SourceDir="$src" `
+    -d CloudbaseInitDir="$cloudbaseInitDir" `
     -d ProductVersion="$Version" `
     -d ProductRelease="$Release" `
     -d GitHash="$GitHash" `

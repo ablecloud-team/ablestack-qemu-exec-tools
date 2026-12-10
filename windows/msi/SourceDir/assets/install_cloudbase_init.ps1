@@ -194,7 +194,12 @@ function Phase1-Preclean {
 # ---------- Phase 2 - install, deploy configs, sysprep ----------
 function Install-CloudbaseInit {
   Write-Host "[INFO] Installing Cloudbase-Init MSI..."
-  if (-not (Test-Path $MsiPath)) { Abort "[ERROR] MSI file not found - $MsiPath" }
+  try {
+    $verifier = Join-Path $ScriptDir "Verify-CloudbaseInitMsi.ps1"
+    $null = & $verifier -MsiPath $MsiPath
+  } catch {
+    Abort "[ERROR] $($_.Exception.Message)"
+  }
   Unblock-File -Path $MsiPath -ErrorAction SilentlyContinue
   $absMsi = (Resolve-Path $MsiPath).Path
 

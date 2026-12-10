@@ -132,8 +132,9 @@
       <File Id="filCloudbaseInitConf" Source="$(var.SourceDir)\assets\cloudbase-init.conf" KeyPath="yes" />
       <File Id="filCloudbaseInitUnattendConf" Source="$(var.SourceDir)\assets\cloudbase-init-unattend.conf" />
       <File Id="filInstallCbiPs1" Source="$(var.SourceDir)\assets\install_cloudbase_init.ps1" />
-      <!-- Optional vendor MSI bundling -->
-      <File Id="filCloudbaseMsi" Source="$(var.SourceDir)\assets\CloudbaseInitSetup_x64.msi" />
+      <File Id="filCloudbaseMsi" Source="$(var.CloudbaseInitDir)\CloudbaseInitSetup_x64.msi" />
+      <File Id="filCloudbaseMsiChecksum" Source="$(var.CloudbaseInitDir)\CloudbaseInitSetup_x64.msi.sha256" />
+      <File Id="filCloudbaseMsiVerifier" Source="$(var.CloudbaseInitDir)\Verify-CloudbaseInitMsi.ps1" />
     </Component>
 
     <Component Id="cmpUnattendServer" Directory="INSTALLDIR" Condition="MsiNTProductType=3" Guid="{D4F5E6A7-B8C9-4D0E-9F1A-2B3C4D5E6F70}">
