@@ -25,12 +25,16 @@ def read_utf8(relative_path: str) -> str:
     return text
 
 
-product_path = ROOT / "windows/msi/Product.wxs"
-read_utf8("windows/msi/Product.wxs")
+product_file = "windows/msi/Product.wxs"
 try:
-    ET.parse(product_path)
+    product = ET.fromstring(read_utf8(product_file))
 except ET.ParseError as exc:
-    fail(f"windows/msi/Product.wxs is not valid XML: {exc}")
+    fail(f"{product_file} is not valid XML: {exc}")
+
+wix_namespace = {"wix": "http://wixtoolset.org/schemas/v4/wxs"}
+media_template = product.find("wix:Package/wix:MediaTemplate", wix_namespace)
+if media_template is None or media_template.get("EmbedCab") != "yes":
+    fail("Windows Tools MSI must embed its cabinet for ISO distribution")
 
 build_script = read_utf8("windows/msi/build-msi.ps1")
 for required in (

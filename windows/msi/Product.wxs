@@ -9,7 +9,7 @@
     Scope="perMachine"
     UpgradeCode="2B9C6E7A-7C6E-4EBA-A2F7-7A5D2C2C0A01">
 
-    <MediaTemplate />
+    <MediaTemplate EmbedCab="yes" />
     <MajorUpgrade DowngradeErrorMessage="A newer version is already installed." />
 
     <!-- Persist build identity as MSI properties. -->
