@@ -193,10 +193,12 @@ n2k_cloud_api_report_failure() {
 n2k_cloud_api_get() {
   local endpoint="$1" api_key="$2" secret_key="$3" command="$4" params_json="${5:-}"
   local connect_timeout max_time body_params query url method query_len
-  local body_file header_file curl_err_file http_status curl_rc
+  local body_file header_file curl_err_file http_status curl_rc=0
+  local ca_file ca_bundle="" trust_path
+  local -a curl_command=(curl) request_args=()
   [[ -n "${params_json}" ]] || params_json="{}"
-  endpoint="$(n2k_cloud_normalize_endpoint "${endpoint}")"
-  n2k_cloud_require_credentials "${endpoint}" "${api_key}" "${secret_key}"
+  endpoint="$(n2k_cloud_normalize_endpoint "${endpoint}")" || return $?
+  n2k_cloud_require_credentials "${endpoint}" "${api_key}" "${secret_key}" || return $?
   connect_timeout="${N2K_CLOUD_CONNECT_TIMEOUT:-10}"
   max_time="${N2K_CLOUD_MAX_TIME:-120}"
 
@@ -205,45 +207,79 @@ n2k_cloud_api_get() {
   query_len="${#query}"
   method="$(n2k_cloud_api_method "${command}" "${query_len}")"
   url="${endpoint}?${query}"
+  if [[ "${method}" == POST ]]; then
+    url="${endpoint}"
+    request_args=(--request POST --header "Content-Type: application/x-www-form-urlencoded" --data-binary "${query}")
+  fi
+
+  if [[ "${endpoint,,}" == https://* ]]; then
+    # Source VMware/Prism credential profiles can set these variables.
+    curl_command=(env -u CURL_CA_BUNDLE -u SSL_CERT_FILE -u SSL_CERT_DIR curl --disable --proto '=https')
+    ca_file="${N2K_CLOUD_CA_FILE:-${ABLESTACK_MOLD_CA_FILE:-}}"
+    if [[ -n "${ca_file}" ]]; then
+      if [[ ! -f "${ca_file}" || ! -r "${ca_file}" || ! -s "${ca_file}" ]]; then
+        echo "MOLD_TLS_CA_INVALID: Mold API CA bundle is absent, empty or unreadable" >&2
+        return 91
+      fi
+      ca_bundle="$(mktemp "${TMPDIR:-/tmp}/n2k-mold-ca.XXXXXX")" || return 91
+      for trust_path in /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt; do
+        if [[ -r "${trust_path}" ]]; then
+          if ! cat -- "${trust_path}" > "${ca_bundle}"; then
+            rm -f -- "${ca_bundle}"
+            return 91
+          fi
+          break
+        fi
+      done
+      if ! { printf '\n'; cat -- "${ca_file}"; } >> "${ca_bundle}"; then
+        rm -f -- "${ca_bundle}"
+        return 91
+      fi
+      curl_command+=(--cacert "${ca_bundle}")
+    fi
+  fi
 
   body_file="$(mktemp "${TMPDIR:-/tmp}/n2k-cloud-body.XXXXXX")"
   header_file="$(mktemp "${TMPDIR:-/tmp}/n2k-cloud-headers.XXXXXX")"
   curl_err_file="$(mktemp "${TMPDIR:-/tmp}/n2k-cloud-curl.XXXXXX")"
 
-  if [[ "${method}" == "POST" ]]; then
-    http_status="$(curl --globoff --silent --show-error \
-      --request POST \
-      --header "Content-Type: application/x-www-form-urlencoded" \
-      --data-binary "${query}" \
-      --connect-timeout "${connect_timeout}" \
-      --max-time "${max_time}" \
-      --dump-header "${header_file}" \
-      --output "${body_file}" \
-      --write-out "%{http_code}" \
-      "${endpoint}" 2>"${curl_err_file}")"
-    curl_rc=$?
-    if (( curl_rc != 0 )) || ! [[ "${http_status}" =~ ^[0-9]{3}$ ]] || (( http_status >= 400 )); then
-      n2k_cloud_api_report_failure "${command}" "POST" "${query_len}" "${http_status}" "${body_file}" "${header_file}" "${curl_err_file}"
-      rm -f "${body_file}" "${header_file}" "${curl_err_file}"
-      return 1
-    fi
-  else
-    http_status="$(curl --globoff --silent --show-error \
-      --connect-timeout "${connect_timeout}" \
-      --max-time "${max_time}" \
-      --dump-header "${header_file}" \
-      --output "${body_file}" \
-      --write-out "%{http_code}" \
-      "${url}" 2>"${curl_err_file}")"
-    curl_rc=$?
-    if (( curl_rc != 0 )) || ! [[ "${http_status}" =~ ^[0-9]{3}$ ]] || (( http_status >= 400 )); then
-      n2k_cloud_api_report_failure "${command}" "GET" "${query_len}" "${http_status}" "${body_file}" "${header_file}" "${curl_err_file}"
-      rm -f "${body_file}" "${header_file}" "${curl_err_file}"
-      return 1
+  http_status="$("${curl_command[@]}" --globoff --silent --show-error \
+    "${request_args[@]}" \
+    --connect-timeout "${connect_timeout}" \
+    --max-time "${max_time}" \
+    --dump-header "${header_file}" \
+    --output "${body_file}" \
+    --write-out "%{http_code}" \
+    "${url}" 2>"${curl_err_file}")" || curl_rc=$?
+
+  if [[ "${endpoint,,}" == https://* ]]; then
+    case "${curl_rc}" in
+      60) echo "MOLD_TLS_CERTIFICATE_VERIFY_FAILED: verify the Mold CA, certificate validity and endpoint name" >&2; curl_rc=90 ;;
+      77) echo "MOLD_TLS_CA_INVALID: unable to load the Mold API CA bundle" >&2; curl_rc=91 ;;
+      35) echo "MOLD_TLS_HANDSHAKE_FAILED: unable to negotiate HTTPS with Mold" >&2; curl_rc=92 ;;
+    esac
+    if [[ "${http_status}" == 3[0-9][0-9] ]]; then
+      echo "Mold HTTPS API returned a redirect; configure the final endpoint" >&2
+      curl_rc=1
     fi
   fi
-  cat "${body_file}"
-  rm -f "${body_file}" "${header_file}" "${curl_err_file}"
+
+  local result=0
+  if (( curl_rc != 0 )) || ! [[ "${http_status}" =~ ^[0-9]{3}$ ]] || (( 10#${http_status} >= 400 )); then
+    if [[ "${endpoint,,}" == https://* && "${curl_rc}" -ne 0 ]]; then
+      # libcurl diagnostics may contain URLs. Keep signed query strings out of diagnostics.
+      echo "Mold HTTPS API request failed: command=${command} method=${method} http_status=${http_status:-000} curl_exit=${curl_rc}" >&2
+      result="${curl_rc}"
+    else
+      n2k_cloud_api_report_failure "${command}" "${method}" "${query_len}" "${http_status}" "${body_file}" "${header_file}" "${curl_err_file}"
+      result=1
+    fi
+  else
+    cat "${body_file}"
+  fi
+  rm -f -- "${body_file}" "${header_file}" "${curl_err_file}"
+  [[ -z "${ca_bundle}" ]] || rm -f -- "${ca_bundle}"
+  return "${result}"
 }
 
 n2k_cloud_response_body() {

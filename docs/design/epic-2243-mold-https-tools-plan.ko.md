@@ -30,3 +30,9 @@
 - 기존 V2K/N2K CI·Cloud handoff 테스트에 실제 TLS 검증 케이스를 추가한다. CA 교체 기간에는 이전/신규 번들의 승인 범위와 제거 후 실패를 확인한다. API 키, 서명, 프록시 인증 정보가 stdout·stderr·진행 이벤트에 포함되지 않는지 검사한다.
 - 22.x에서 Cloud와 Tools의 호환 버전을 설치해, 여러 워커에서 V2K/N2K UI 작업과 독립 CLI/마법사를 확인한다. VMware·Nutanix 원본별 Phase 1/2, RBD와 지원 파일 스토리지, 실패 후 재개와 대상 자원 소유권을 함께 확인한다.
 - FTCTL에서 공통 기능을 수정할 경우 기존 VMware-to-RBD, RBD-to-RBD, SharedMountPoint 경로의 상태와 lifecycle 계약을 검증한다. 공용 DR 스키마나 런타임이 바뀌면 release tombstone 및 호스트 재시작 회귀를 패키지 생성 전에 실행한다.
+
+## 실행 설정
+
+독립 CLI와 마법사는 기존 URL·인증 옵션과 함께 V2K의 `V2K_CLOUD_CA_FILE`, N2K의 `N2K_CLOUD_CA_FILE` 또는 공통 `ABLESTACK_MOLD_CA_FILE` 환경 변수로 대상의 승인된 PEM 번들을 받는다. 두 변수가 있으면 도구별 변수를 우선한다. 지정하지 않은 HTTPS는 운영체제의 신뢰 저장소로 검증한다. 명시 HTTP는 기존 호출 경로를 사용하므로 CA 입력이 필요 없다. 원본 VMware/Prism 클라이언트의 CA 변수는 Mold HTTPS 전송에 적용하지 않는다.
+
+Cloud가 실행한 작업은 관리 HTTPS 인증서의 공개 CA를 워크디렉터리에 전달한다. GET/POST 서명 방식은 그대로 사용한다. TLS 오류가 발생하면 해당 인증서, 번들 또는 연결 설정을 수정한 뒤 작업을 재개할 수 있다.

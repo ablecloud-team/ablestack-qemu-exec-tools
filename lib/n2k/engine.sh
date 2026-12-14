@@ -1048,10 +1048,11 @@ n2k_run_runner_state_file() {
 
 n2k_run_write_runner_state() {
   local state="$1" pid="${2:-}" split="${3:-}" log_file="${4:-}" exit_code="${5:-}"
-  local state_file
+  local state_file temporary
   state_file="$(n2k_run_runner_state_file)"
   mkdir -p "$(dirname "${state_file}")"
-  jq -nc \
+  temporary="$(mktemp "${state_file}.XXXXXX")" || return $?
+  if ! jq -nc \
     --arg state "${state}" \
     --arg pid "${pid}" \
     --arg split "${split}" \
@@ -1070,8 +1071,12 @@ n2k_run_write_runner_state() {
       events_log: $events_log,
       log_file: $log_file,
       exit_code: (if $exit_code == "" then null else ($exit_code | tonumber) end),
+      error_code: ({"90":"MOLD_TLS_CERTIFICATE_VERIFY_FAILED","91":"MOLD_TLS_CA_INVALID","92":"MOLD_TLS_HANDSHAKE_FAILED"}[$exit_code] // ""),
       updated_at: $updated_at
-    }' > "${state_file}"
+    }' > "${temporary}" || ! mv -f -- "${temporary}" "${state_file}"; then
+    rm -f -- "${temporary}"
+    return 1
+  fi
 }
 
 n2k_run_start_background() {
@@ -1115,9 +1120,9 @@ n2k_run_start_background() {
   ) >> "${log_file}" 2>&1 < /dev/null &
   local pid=$!
   disown "${pid}" 2>/dev/null || true
-  n2k_run_write_runner_state "running" "${pid}" "${split}" "${log_file}" ""
   sleep 0.2
-  if ! kill -0 "${pid}" 2>/dev/null; then
+  if ! kill -0 "${pid}" 2>/dev/null && ! jq -e '.state == "done" or .state == "failed"' \
+      "$(n2k_run_runner_state_file)" >/dev/null 2>&1; then
     n2k_run_write_runner_state "failed" "${pid}" "${split}" "${log_file}" "1"
     n2k_die "background n2k worker failed to start; see ${log_file}"
   fi
