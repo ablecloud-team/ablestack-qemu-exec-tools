@@ -2385,6 +2385,41 @@ selftest_case_xcolo_pair_capabilities() (
   selftest_assert_file_not_contains "$FTCTL_EVENTS_LOG" "qemu+ssh"
   if ftctl_xcolo_return_path_conflict rejected no; then selftest_fail "legacy path misclassified"; fi
   selftest_assert_eq "$(ftctl_xcolo_return_path_conflict rejected yes)" migration_return_path_enabled_for_colo
+  # The normal cloud-managed deactivate path recreates the staged receiver.
+  # Capability rollback must remove it even when no migration was started.
+  FTCTL_PROFILE_PROVISIONING_BACKEND=cloud-managed
+  FTCTL_PROFILE_MODE=ft
+  FTCTL_PROFILE_SECONDARY_VM_NAME=standby
+  FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC=5
+  local recovered=0 peer_active=no recovery_log="$SELFTEST_ROOT/capability-recovery"
+  ftctl_state_set rejected secondary_vm_name=standby
+  ftctl_xcolo_overlay_gc_generation_event() { :; }
+  ftctl_primary_activate_from_backup() { ((recovered+=1)); }
+  ftctl_virsh() {
+    printf '%s\n' "$*" >> "$recovery_log"
+    printf -v "$4" '%s' 0
+    if [[ "$*" == *" domstate standby" ]]; then
+      if [[ "$peer_active" == yes ]]; then
+        printf -v "$2" '%s' paused
+      else
+        printf -v "$4" '%s' 1
+        printf -v "$3" '%s' "failed to get domain"
+      fi
+    fi
+  }
+  local cause=xcolo_secondary_capabilities_incompatible_peers
+  ftctl_xcolo_recover_block_handshake_failure rejected "$cause"
+  selftest_assert_file_contains "$recovery_log" "destroy standby"
+  selftest_assert_file_contains "$recovery_log" "domstate standby"
+  selftest_assert_file_not_contains "$recovery_log" " create "
+  selftest_assert_file_not_contains "$recovery_log" " start "
+  selftest_assert_eq "$(ftctl_state_get rejected peer_domain_expected)" false
+  selftest_assert_eq "$(ftctl_state_get rejected last_error)" "$cause"
+  peer_active=yes
+  if ftctl_xcolo_recover_block_handshake_failure rejected "$cause"; then selftest_fail "paused standby remains"; fi
+  selftest_assert_eq "$(ftctl_state_get rejected standby_state)" cleanup_failed
+  selftest_assert_eq "$(ftctl_state_get rejected last_error)" "$cause"
+  selftest_assert_eq "$recovered" 2 "both attempts restore the primary"
   FTCTL_DRY_RUN=1
   ftctl_xcolo_pair_capabilities "$vm" standby negotiate
   selftest_assert_eq "$(wc -l < "$calls")" 3 "dry run never mutates QEMU"

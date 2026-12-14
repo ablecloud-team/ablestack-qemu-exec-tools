@@ -6678,10 +6678,18 @@ ftctl_xcolo_recover_runtime_convergence_failure() {
     return 0
   fi
 
-  ftctl_standby_deactivate "${vm}" || {
-    ftctl_log_event "colo" "xcolo.runtime_recover.secondary_stop" "warn" "${vm}" "" \
-      "cause=${reason}"
-  }
+  local standby_state=stopped
+  if [[ "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == cloud-managed &&
+        "${FTCTL_PROFILE_MODE:-}" == ft && "${reason}" == xcolo_*_capabilities_* ]]; then
+    # Ordinary deactivation recreates the generated receiver with -incoming defer.
+    # A failed capability check precedes migration. Retire that receiver instead.
+    ftctl_standby_cleanup_cloud_managed_runtime "${vm}" || standby_state=cleanup_failed
+  else
+    ftctl_standby_deactivate "${vm}" || {
+      ftctl_log_event "colo" "xcolo.runtime_recover.secondary_stop" "warn" "${vm}" "" \
+        "cause=${reason}"
+    }
+  fi
 
   out=""
   err=""
@@ -6710,12 +6718,16 @@ ftctl_xcolo_recover_runtime_convergence_failure() {
     "protection_state=error" \
     "transport_state=failed" \
     "active_side=primary" \
-    "standby_state=stopped" \
+    "standby_state=${standby_state}" \
     "xcolo_primary_safe_fail_recovery=restored_from_backup" \
     "xcolo_primary_safe_fail_recovery_cause=${reason}" \
     "cloud_runtime_restore_needs_reconcile=yes" \
     "xcolo_last_runtime_error=${reason}" \
     "last_error=${reason}"
+  if [[ "${standby_state}" == cleanup_failed ]]; then
+    ftctl_log_event colo xcolo.runtime_recover fail "${vm}" "" "cause=${reason} restore=primary_only"
+    return 1
+  fi
   ftctl_xcolo_overlay_gc_generation_event "${vm}" claim || true
   ftctl_xcolo_overlay_gc_generation_event "${vm}" unused_rollback || true
   ftctl_log_event "colo" "xcolo.runtime_recover" "ok" "${vm}" "" \
@@ -8883,17 +8895,12 @@ COLO startup alignment checklist
      after secondary startup materialization is verified
    - no -S on secondary startup
 3. Protect QMP sequence:
-   - secondary qmp_capabilities
-   - secondary migrate-set-capabilities x-colo
-   - secondary nbd-server-start
-   - secondary nbd-server-add for the COLO base/parent node
-   - primary qmp_capabilities
-   - primary blockdev-add nbd child
-   - primary x-blockdev-change parent=colo disk node=nbd child
-   - primary migrate-set-capabilities x-colo
-   - secondary migrate-incoming with the configured migration URI
-   - primary migrate
-   - primary migrate-set-parameters x-checkpoint-delay after COLO starts
+   - negotiate and verify x-colo and return-path on both domains
+   - secondary nbd-server-start and nbd-server-add for each exported node
+   - primary blockdev-add and x-blockdev-change for the COLO disk graph
+   - set and verify primary x-checkpoint-delay
+   - verify both domains again before secondary migrate-incoming
+   - verify both domains again before primary migrate
 EOF
 }
 
