@@ -4,6 +4,7 @@
 
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import ssl
@@ -87,6 +88,27 @@ class MoldApiTlsTest(unittest.TestCase):
              "_", str(ROOT / "lib" / tool / "cloudstack_api.sh"), endpoint, command],
             env=env, capture_output=True, text=True, timeout=10,
         )
+
+    def test_v2k_failure_is_scoped_to_the_latest_attempt_for_the_workdir(self):
+        worker = """
+          source lib/v2k/fleet.sh
+          fixture_dir="$1"
+          v2k_fleet_root_dir() { printf '%s\\n' "$fixture_dir"; }
+          mkdir -p "$fixture_dir/001/state" "$fixture_dir/002/state" "$fixture_dir/003/state"
+          v2k_fleet_update_state_simple "$fixture_dir/001/state/vm.json" vm phase1 failed /work/one 90
+          v2k_fleet_update_state_simple "$fixture_dir/002/state/vm.json" vm phase1 failed /work/two 91
+          v2k_fleet_read_task_state vm /work/one
+          v2k_fleet_update_state_simple "$fixture_dir/003/state/vm.json" vm phase1 running /work/one
+          v2k_fleet_read_task_state vm /work/one
+          v2k_fleet_read_task_state vm /work/two
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(["bash", "-c", worker, "_", tmp], cwd=ROOT,
+                                    check=True, capture_output=True, text=True, timeout=10)
+        first, retried, separate = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual(first["error_code"], "MOLD_TLS_CERTIFICATE_VERIFY_FAILED")
+        self.assertEqual(retried["state"], "running")
+        self.assertEqual(separate["error_code"], "MOLD_TLS_CA_INVALID")
 
     def test_signed_http_and_https(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
