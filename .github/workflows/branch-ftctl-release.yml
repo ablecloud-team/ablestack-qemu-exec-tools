@@ -115,6 +115,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python3 -m unittest tests.ftctl_xcolo_capabilities_test
+          FTCTL_SELFTEST_CASES=selftest_case_xcolo_pair_capabilities bash bin/ablestack_vm_ftctl_selftest.sh
           python3 -m unittest tests.ftctl_dr_export_ownership_test tests.ftctl_dr_disk_shape_test
           python3 -m unittest tests.ftctl_dr_checkpoint_test tests.ftctl_dr_common_baseline_test tests.ftctl_dr_resume_state_test
           bash tests/ftctl_dr_ablestack_remote_rbd_smoke.sh

@@ -1541,15 +1541,6 @@ selftest_case_xcolo_runtime_disk_device_replace_is_forbidden() (
     local uri="$1" vm="$2" payload="$3" stage="$4" event="$5"
     printf '%s|%s|%s|%s|%s\n' "${stage}" "${event}" "${uri}" "${vm}" "${payload}" >> "${call_log}"
   }
-  # shellcheck disable=SC2317
-  ftctl_xcolo_query_migrate_capability_state() {
-    if [[ "${3-}" == "return-path" ]]; then
-      printf -v "$4" '%s' "no"
-    else
-      printf -v "$4" '%s' "yes"
-    fi
-    return 0
-  }
 
   if ftctl_xcolo_attach_secondary_block_graph \
       "standby-vm" "libvirt-3-format" "/tmp/hidden.qcow2" "/tmp/active.qcow2" "scsi0-0-0-0"; then
@@ -2353,27 +2344,50 @@ selftest_case_xcolo_fresh_protection_uses_separate_overlays() (
   selftest_assert_contains "$(ftctl_xcolo_secondary_active_overlay_path "${vm}" sda)" "/xcolo/protect-test-vm-second/secondary-active-sda.qcow2" "secondary shares the new generation"
 )
 
-selftest_case_xcolo_capabilities_retries_unknown_reply() (
+selftest_case_xcolo_pair_capabilities() (
   selftest_reset_env
-  selftest_info "x-colo retries an unavailable migration capability query"
-  local xcolo_attempts=0 vm=test-vm
-  ftctl_xcolo_qmp_require_ok() { return 0; }
-  ftctl_xcolo_query_migrate_capability_state() {
-    if [[ "$3" == "x-colo" ]]; then
-      ((xcolo_attempts+=1))
-      if (( xcolo_attempts == 1 )); then
-        printf -v "$4" '%s' unknown
+  selftest_info "x-colo checks negotiated capability evidence before transferring"
+  local vm=test-vm xcolo_pair_receipt="" calls="$SELFTEST_ROOT/capability-calls"
+  FTCTL_DRY_RUN=0
+  FTCTL_PROFILE_PRIMARY_URI=qemu:///system
+  FTCTL_PROFILE_SECONDARY_URI=qemu+ssh://peer/system
+  FTCTL_XCOLO_QMP_TIMEOUT_SEC=3
+  FTCTL_PROFILE_XCOLO_NBD_ENDPOINT=tcp:10.0.0.2:10809
+  # Simulate only the helper boundary. Its QMP client is covered in the Python suite.
+  python3() {
+    if [[ "$1" == */xcolo_capabilities.py ]]; then
+      echo "$*" >> "$calls"
+      if [[ "$*" == *"--verify yes:12:34"* ]]; then
+        echo "primary domain_changed none yes unknown unknown yes yes none -"
         return 1
       fi
-      printf -v "$4" '%s' yes
-    else
-      printf -v "$4" '%s' no
+      if [[ "$3" == test-vm ]]; then
+        echo "pair verified none yes yes yes yes yes none yes:12:34"
+        return 0
+      fi
+      echo "secondary incompatible_peers return-path no yes no no no restored -"
+      return 1
     fi
+    command python3 "$@"
   }
-  sleep() { :; }
-  ftctl_xcolo_set_and_verify_migrate_capabilities qemu:///system "${vm}" "${vm}" primary primary
-  selftest_assert_eq "${xcolo_attempts}" 2 "capability gets another query"
-  selftest_assert_eq "$(ftctl_state_get "${vm}" xcolo_primary_capability_x_colo)" yes "x-colo is verified"
+  ftctl_xcolo_pair_capabilities "$vm" standby negotiate
+  selftest_assert_eq "$(ftctl_state_get "$vm" ft_colo_return_path)" true "required return path"
+  if ftctl_xcolo_return_path_conflict "$vm" yes; then selftest_fail "required path misclassified"; fi
+  selftest_assert_eq "$(ftctl_xcolo_return_path_conflict "$vm" no)" primary_return_path_capability_missing
+  if ftctl_xcolo_pair_capabilities "$vm" standby incoming; then selftest_fail "changed instance"; fi
+  selftest_assert_eq "$xcolo_pair_receipt" "" "rejected receipt cleared"
+  ftctl_xcolo_qmp_require_ok() { selftest_fail "replication command after negotiation failure"; }
+  if ftctl_xcolo_execute_handshake_with_nodes rejected standby disk0; then selftest_fail "mixed pair accepted"; fi
+  selftest_assert_eq "$(ftctl_state_get rejected last_error)" xcolo_secondary_capabilities_incompatible_peers
+  selftest_assert_file_contains "$FTCTL_EVENTS_LOG" '"role":"secondary"'
+  selftest_assert_file_contains "$FTCTL_EVENTS_LOG" '"required_capability":"return-path"'
+  selftest_assert_file_contains "$FTCTL_EVENTS_LOG" '"vm":"rejected"'
+  selftest_assert_file_not_contains "$FTCTL_EVENTS_LOG" "qemu+ssh"
+  if ftctl_xcolo_return_path_conflict rejected no; then selftest_fail "legacy path misclassified"; fi
+  selftest_assert_eq "$(ftctl_xcolo_return_path_conflict rejected yes)" migration_return_path_enabled_for_colo
+  FTCTL_DRY_RUN=1
+  ftctl_xcolo_pair_capabilities "$vm" standby negotiate
+  selftest_assert_eq "$(wc -l < "$calls")" 3 "dry run never mutates QEMU"
 )
 
 selftest_case_xcolo_pci_capture_retries_empty_reply() (
@@ -2530,6 +2544,17 @@ EOF
   selftest_assert_not_contains "${secondary_args}" "filename=/dev/rbd/rbd/secondary-root" "secondary explicit librbd must not use KRBD path"
 )
 
+selftest_assert_xcolo_handshake_order() {
+  local trace="$1"
+  awk -F'|' '
+    $2 == "secondary.nbd_server_start" { nbd=NR }
+    $2 == "secondary.migrate_incoming" { incoming=NR }
+    $2 == "primary.cont_before_migrate" { resume=NR }
+    $2 == "primary.migrate" { migrate=NR }
+    END { exit !(nbd && nbd < incoming && incoming < resume && resume < migrate) }
+  ' "$trace" || selftest_fail "expected NBD, incoming, primary resume, then migration"
+}
+
 selftest_case_xcolo_block_handshake_sets_checkpoint_before_migrate() (
   selftest_reset_env
   selftest_info "x-colo block handshake sets checkpoint delay before primary migrate"
@@ -2548,15 +2573,6 @@ selftest_case_xcolo_block_handshake_sets_checkpoint_before_migrate() (
   ftctl_xcolo_qmp_require_ok() {
     local uri="$1" vm="$2" payload="$3" stage="$4" event="$5"
     printf '%s|%s|%s|%s|%s\n' "${stage}" "${event}" "${uri}" "${vm}" "${payload}" >> "${call_log}"
-  }
-  # shellcheck disable=SC2317
-  ftctl_xcolo_query_migrate_capability_state() {
-    if [[ "${3-}" == "return-path" ]]; then
-      printf -v "$4" '%s' "no"
-    else
-      printf -v "$4" '%s' "yes"
-    fi
-    return 0
   }
   # shellcheck disable=SC2317
   ftctl_xcolo_qmp() {
@@ -2638,7 +2654,7 @@ selftest_case_xcolo_block_handshake_sets_checkpoint_before_migrate() (
   selftest_assert_file_not_contains "${call_log}" "primary.filter_status_on.redire1"
   selftest_assert_file_not_contains "${call_log}" "primary.filter_status_on.m0"
   selftest_assert_file_not_contains "${call_log}" "primary.filter_status_on.redire0"
-  selftest_assert_file_not_contains "${call_log}" "primary.cont_before_migrate"
+  selftest_assert_xcolo_handshake_order "${call_log}"
   selftest_assert_eq "$(ftctl_state_get "primary-vm" "xcolo_primary_checkpoint_delay_ready")" "yes" \
     "primary checkpoint delay pre-migrate gate"
   selftest_assert_eq "$(ftctl_state_get "primary-vm" "xcolo_secondary_migrate_incoming")" "ok" \
@@ -2704,15 +2720,6 @@ selftest_case_xcolo_multi_disk_handshake_exports_all_disks() (
   ftctl_xcolo_qmp_require_ok() {
     local uri="$1" vm="$2" payload="$3" stage="$4" event="$5"
     printf '%s|%s|%s|%s|%s\n' "${stage}" "${event}" "${uri}" "${vm}" "${payload}" >> "${call_log}"
-  }
-  # shellcheck disable=SC2317
-  ftctl_xcolo_query_migrate_capability_state() {
-    if [[ "${3-}" == "return-path" ]]; then
-      printf -v "$4" '%s' "no"
-    else
-      printf -v "$4" '%s' "yes"
-    fi
-    return 0
   }
   # shellcheck disable=SC2317
   ftctl_xcolo_qmp() {
@@ -2807,7 +2814,7 @@ selftest_case_xcolo_multi_disk_handshake_exports_all_disks() (
   selftest_assert_file_contains "${call_log}" "secondary.migrate_incoming"
   selftest_assert_file_not_contains "${call_log}" '"export":"ftctl-colo-sda"'
   selftest_assert_file_not_contains "${call_log}" '"export":"ftctl-colo-sdb"'
-  selftest_assert_file_not_contains "${call_log}" "primary.cont_before_migrate"
+  selftest_assert_xcolo_handshake_order "${call_log}"
   selftest_assert_file_contains "${call_log}" "primary.migrate_set_parameters.pre_migrate"
   selftest_assert_eq "$(ftctl_state_get "primary-vm" "xcolo_pre_guest_traffic_gate")" "ready" \
     "multi disk pre guest traffic chardev gate"
@@ -3035,11 +3042,6 @@ selftest_case_xcolo_primary_filter_binding_defers_to_runtime_validation() (
     printf '%s|%s|%s|%s|%s\n' "${stage}" "${event}" "${uri}" "${vm}" "${payload}" >> "${call_log}"
   }
   # shellcheck disable=SC2317
-  ftctl_xcolo_query_migrate_capability_state() {
-    printf -v "$4" '%s' "yes"
-    return 0
-  }
-  # shellcheck disable=SC2317
   ftctl_xcolo_qmp() {
     local _uri="$1" _vm="$2" payload="$3" out_var="$4" rc_var="$5"
     : "${_uri}${_vm}"
@@ -3072,11 +3074,14 @@ selftest_case_xcolo_primary_filter_binding_defers_to_runtime_validation() (
     return 0
   }
 
+  # This test isolates filter binding. The channel and activation gates have separate fixtures.
+  ftctl_xcolo_gate_before_guest_traffic() { return 0; }
+  ftctl_xcolo_activate_primary_filters_after_migrate() { return 0; }
   ftctl_xcolo_execute_handshake_with_nodes "primary-vm" "standby-vm" "parent0" || rc=$?
 
   selftest_assert_eq "${rc}" "0" "pre-cont incomplete primary filter binding should not block migrate"
   selftest_assert_file_contains "${call_log}" "primary.stop_before_filter_attach"
-  selftest_assert_file_not_contains "${call_log}" "primary.cont_before_migrate"
+  selftest_assert_xcolo_handshake_order "${call_log}"
   selftest_assert_file_contains "${call_log}" "primary.migrate"
 )
 
@@ -11805,7 +11810,7 @@ selftest_main() {
   selftest_case_ft_secondary_promotion_uses_single_verified_generation
   selftest_case_cloud_ft_recovers_observations_after_state_loss
   selftest_case_xcolo_fresh_protection_uses_separate_overlays
-  selftest_case_xcolo_capabilities_retries_unknown_reply
+  selftest_case_xcolo_pair_capabilities
   selftest_case_xcolo_pci_capture_retries_empty_reply
   selftest_case_xcolo_proc_capture_returns_argv_and_status
   selftest_case_xcolo_startup_disk_graph_preserves_custom_emulator_cache
