@@ -3,6 +3,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
+source "${ROOT_DIR}/lib/hangctl/common.sh"
 source "${ROOT_DIR}/lib/hangctl/config.sh"
 source "${ROOT_DIR}/lib/hangctl/state_cache.sh"
 source "${ROOT_DIR}/lib/hangctl/detect.sh"
@@ -22,15 +23,32 @@ hangctl_new_incident_id() { echo test-incident; }
 hangctl_ftctl_guard_should_skip_action() { [[ "${FTCTL}" == 1 ]]; }
 hangctl_qemu_identity() { [[ "${IDENTITY_FAIL}" == 0 ]] || return 1; echo "${IDENTITY}"; }
 hangctl_storage_guard_vm_volumes() { echo storage >> "${CALLS}"; }
+hangctl_sample_activity() {
+  HANGCTL_NET_STATE=NO_PROGRESS
+  HANGCTL_DISK_STATE=NO_PROGRESS
+  HANGCTL_DISK_AUX=0
+  HANGCTL_ACTIVITY_DETAIL=''
+}
+hangctl_liveness_authorize() {
+  [[ "$2" == "$IDENTITY" && "$3" != "$DENY_PHASE" && "$ALLOW" == 1 ]]
+}
+hangctl_clear_liveness() { echo reset >> "$CALLS"; }
+hangctl_original_process_gone() { [[ "$GONE" == 1 ]]; }
 hangctl_collect_evidence_pre_action() {
   echo evidence >> "${CALLS}"
   [[ "${RACE}" != before_dump ]] || DOM='paused (saving)'
+  [[ "$RACE" != evidence_failure ]]
 }
 hangctl_collect_dump_pre_action() {
   echo dump >> "${CALLS}"
   [[ "${RACE}" != before_destroy ]] || DOM='paused (snapshot)'
+  [[ "$RACE" != dump_timeout ]]
 }
-hangctl_probe_qmp_query_status() { printf -v "$2" '%s' "${QMP}"; printf -v "$3" '%s' "${QMP_RC}"; }
+hangctl_probe_qmp_query_status() {
+  printf -v "$2" '%s' "$QMP"
+  printf -v "$3" '%s' "$QMP_RC"
+  [[ "$RACE" != during_qmp ]] || JOB='Job type: Bounded'
+}
 hangctl_virsh() {
   local -n mock_out="$2" mock_err="$3" mock_rc="$4"
   mock_out=''; mock_err=''; mock_rc=0
@@ -39,25 +57,30 @@ hangctl_virsh() {
     *domjobinfo*) mock_out="${JOB}"; mock_rc="${JOB_RC}" ;;
     *domstate*) mock_out="${DOM}"; mock_rc="${DOM_RC}" ;;
     *destroy*)
+      [[ "${!#}" == "${BASE_ID%%:*}" ]] || exit 1
       echo destroy >> "${CALLS}"; mock_rc="${DESTROY_RC}"
       case "${RACE}" in
+        stopped) GONE=1; DOM='shut off' ;;
+        after_destroy) QMP=unknown; QMP_RC=0 ;;
         before_term) DOM='paused (saving)' ;;
-        pid_changed) IDENTITY='uuid:9999:2' ;;
+        pid_changed) IDENTITY="${BASE_ID%%:*}:9999:2" ;;
         recovered) DOM='running (booted)'; QMP=running; QMP_RC=0 ;;
       esac ;;
     *) echo "unexpected virsh: $*" >&2; exit 1 ;;
   esac
   return "${mock_rc}"
 }
-kill() {
-  case "$1" in
-    -0) return 0 ;;
-    -TERM)
-      echo TERM >> "${CALLS}"
-      [[ "${RACE}" != before_kill ]] || DOM='paused (saving)'
-      [[ "${RACE}" != pid_after_term ]] || IDENTITY='uuid:1234:2'
-      [[ "${RACE}" != ftctl_after_term ]] || FTCTL=1 ;;
-    -KILL) echo KILL >> "${CALLS}" ;;
+hangctl_signal_original_qemu() {
+  [[ "$1" == "$IDENTITY" ]] || return 1
+  case "$2" in
+    TERM)
+      echo TERM >> "$CALLS"
+      [[ "$RACE" != before_kill ]] || DOM='paused (saving)'
+      [[ "$RACE" != pid_after_term ]] || IDENTITY="${BASE_ID%%:*}:1234:2"
+      [[ "$RACE" != ftctl_after_term ]] || FTCTL=1
+      [[ "$RACE" != qmp_after_term ]] || { QMP=running; QMP_RC=0; }
+      [[ "$RACE" != term_stopped ]] || { DOM='shut off'; GONE=1; } ;;
+    KILL) echo KILL >> "$CALLS"; DOM='shut off'; GONE=1 ;;
     *) exit 1 ;;
   esac
 }
@@ -73,7 +96,8 @@ if hangctl_read_pidfile "${TMP_DIR}/pid"; then exit 1; fi
 
 reset_case() {
   DOM='paused (user)'; DOM_RC=0; JOB='Job type: None'; JOB_RC=0
-  QMP=''; QMP_RC=143; FTCTL=0; IDENTITY='uuid:1234:1'; IDENTITY_FAIL=0
+  QMP=''; QMP_RC=143; FTCTL=0; BASE_ID=11111111-1111-1111-1111-111111111111:1234:1; IDENTITY="$BASE_ID"; IDENTITY_FAIL=0
+  ALLOW=1; GONE=0; HANGCTL_DUMP_ENABLE=1; HANGCTL_DUMP_MODE=live; DENY_PHASE=none
   DESTROY_RC=143; RACE=''; HANGCTL_DRY_RUN=0
   : > "${LOG}"; : > "${CALLS}"
   hangctl_state_reset_vm test-vm
@@ -85,7 +109,12 @@ seed_suspect() {
   hangctl_state__write_kv_all "$(hangctl_state__path test-vm)" operation_state=NONE "first_suspect_ts=$(($(date +%s)-4000))"
 }
 run_detector() { hangctl_detect_probe_maybe_act_one_vm test-vm 1; }
-run_action() { hangctl_action_handle_confirmed_vm test-vm stuck_in_paused_state paused 4000 ''; }
+run_action() { hangctl_action_handle_confirmed_vm test-vm qmp_no_response running 4000 '' "$BASE_ID"; }
+running_case() { reset_case; DOM='running (booted)'; DESTROY_RC=1; }
+expect_unconfirmed() {
+  if run_action; then fail 'unverified action succeeded'; fi
+  grep -q 'incident.end fail.*result=stop_unconfirmed' "$LOG" || fail 'missing unconfirmed result'
+}
 
 for reason in saving snapshot restoring dump migration in-migration post-copy 'post-copy failed'; do
   for rc in 0 1 124 137 143; do
@@ -126,30 +155,55 @@ hangctl_state__write_kv_all "$(hangctl_state__path test-vm)" "operation_started_
 run_detector; assert_absent 'dump|destroy|TERM|KILL'
 grep -q 'vm.operation_guard warn.*attention_required=1' "${LOG}" || fail 'missing unknown warning'
 
-# Dry run cannot collect a potentially destructive crash-mode dump.
-reset_case; HANGCTL_DRY_RUN=1; run_action; assert_absent 'storage|dump|destroy|TERM|KILL'
-reset_case; FTCTL=1; run_action; assert_absent 'storage|dump|destroy|TERM|KILL'
-reset_case; IDENTITY_FAIL=1; run_action; assert_absent 'storage|dump|destroy|TERM|KILL'
-
-for race in before_dump before_destroy before_term pid_changed recovered before_kill pid_after_term ftctl_after_term; do
-  reset_case; RACE="${race}"; DESTROY_RC=1
-  run_action
-  case "${race}" in
-    before_dump) assert_absent 'dump|destroy|TERM|KILL' ;;
-    before_destroy) assert_present '^dump$'; assert_absent 'destroy|TERM|KILL' ;;
-    before_term|pid_changed|recovered) assert_present '^destroy$'; assert_absent 'TERM|KILL' ;;
-    *) assert_present '^TERM$'; assert_absent KILL ;;
+# Exercise admission with the real protection checks even if the detector
+# already passed or its decision is stale.
+for state in 'paused (user)' 'paused (disk error)' 'paused (unknown)' 'blocked' ''; do
+  reset_case; DOM="$state"; run_action
+  assert_absent 'storage|evidence|dump|destroy|TERM|KILL'
+done
+running_case; HANGCTL_DRY_RUN=1; run_action; assert_absent 'storage|evidence|dump|destroy|TERM|KILL'
+grep -q 'result=dry_run.*reason=qmp_no_response.*planned_action=destroy' "$LOG" || fail 'dry-run details'
+running_case; FTCTL=1; run_action; assert_absent 'storage|dump|destroy|TERM|KILL'
+running_case; IDENTITY_FAIL=1; run_action; assert_absent 'storage|dump|destroy|TERM|KILL'
+running_case; HANGCTL_DUMP_MODE=crash; run_action; assert_absent 'storage|dump|destroy|TERM|KILL'
+running_case; ALLOW=0; run_action; assert_absent 'storage|evidence|dump|destroy|TERM|KILL'
+running_case; QMP_RC=1; run_action; assert_absent 'storage|dump|destroy|TERM|KILL'
+running_case; QMP_RC=0; QMP=unknown; run_action; assert_absent 'storage|dump|destroy|TERM|KILL'
+running_case; RACE=during_qmp; run_action; assert_absent 'storage|dump|destroy|TERM|KILL'
+for race in before_dump evidence_failure before_destroy dump_timeout before_term pid_changed recovered after_destroy before_kill pid_after_term ftctl_after_term qmp_after_term; do
+  running_case; RACE="$race"
+  case "$race" in
+    before_dump|evidence_failure) run_action; assert_present '^evidence$'; assert_absent 'dump|destroy|TERM|KILL' ;;
+    before_destroy|dump_timeout) run_action; assert_present '^dump$'; assert_absent 'destroy|TERM|KILL' ;;
+    before_term|pid_changed|recovered|after_destroy) expect_unconfirmed; assert_present '^destroy$'; assert_absent 'TERM|KILL' ;;
+    *) expect_unconfirmed; assert_present '^TERM$'; assert_absent KILL ;;
   esac
 done
-for rc in 124 137 143; do
-  reset_case; seed_suspect; DESTROY_RC="${rc}"; run_detector
-  assert_present '^destroy$'; assert_absent 'TERM|KILL'
-  grep -q 'reason=destroy_timeout' "${LOG}" || fail 'destroy timeout not deferred'
+# Renewed guest activity at *any* boundary must veto the next mutation.
+for phase in pre_action dump destroy term kill; do
+  running_case; DENY_PHASE="$phase"
+  case "$phase" in
+    pre_action) run_action; assert_absent 'evidence|dump|destroy|TERM|KILL' ;;
+    dump) run_action; assert_present evidence; assert_absent 'dump|destroy|TERM|KILL' ;;
+    destroy) run_action; assert_present '^dump$'; assert_absent 'destroy|TERM|KILL' ;;
+    term) expect_unconfirmed; assert_present destroy; assert_absent 'TERM|KILL' ;;
+    kill) expect_unconfirmed; assert_present TERM; assert_absent KILL ;;
+  esac
+  assert_present reset
+  grep -q "phase=$phase verdict=DEFER" "$LOG" || fail "missing defer at $phase"
 done
-# A positively observed ordinary paused hang can still reach an action.
-reset_case; seed_suspect; DESTROY_RC=1
-run_detector; assert_present '^dump$'; assert_present '^destroy$'; assert_present '^TERM$'; assert_present '^KILL$'
-# Failed observation cannot be reported as successfully stopped.
-reset_case; DOM_RC=143
-if hangctl_verify_vm_stopped test-vm test-incident; then fail 'unknown reported stopped'; fi
+for rc in 124 137 143; do
+  running_case; DESTROY_RC="$rc"; expect_unconfirmed
+  assert_present '^destroy$'; assert_absent 'TERM|KILL'
+  grep -q 'reason=destroy_timeout' "$LOG" || fail 'destroy timeout not deferred'
+done
+running_case; run_action
+[[ "$(cat "$CALLS")" == $'evidence\ndump\ndestroy\nTERM\nKILL' ]] || fail 'unexpected escalation order'
+grep -q 'incident.end ok.*result=stopped' "$LOG" || fail 'stop verification'
+running_case; RACE=term_stopped; run_action; assert_present TERM; assert_absent KILL
+running_case; DESTROY_RC=0; RACE=stopped; HANGCTL_DUMP_ENABLE=0; run_action
+assert_present destroy; assert_absent 'dump|TERM|KILL|storage'
+running_case; DESTROY_RC=0; expect_unconfirmed; assert_absent 'TERM|KILL'
+running_case; unset -f hangctl_liveness_authorize
+run_action; assert_absent 'storage|evidence|dump|destroy|TERM|KILL'
 printf 'hangctl snapshot protection and action gate smoke: ok\n'

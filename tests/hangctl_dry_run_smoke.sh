@@ -96,7 +96,7 @@ expect_start scan 1 config
 cli act --vm test-vm
 expect_start act 1 config
 grep -q 'vm.decision.*test_confirmed' "$log" || fail 'missing dry-run decision'
-grep -q 'incident.end.*dry_run' "$log" || fail 'dry-run action bypassed'
+grep -q 'incident.end.*dry_run.*test_confirmed.*planned_action' "$log" || fail 'dry-run action bypassed'
 cli check --vm test-vm
 expect_start check 1 config
 cli health >/dev/null
@@ -109,7 +109,7 @@ expect_start scan 1 cli
 touch "$LAB/unhealthy"
 cli scan --dry-run
 cli scan --dry-run
-grep -q 'libvirtd.restart.skip.*dry_run' "$log" || fail 'no simulated restart'
+grep -q 'libvirtd.restart.skip.*dry_run.*planned_action' "$log" || fail 'no simulated restart'
 [[ ! -e "$LAB/run/state/libvirtd.failcount" ]] || fail 'live restart state consumed'
 cli scan
 expect_start scan 0 config

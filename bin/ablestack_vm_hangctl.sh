@@ -159,7 +159,19 @@ hangctl_detect_probe_maybe_act_one_vm_guarded() {
   local vm="${1}" do_action="${2:-0}"
   local operation_state operation_detail domstate_full
   hangctl_probe_operation "${vm}" operation_state operation_detail domstate_full
-  hangctl_state_observe_operation "${vm}" "${operation_state}" || return 1
+  if [[ "$operation_state" == NONE ]]; then
+    local ft_reason='' ft_detail='' protection
+    protection="$(hangctl_classify_protection "$domstate_full")" || protection=UNKNOWN
+    if [[ "$protection" != NONE ]]; then
+      operation_state="${protection:-UNKNOWN}"
+    elif hangctl_ftctl_guard_should_skip_action "$vm" detection ft_reason ft_detail; then
+      operation_state=PROTECTED
+      operation_detail+=" guard_reason=$ft_reason"
+    elif [[ $? != 1 ]]; then
+      operation_state=UNKNOWN
+    fi
+  fi
+  hangctl_state_observe_operation "$vm" "$operation_state" || return 1
   if [[ "${operation_state}" != NONE ]]; then
     local protected_since protected_sec attention=0 guard_result=skip
     protected_since="$(hangctl_state__read_kv "$(hangctl_state__path "${vm}")" operation_started_ts || true)"
@@ -177,7 +189,8 @@ hangctl_detect_probe_maybe_act_one_vm_guarded() {
 
   local identity
   identity="$(hangctl_qemu_identity "$vm")" || identity=''
-  if [[ -z "$identity" ]]; then
+  if [[ -z "$identity" || "${identity%%:*}" != "$HANGCTL_OPERATION_LOCK_UUID" ]]; then
+    hangctl_state_observe_operation "$vm" UNKNOWN || return 1
     hangctl_log_event detect vm.operation_guard skip "$vm" '' '' 'reason=operation_identity_unknown'
     return 0
   fi
@@ -196,27 +209,19 @@ hangctl_detect_probe_maybe_act_one_vm_guarded() {
     return 0
   fi
 
-  hangctl_state_begin_suspect "${vm}" || return 1
-  local duration_sec current_window="${HANGCTL_CONFIRM_WINDOW_SEC}"
-  duration_sec="$(hangctl_state_suspect_duration "${vm}")"
-  [[ "${domstate}" == paused ]] && current_window="${HANGCTL_PAUSED_CONFIRM_WINDOW_SEC}"
-  hangctl_log_event detect vm.status_check ok "${vm}" '' '' \
-    "${operation_detail} duration_sec=${duration_sec} confirm_window=${current_window} qmp_rc=${qmp_rc}"
-  (( duration_sec >= current_window )) || return 0
-
-  local confirm_reason=qmp_no_response
-  if [[ "${domstate_full}" == 'paused (disk error)' ]]; then
-    confirm_reason=libvirt_reported_disk_error
-  elif [[ "${domstate}" == paused ]]; then
-    confirm_reason=stuck_in_paused_state
-  elif [[ "${qmp_rc}" == 0 && "${qmp_status_lc}" == running ]]; then
-    return 0
+  # A missed monitor response is not independent evidence of a stopped VM.
+  local decision=UNKNOWN reason=missing_evidence
+  if [[ "$HANGCTL_NET_STATE" == PROGRESS ||
+        ( "$HANGCTL_DISK_STATE" == PROGRESS && "$HANGCTL_DISK_AUX" == 0 ) ]]; then
+    decision=QMP_DEGRADED
+    reason=guest_activity
+  elif [[ "$HANGCTL_NET_STATE" == NO_PROGRESS && "$HANGCTL_DISK_STATE" == NO_PROGRESS ]]; then
+    decision=SUSPECT
+    reason=unconfirmed
   fi
-  hangctl_log_event detect vm.decision ok "${vm}" '' '' \
-    "final=confirmed reason=${confirm_reason} stuck_sec=${duration_sec} ${operation_detail}"
-  if [[ "${do_action}" == 1 ]]; then
-    hangctl_action_handle_confirmed_vm "${vm}" "${confirm_reason}" "${domstate}" "${duration_sec}" "${qmp_status}" || true
-  fi
+  hangctl_log_event detect vm.decision warn "$vm" '' "$qmp_rc" \
+    "final=$decision verdict=DEFER reason=$reason $operation_detail"
+  return 0
 }
 
 cmd_scan() {

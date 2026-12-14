@@ -427,6 +427,38 @@ hangctl_detect_block_stall() {
 }
 
 
+# Some libvirt releases use progressive wording (e.g. "migrating").
+# Active operations retain their protection even if domjobinfo times out.
+hangctl__domain_operation_active() {
+  case "${1-}" in
+    'paused (saving)'|'paused (snapshot)'|'paused (creating snapshot)'|\
+    'paused (from snapshot)'|'paused (restoring)'|'paused (backup)'|\
+    'paused (dump)'|'paused (dumping)'|'paused (migration)'|\
+    'paused (migrating)'|'paused (in-migration)'|'paused (post-copy)'|\
+    'paused (post-copy failed)'|'paused (starting up)'|'paused (shutting down)'|\
+    'running (post-copy)'|'running (post-copy failed)'|inmigrate*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Classify normalized domstate --reason after an explicit no-job response.
+# Only known running states permit further liveness evaluation.
+hangctl_classify_protection() {
+  local domain="${1-}"
+  if hangctl__domain_operation_active "${domain}"; then
+    echo PROTECTED
+    return 0
+  fi
+  case "${domain}" in
+    'paused (user)') echo PROTECTED ;;
+    'paused (disk error)'|'paused (i/o error)') echo STORAGE_DEGRADED ;;
+    running|'running (booted)'|'running (migrated)'|'running (restored)'|\
+    'running (from snapshot)'|'running (unpaused)'|'running (migration canceled)'|\
+    'running (save canceled)'|'running (event wakeup)') echo NONE ;;
+    *) echo UNKNOWN ;;
+  esac
+}
+
 # A failed job query is not evidence that no management operation is active.
 # Output: NONE (explicit no-job), ACTIVE, or UNKNOWN. Always returns 0.
 hangctl_probe_operation() {
@@ -436,7 +468,12 @@ hangctl_probe_operation() {
   local op_job_out='' op_job_err='' op_job_rc=0 op_type op_kind op_reason
   LC_ALL=C hangctl_virsh "${HANGCTL_VIRSH_TIMEOUT_SEC}" op_dom_out op_dom_err op_dom_rc -- \
     -c qemu:///system domstate --reason "${op_vm}" || true
-  op_dom_ref="$(hangctl__trim_one_line "${op_dom_out}" | tr '[:upper:]' '[:lower:]')"
+  # Reject multiple lines instead of trusting a valid-looking first line.
+  op_dom_ref=''
+  op_dom_out="${op_dom_out%$'\n'}"
+  if [[ "${op_dom_out}" != *$'\n'* ]]; then
+    op_dom_ref="$(printf '%s' "${op_dom_out,,}" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')"
+  fi
   LC_ALL=C hangctl_virsh "${HANGCTL_VIRSH_TIMEOUT_SEC}" op_job_out op_job_err op_job_rc -- \
     -c qemu:///system domjobinfo "${op_vm}" || true
   op_type="$(hangctl__domjob_field "${op_job_out}" 'Job type' | tr '[:upper:]' '[:lower:]')"
@@ -445,18 +482,14 @@ hangctl_probe_operation() {
   [[ "${op_dom_ref}" == *' ('* ]] || op_reason=unspecified
   op_state_ref=UNKNOWN
   if [[ "${op_dom_rc}" == 0 ]]; then
-    case "${op_dom_ref}" in
-      'paused (saving)'|'paused (snapshot)'|'paused (restoring)'|'paused (dump)'|\
-      'paused (migration)'|'paused (in-migration)'|'paused (post-copy)'|\
-      'paused (post-copy failed)'|'inmigrate'*) op_state_ref=ACTIVE ;;
-      running*|paused*)
-        if [[ "${op_job_rc}" == 0 ]]; then
-          case "${op_type}" in
-            none) op_state_ref=NONE ;;
-            bounded|unbounded) op_state_ref=ACTIVE ;;
-          esac
-        fi ;;
-    esac
+    if hangctl__domain_operation_active "${op_dom_ref}"; then
+      op_state_ref=ACTIVE
+    elif [[ "${op_job_rc}" == 0 && ( "${op_dom_ref}" == running* || "${op_dom_ref}" == paused* ) ]]; then
+      case "${op_type}" in
+        none) op_state_ref=NONE ;;
+        bounded|unbounded) op_state_ref=ACTIVE ;;
+      esac
+    fi
   fi
   # Operation text is stronger than a contradictory no-job response.
   if [[ "${op_job_rc}" == 0 && -n "${op_kind}" && "${op_kind}" != none && "${op_kind}" != unknown ]]; then
