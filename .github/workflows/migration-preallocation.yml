@@ -24,6 +24,7 @@ on:
       - "tests/v2k_cloud_handoff_resume_test.py"
       - "tests/image_preallocation_test.py"
       - "tests/mold_preallocation_handoff_test.py"
+      - "tests/mold_api_tls_smoke.py"
       - "tests/migration_cache_retention_test.py"
       - ".github/workflows/migration-preallocation.yml"
 
@@ -46,9 +47,9 @@ jobs:
           set -euo pipefail
           if command -v apt-get >/dev/null; then
             apt-get update
-            DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-yaml jq qemu-utils libnbd-bin shellcheck
+            DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-yaml jq qemu-utils libnbd-bin shellcheck openssl curl
           else
-            dnf -y install python3 python3-pyyaml jq qemu-img libnbd
+            dnf -y install python3 python3-pyyaml jq qemu-img libnbd openssl curl-minimal
           fi
           qemu-img --version
           nbdcopy --version
@@ -60,6 +61,7 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
+          python3 tests/mold_api_tls_smoke.py
           python3 tests/mold_preallocation_handoff_test.py
           python3 tests/migration_cache_retention_test.py
           bash tests/cloud_target_handoff_contract_smoke.sh

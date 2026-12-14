@@ -681,9 +681,11 @@ v2k_fleet_log() {
 v2k_fleet_state_write() {
   # Usage: v2k_fleet_state_write <state_json> <json_literal>
   local f="${1:?}" json="${2:?}"
-  # Ensure json is valid before writing
-  if [[ -n "${json}" ]]; then
-      printf '%s\n' "${json}" > "${f}"
+  local temporary
+  temporary="$(mktemp "${f}.XXXXXX")" || return $?
+  if ! printf '%s\n' "${json}" > "${temporary}" || ! mv -f -- "${temporary}" "${f}"; then
+    rm -f -- "${temporary}"
+    return 1
   fi
 }
 
@@ -956,8 +958,39 @@ v2k_fleet_find_phase2_workdir() {
 }
 
 v2k_fleet_update_state_simple() {
-  local state_json="${1:?}" vm="${2:?}" phase="${3:?}" state="${4:?}" workdir="${5:-}"
-  v2k_fleet_state_write "${state_json}" "$(jq -cn --arg vm "${vm}" --arg phase "${phase}" --arg state "${state}" --arg workdir "${workdir}" --arg ts "$(v2k_fleet_now_rfc3339)" '{vm:$vm,phase:$phase,state:$state,workdir:$workdir,updated_at:$ts}')"
+  local state_json="${1:?}" vm="${2:?}" phase="${3:?}" state="${4:?}" workdir="${5:-}" exit_code="${6:-0}"
+  local error_code=""
+  case "${exit_code}" in
+    90) error_code=MOLD_TLS_CERTIFICATE_VERIFY_FAILED ;;
+    91) error_code=MOLD_TLS_CA_INVALID ;;
+    92) error_code=MOLD_TLS_HANDSHAKE_FAILED ;;
+  esac
+  v2k_fleet_state_write "${state_json}" "$(jq -cn \
+    --arg vm "${vm}" --arg phase "${phase}" --arg state "${state}" --arg workdir "${workdir}" \
+    --arg error_code "${error_code}" --arg ts "$(v2k_fleet_now_rfc3339)" \
+    '{vm:$vm,phase:$phase,state:$state,workdir:$workdir,error_code:$error_code,updated_at:$ts}')"
+}
+
+v2k_fleet_read_task_state() {
+  local vm="$1" workdir="$2" file record fleet_dir
+  [[ "${vm}" != */* ]] || return 0
+  local -a candidates=("$(v2k_fleet_root_dir)"/*/state/"${vm}.json")
+  local i
+  for (( i=${#candidates[@]}-1; i>=0; i-- )); do
+    file="${candidates[i]}"
+    [[ -f "${file}" ]] || continue
+    if record="$(jq -ce --arg vm "${vm}" --arg workdir "${workdir}" \
+        'select(.vm == $vm and .workdir == $workdir)' "${file}" 2>/dev/null)"; then
+      if jq -e '.state == "failed" and (has("error_code") | not)' <<< "${record}" >/dev/null; then
+        fleet_dir="$(dirname -- "$(dirname -- "${file}")")"
+        if grep -Fq 'Cloud API curl error: curl: (60)' "${fleet_dir}/${vm##*/}.out" 2>/dev/null; then
+          record="$(jq -c '.error_code = "MOLD_TLS_CERTIFICATE_VERIFY_FAILED"' <<< "${record}")"
+        fi
+      fi
+      printf '%s\n' "${record}"
+      return 0
+    fi
+  done
 }
 
 # ------------------------------------------------------------
@@ -1016,7 +1049,7 @@ _v2k_fleet_run_core() {
   for vm in "${vms[@]}"; do
     local state_json="${out_dir}/state/${vm}.json"
     state_json_of["${vm}"]="${state_json}"
-    v2k_fleet_update_state_simple "${state_json}" "${vm}" "${split}" "queued" ""
+    v2k_fleet_update_state_simple "${state_json}" "${vm}" "${split}" "queued" "${V2K_CLOUD_TASK_WORKDIR:-}"
   done
 
   local slots_per_vm=2
@@ -1077,7 +1110,7 @@ _v2k_fleet_run_core() {
     fi
 
     v2k_fleet_state_write "${state_json}" "$(jq -cn --arg vm "${vm}" --arg phase "${split}" --arg state "starting" --arg workdir "${workdir_of[${vm}]-}" --arg ts "$(v2k_fleet_now_rfc3339)" '{vm:$vm,phase:$phase,state:$state,workdir:$workdir,updated_at:$ts}')"
-    v2k_fleet_log "${fleet_log}" "[${vm}] spawn: ${cmd} ${argv[*]}"
+    v2k_fleet_log "${fleet_log}" "[${vm}] launching ${split} worker"
 
     "${cmd}" "${argv[@]}" >>"${outlog}" 2>&1 &
     local pid=$!
@@ -1108,7 +1141,7 @@ _v2k_fleet_run_core() {
           fi
       fi
       
-      v2k_fleet_update_state_simple "${state_json_of[${vm}]}" "${vm}" "${split}" "failed" "${workdir_of[${vm}]-}"
+      v2k_fleet_update_state_simple "${state_json_of[${vm}]}" "${vm}" "${split}" "failed" "${workdir_of[${vm}]-}" "${rc}"
       failed=1
     fi
 
@@ -1844,13 +1877,23 @@ v2k_fleet_cmd_status() {
       fi
     fi
 
+    local fleet_state error_code=""
+    fleet_state="$(v2k_fleet_read_task_state "${vm_name}" "${current_vm_dir}")"
+    if [[ -n "${fleet_state}" ]] && jq -e '.state == "failed"' <<< "${fleet_state}" >/dev/null; then
+      phase="$(jq -r '.phase' <<< "${fleet_state}")"
+      state=failed
+      error_code="$(jq -r '.error_code // ""' <<< "${fleet_state}")"
+      step="${phase}_failed"
+      display_step="${step}"
+    fi
+
     local short_wd="${V2K_CLOUD_TASK_WORKDIR:-${vm_name}/${latest_run_id}}"
 
     if [[ "${json_out}" -eq 1 ]]; then
       items_json+=("$(jq -cn --arg vm "${vm_name}" --arg ph "${phase}" --arg st "${state}" \
         --arg step "${step}" --arg display_step "${display_step}" --arg sync "${sync}" --arg wd "${short_wd}" \
-        --argjson hist "${history}" --argjson progress "${progress_json}" --argjson sync_total "${sync_total_json}" \
-        '{vm:$vm, phase:$ph, state:$st, step:$step, display_step:$display_step, sync:$sync, workdir:$wd, history:$hist, sync_progress:$progress.sync, sync_total:$sync_total}')")
+        --arg error_code "${error_code}" --argjson hist "${history}" --argjson progress "${progress_json}" --argjson sync_total "${sync_total_json}" \
+        '{vm:$vm, phase:$ph, state:$st, step:$step, display_step:$display_step, sync:$sync, workdir:$wd, error_code:$error_code, history:$hist, sync_progress:$progress.sync, sync_total:$sync_total}')")
     else
        # Table row format: VM PHASE STATE STEP SYNC WORKDIR
        items_json+=("${vm_name}|${phase}|${state}|${step}|${sync}|${short_wd}")
