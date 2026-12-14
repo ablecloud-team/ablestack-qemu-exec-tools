@@ -32,6 +32,8 @@ hangctl_log_event detect vm.decision ok vm held 143 'final=HANG_CONFIRMED reason
 hangctl_log_event action action.gate skip vm held '' 'phase=term verdict=DEFER reason=qmp_recovered'
 hangctl_log_event action incident.end skip vm held '' 'result=deferred reason=qmp_recovered'
 HANGCTL_INCIDENT_ID=recovered
+hangctl_log_event action incident.end fail vm '' '' 'result=stop_unconfirmed reason=destroy_timeout'
+hangctl_log_event verify verify.domstate ok vm '' 1 'result=stopped note=transient_domain_gone'
 hangctl_log_event detect vm.decision ok vm '' '' 'previous=SUSPECT final=RECOVERING reason=await_service'
 hangctl_log_event detect vm.decision ok vm '' '' 'previous=RECOVERING final=RECOVERED reason=service_verified'
 HANGCTL_DRY_RUN=1
@@ -70,7 +72,11 @@ assert data['stopped', False]['observations']['verification']['details']['servic
 assert data['held', False]['action_result'] == 'deferred'
 assert data['held', False]['observations']['gate']['details']['reason'] == 'qmp_recovered'
 assert data['recovered', False]['state'] == 'RECOVERED'
+assert data['recovered', False]['action_result'] == 'stop_unconfirmed'
+assert data['recovered', False]['stop_verified'] and data['recovered', False]['recovery_verified']
+assert not data['stopped', False]['recovery_verified']
 assert data['recovered', True]['action_result'] == 'dry_run'
+assert not data['recovered', True]['stop_verified'] and not data['recovered', True]['recovery_verified']
 assert all('generation' not in s['observations']['decision'] for s in records if s['vm'] != 'vm')
 assert any(s['vm'] == 'legacy' and s['state'] == 'confirmed' for s in records)
 PY

@@ -44,8 +44,26 @@ hangctl_sample_guest() {
           -n "$identity" && "${HANGCTL_FOCUS_IDENTITY:-}" == "$identity" ]]; then
     intermediate=1
   fi
-  if ! result="$(hangctl__guest_run "$vm" "$identity" "$cache" "${HANGCTL_SAMPLE_MAX_AGE_SEC:-90}" \
-      "$HANGCTL_QGA_STATE" "$intermediate" "${HANGCTL_POLICY_VERSION:-}" 2>/dev/null <<'PY'
+  if ! result="$(hangctl__guest_snapshot "$vm" "$identity" "$cache" "${HANGCTL_SAMPLE_MAX_AGE_SEC:-90}" \
+      "$HANGCTL_QGA_STATE" "$intermediate" "${HANGCTL_POLICY_VERSION:-}" sample)"; then
+    rm -f -- "$cache" 2>/dev/null || true
+    return 0
+  fi
+  # shellcheck disable=SC2034 # Output variables read by the policy caller.
+  read -r HANGCTL_CPU_STATE HANGCTL_GUEST_DETAIL <<< "$result"
+}
+
+# After any slow API/health checks, use only local evidence to veto a resumed
+# execution. Every tracked TID must still be stopped with no new CPU time.
+hangctl_guest_still_stopped() {
+  local vm="$1" identity="$2"
+  [[ "$vm" =~ ^[[:alnum:]_.:-]+$ && -n "${HANGCTL_STATE_DIR:-}" && -n "${HANGCTL_POLICY_VERSION:-}" ]] || return 1
+  hangctl__guest_snapshot "$vm" "$identity" "$HANGCTL_STATE_DIR/$vm.guest" \
+    "${HANGCTL_SAMPLE_MAX_AGE_SEC:-90}" SKIPPED 0 "$HANGCTL_POLICY_VERSION" veto
+}
+
+hangctl__guest_snapshot() {
+  hangctl__guest_run "$@" 2>/dev/null <<'PY'
 import json
 import os
 import re
@@ -141,7 +159,7 @@ def classify(old, rows):
     return "UNKNOWN", "inconclusive", totals
 
 
-def main(vm, identity, filename, max_age, ping, intermediate, policy):
+def main(vm, identity, filename, max_age, ping, intermediate, policy, mode):
     uuid, pid, start = identity.split(":")
     require(re.fullmatch(r"[a-f0-9-]{36}", uuid))
     require(re.fullmatch(r"[1-9][0-9]*", pid) and start.isdigit())
@@ -167,6 +185,13 @@ def main(vm, identity, filename, max_age, ping, intermediate, policy):
     rows = snapshot(proc, pid, start, dom)
     require(read(pidfile) == pid and thread_stats(proc / "task" / pid)[0] == start)
     age = now - previous["ms"] if same else 0
+    if mode == "veto":
+        # This read cannot become a new confirmation or refresh the cache.
+        require(same and previous.get("qga_policy") == policy and
+                0 <= age <= int(max_age) * 1000)
+        require(classify(previous["threads"], rows)[0] == "STOPPED")
+        require(thread_stats(proc / "task" / pid) == rows["main"][1:])
+        return
     if not same:
         state, reason, detail = "UNKNOWN", "baseline", {}
     elif not 0 < age <= int(max_age) * 1000:
@@ -202,10 +227,4 @@ def main(vm, identity, filename, max_age, ping, intermediate, policy):
 
 main(*sys.argv[1:])
 PY
-)"; then
-    rm -f -- "$cache" 2>/dev/null || true
-    return 0
-  fi
-  # shellcheck disable=SC2034 # Output variables read by the policy caller.
-  read -r HANGCTL_CPU_STATE HANGCTL_GUEST_DETAIL <<< "$result"
 }

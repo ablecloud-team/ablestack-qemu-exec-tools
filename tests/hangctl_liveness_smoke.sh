@@ -21,6 +21,7 @@ generation=$HANGCTL_OPERATION_LOCK_UUID:23:99
 hangctl_mono_sec() { echo "$fixture_time"; }
 hangctl_new_incident_id() { echo "test-$fixture_time"; }
 hangctl_log_event() { printf '%s %s\n' "$2" "$7" >> "$tmp/events"; }
+hangctl_guest_still_stopped() { [[ "$HANGCTL_CPU_STATE" == STOPPED ]]; }
 hangctl_probe_operation() { printf -v "$2" NONE; printf -v "$3" OK; printf -v "$4" running; }
 hangctl_classify_protection() { echo NONE; }
 hangctl_ftctl_guard_should_skip_action() { return 1; }

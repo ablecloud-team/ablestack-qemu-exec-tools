@@ -251,8 +251,13 @@ for (vm, incident, simulation), group in sorted(latest.items()):
     decision = group.get("decision", {})
     state = decision.get("details", {}).get("final", decision.get("state", "UNKNOWN"))
     outcome = group.get("outcome", {}).get("details", {}).get("result", "none")
+    verify = group.get("verification", {})
+    confirmed = (not simulation and verify.get("result") == "ok" and
+                 verify.get("details", {}).get("result") == "stopped")
+    recovery = not simulation and state == "RECOVERED"
     print(json.dumps({"schema_version": 2, "vm": vm, "incident_id": incident,
                       "dry_run": simulation, "state": state, "action_result": outcome,
+                      "stop_verified": confirmed, "recovery_verified": recovery,
                       "observations": group}, sort_keys=True, separators=(",", ":")))
 if bad:
     print("replay: skipped %d invalid records" % bad, file=sys.stderr)

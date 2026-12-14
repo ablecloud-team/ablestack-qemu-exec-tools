@@ -142,6 +142,19 @@ check timeout 'TIMEOUT UNKNOWN' blocked_or_traced
 for tid in 42 43 44 45; do thread "$tid" T 999999 777 900; done
 check timeout 'TIMEOUT PROGRESS' vcpu_ran=2
 check timeout 'TIMEOUT STOPPED' all_stopped
+previous=$(cat "$cache")
+hangctl_guest_still_stopped "$vm" "$identity"
+for tid in 42 43 45; do
+  thread "$tid" R 999999 777 900
+  if hangctl_guest_still_stopped "$vm" "$identity"; then exit 1; fi
+  thread "$tid" T 1000000 777 900
+  if hangctl_guest_still_stopped "$vm" "$identity"; then exit 1; fi
+  thread "$tid" T 999999 777 900
+done
+if hangctl_guest_still_stopped "$vm" "$uuid:42:778"; then exit 1; fi
+if HANGCTL_POLICY_VERSION=changed hangctl_guest_still_stopped "$vm" "$identity"; then exit 1; fi
+if mock_tick=$((mock_tick+91)) hangctl_guest_still_stopped "$vm" "$identity"; then exit 1; fi
+[[ "$(cat "$cache")" == "$previous" ]]
 thread 45 D 999999 777 900
 check timeout 'TIMEOUT UNKNOWN' blocked_or_traced
 thread 45 T 999999 777 900

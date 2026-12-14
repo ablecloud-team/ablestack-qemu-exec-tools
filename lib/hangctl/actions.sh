@@ -118,7 +118,9 @@ hangctl_action_final_admission() {
     [[ "$HANGCTL_WORKER_STATE" == STALE ]] || return 1
   fi
   HANGCTL_GATE_REASON=operation_lock_unverified
-  hangctl_operation_lock_valid "${identity%%:*}"
+  hangctl_operation_lock_valid "${identity%%:*}" || return 1
+  HANGCTL_GATE_REASON=execution_recheck_failed
+  declare -F hangctl_guest_still_stopped >/dev/null && hangctl_guest_still_stopped "$vm" "$identity"
 }
 
 hangctl_action_gate() {

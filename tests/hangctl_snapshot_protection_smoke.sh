@@ -8,6 +8,7 @@ source "${ROOT_DIR}/lib/hangctl/config.sh"
 source "$ROOT_DIR/lib/hangctl/timeline.sh"
 source "$ROOT_DIR/lib/hangctl/focus.sh"
 source "$ROOT_DIR/lib/hangctl/liveness.sh"
+hangctl_guest_still_stopped() { [[ "$RACE" != "resume_$HANGCTL_ACTION_PHASE" ]]; }
 hangctl_sample_guest() { HANGCTL_GUEST_DETAIL=''; HANGCTL_CPU_STATE=IDLE; HANGCTL_QGA_STATE=SKIPPED; }
 hangctl_shared_health() { HANGCTL_SHARED_STATE=OK; HANGCTL_SHARED_DETAIL=''; }
 source "${ROOT_DIR}/lib/hangctl/state_cache.sh"
@@ -203,7 +204,7 @@ for phase in pre_action dump destroy term kill; do
   grep -q "phase=$phase verdict=DEFER" "$LOG" || fail "missing defer at $phase"
 done
 # Even a positive liveness result cannot outlive its lock or a new lease.
-for change in lease unlock; do
+for change in lease unlock resume; do
   for phase in pre_action dump destroy term kill; do
     running_case; RACE="${change}_$phase"
     case "$phase" in
@@ -213,7 +214,9 @@ for change in lease unlock; do
       term) expect_unconfirmed; assert_present destroy; assert_absent 'TERM|KILL' ;;
       kill) expect_unconfirmed; assert_present TERM; assert_absent KILL ;;
     esac
-    grep -q "phase=$phase verdict=DEFER reason=operation_lock_unverified" "$LOG" || fail "missing $RACE veto"
+    expected_reason=operation_lock_unverified
+    [[ "$change" != resume ]] || expected_reason=execution_recheck_failed
+    grep -q "phase=$phase verdict=DEFER reason=$expected_reason" "$LOG" || fail "missing $RACE veto"
     rm -f -- "$HANGCTL_OPERATION_ROOT/${BASE_ID%%:*}/late"
   done
 done
@@ -229,6 +232,9 @@ running_case; RACE=term_stopped; run_action; assert_present TERM; assert_absent 
 running_case; DESTROY_RC=0; RACE=stopped; HANGCTL_DUMP_ENABLE=0; run_action
 assert_present destroy; assert_absent 'dump|TERM|KILL|storage'
 running_case; DESTROY_RC=0; expect_unconfirmed; assert_absent 'TERM|KILL'
+running_case; unset -f hangctl_guest_still_stopped
+run_action; assert_absent 'storage|evidence|dump|destroy|TERM|KILL'
+hangctl_guest_still_stopped() { return 0; }
 running_case; unset -f hangctl_liveness_authorize
 run_action; assert_absent 'storage|evidence|dump|destroy|TERM|KILL'
 printf 'hangctl snapshot protection and action gate smoke: ok\n'
