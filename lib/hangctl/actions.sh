@@ -189,21 +189,34 @@ hangctl_original_process_gone() {
   [[ "${fields[19]-}" =~ ^[0-9]+$ && "${fields[19]}" != "$started" ]]
 }
 
-# An explicit missing-domain error must agree with an independent inventory.
-# A connection error, or a successful empty response, cannot prove absence.
+# Some libvirt drivers only emit the generic lookup error. Verify that the
+# name and UUID are both absent from a complete successful inventory.
 hangctl_transient_domain_gone() {
-  local vm="$1" uuid="$2" err="$3" inventory='' list_err='' list_rc=''
+  local vm="$1" uuid="$2" err="$3" inventory='' list_err='' list_rc='' uuids=''
   [[ "$err" == *"Domain not found: no domain with matching uuid '$uuid'"* ||
-     "$err" == *"Domain not found: no domain with matching name '$uuid'"* ]] || return 1
+     "$err" == *"Domain not found: no domain with matching name '$uuid'"* ||
+     "$err" == "error: failed to get domain '$uuid'" ]] || return 1
   LC_ALL=C hangctl_virsh "${HANGCTL_VERIFY_TIMEOUT_SEC}" inventory list_err list_rc -- \
     -c qemu:///system list --all || return 1
   [[ "$list_rc" == 0 && -z "$list_err" ]] || return 1
-  awk -v vm="$vm" '
+  local count
+  count="$(awk -v vm="$vm" '
     NR == 1 { header = ($1 == "Id" && $2 == "Name" && $3 == "State"); next }
     NR == 2 { separator = ($0 ~ /^-+$/); next }
-    NF && (NF < 3 || $2 == vm) { conflict = 1 }
-    END { exit !(header && separator && !conflict) }
-  ' <<< "$inventory"
+    NF { if (NF < 3 || $2 == vm) conflict = 1; domains++ }
+    END { if (!header || !separator || conflict) exit 1; print domains+0 }
+  ' <<< "$inventory")" || return 1
+  LC_ALL=C hangctl_virsh "${HANGCTL_VERIFY_TIMEOUT_SEC}" uuids list_err list_rc -- \
+    -c qemu:///system list --all --uuid || return 1
+  [[ "$list_rc" == 0 && -z "$list_err" ]] || return 1
+  local item seen=0
+  while read -r item; do
+    [[ -n "$item" ]] || continue
+    [[ "$item" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]] || return 1
+    [[ "${item,,}" != "$uuid" ]] || return 1
+    seen=$((seen + 1))
+  done <<< "$uuids"
+  [[ "$seen" == "$count" ]]
 }
 
 hangctl_verify_vm_stopped() {

@@ -16,6 +16,7 @@ hangctl_virsh() {
   local -n answer="$2" diagnostic="$3" status="$4"
   case "$*" in
     *"domstate $vm_uuid") answer="$state"; diagnostic="$error"; status="$query_rc" ;;
+    *'list --all --uuid') answer="$uuid_body"; diagnostic=''; status="$inventory_rc" ;;
     *'list --all') answer="$inventory_body"; diagnostic=''; status="$inventory_rc" ;;
     *) fail "unexpected call: $*" ;;
   esac
@@ -60,5 +61,14 @@ inventory_rc=0; inventory_body=''; verify 1 "$prior"
 inventory_body=$' Id   Name   State\n--------------------\n 9    test-vm   running'
 verify 1 "$prior"
 inventory_body=$' Id   Name   State\n--------------------\n 9    other-vm  running'
+uuid_body=22222222-2222-2222-2222-222222222222
+verify 0 "$prior"
+error="error: failed to get domain '$vm_uuid'"
+verify 0 "$prior"
+uuid_body="$vm_uuid"
+verify 1 "$prior"
+uuid_body=''
+verify 1 "$prior"
+inventory_body=$' Id   Name   State\n--------------------'
 verify 0 "$prior"
 printf 'hangctl stop verification smoke: ok\n'
