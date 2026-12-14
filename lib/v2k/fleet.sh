@@ -973,7 +973,8 @@ v2k_fleet_update_state_simple() {
 
 v2k_fleet_read_task_state() {
   local vm="$1" workdir="$2" file record fleet_dir
-  local -a candidates=("$(v2k_fleet_root_dir)"/*/state/*.json)
+  [[ "${vm}" != */* ]] || return 0
+  local -a candidates=("$(v2k_fleet_root_dir)"/*/state/"${vm}.json")
   local i
   for (( i=${#candidates[@]}-1; i>=0; i-- )); do
     file="${candidates[i]}"
