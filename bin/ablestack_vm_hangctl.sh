@@ -72,6 +72,7 @@ _load_libs() {
   source "${LIBDIR}/hangctl/state_cache.sh"
   # shellcheck source=/dev/null
   source "${LIBDIR}/hangctl/detect.sh"
+  source "${LIBDIR}/hangctl/activity.sh"
   # shellcheck source=/dev/null
   source "${LIBDIR}/hangctl/evidence.sh"
   # shellcheck source=/dev/null
@@ -173,6 +174,16 @@ hangctl_detect_probe_maybe_act_one_vm_guarded() {
       "reason=defer_${operation_state} protected_sec=${protected_sec} attention_required=${attention} ${operation_detail}"
     return 0
   fi
+
+  local identity
+  identity="$(hangctl_qemu_identity "$vm")" || identity=''
+  if [[ -z "$identity" ]]; then
+    hangctl_log_event detect vm.operation_guard skip "$vm" '' '' 'reason=operation_identity_unknown'
+    return 0
+  fi
+  hangctl_sample_activity "$vm" "$identity"
+  hangctl_log_event detect vm.activity ok "$vm" '' '' \
+    "net_state=$HANGCTL_NET_STATE disk_state=$HANGCTL_DISK_STATE $HANGCTL_ACTIVITY_DETAIL"
 
   local qmp_status='' qmp_rc=0 qmp_status_lc
   hangctl_probe_qmp_query_status "${vm}" qmp_status qmp_rc || true
