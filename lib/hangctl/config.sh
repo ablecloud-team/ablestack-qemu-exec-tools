@@ -103,6 +103,11 @@ hangctl_config_init_defaults() {
   HANGCTL_POLICY="${HANGCTL_POLICY_DEFAULT}"
   HANGCTL_DRY_RUN="${HANGCTL_DRY_RUN_DEFAULT}"
   HANGCTL_DRY_RUN_SOURCE=default
+  HANGCTL_AUTO_RECOVERY_ENABLED=0
+  HANGCTL_POLICY_DIR=/etc/ablestack/hangctl-policies
+  HANGCTL_WORKER_DIR=/run/ablestack-vm-hangctl/workers
+  HANGCTL_WORKER_MAX_AGE_SEC=30
+  HANGCTL_CONFIG_REVISION=''
   HANGCTL_SAMPLE_MAX_AGE_SEC=90
   HANGCTL_RETRY_SEC=1800
   HANGCTL_FOCUS_MAX_WORKERS=4
@@ -195,21 +200,53 @@ hangctl_config_apply_cli() {
   fi
 }
 
-hangctl_config_load_file() {
-  # usage: hangctl_config_load_file <path>
-  local path="${1-}"
-  if [[ -z "${path}" ]]; then
-    return 0
-  fi
-  if [[ ! -f "${path}" ]]; then
-    # config is optional in early stage; later commits may enforce existence
-    return 0
-  fi
+# A long-running scan must use the exact file that supplied the settings.
+# Pin the open inode while sourcing. Rechecks later compare metadata only,
+# so replacing the file cannot execute a new shell program inside the scan.
+hangctl__config_revision() {
+  python3 -I -S -c '
+import os
+import stat
+import sys
+s = os.stat(sys.argv[1])
+if not stat.S_ISREG(s.st_mode):
+    sys.exit(1)
+print(s.st_dev, s.st_ino, s.st_ctime_ns, s.st_size, sep=":")
+' "$1"
+}
 
- # shellcheck disable=SC1090
+hangctl_config_is_current() {
+  local path="${HANGCTL_CONFIG_PATH:-}" current
+  if [[ "${HANGCTL_CONFIG_REVISION:-}" == missing ]]; then
+    [[ ! -e "$path" && ! -L "$path" ]]
+    return
+  fi
+  current="$(hangctl__config_revision "$path" 2>/dev/null)" || return 1
+  [[ -n "$current" && "$current" == "${HANGCTL_CONFIG_REVISION:-}" ]]
+}
+
+hangctl_config_load_file() {
+  local path="${1-}" config_fd revision rc=0
+  HANGCTL_CONFIG_REVISION=missing
+  if [[ -z "$path" || ( ! -e "$path" && ! -L "$path" ) ]]; then
+    return 0
+  fi
+  [[ -f "$path" ]] || return 2
+  exec {config_fd}<"$path" || return 2
+  if ! revision="$(hangctl__config_revision "/proc/self/fd/$config_fd")"; then
+    exec {config_fd}<&-
+    return 2
+  fi
   set -a
-  source "${path}"
+  # shellcheck disable=SC1090
+  source "/proc/self/fd/$config_fd" || rc=$?
   set +a
+  exec {config_fd}<&-
+  HANGCTL_CONFIG_REVISION=$revision
+  if (( rc != 0 )) || [[ "$path" != "$HANGCTL_CONFIG_PATH" ]] || ! hangctl_config_is_current; then
+    printf 'ERROR: hangctl configuration changed or failed while loading\n' >&2
+    return 2
+  fi
 }
 
 hangctl_config_load_effective() {
@@ -227,7 +264,7 @@ hangctl_config_load_effective() {
   fi
   # An omitted setting uses the default. An explicit empty value is invalid.
   unset HANGCTL_DRY_RUN
-  hangctl_config_load_file "${HANGCTL_CONFIG_PATH}"
+  hangctl_config_load_file "${HANGCTL_CONFIG_PATH}" || return 2
   if [[ -v HANGCTL_DRY_RUN ]]; then
     HANGCTL_DRY_RUN_SOURCE=config
   else
@@ -243,8 +280,12 @@ hangctl_config_load_effective() {
     return 2
   fi
   hangctl_config_apply_cli "" "$pol" "$dry"
+  if [[ "${HANGCTL_AUTO_RECOVERY_ENABLED-}" != 0 && "${HANGCTL_AUTO_RECOVERY_ENABLED-}" != 1 ]]; then
+    printf 'ERROR: HANGCTL_AUTO_RECOVERY_ENABLED must be 0 or 1\n' >&2
+    return 2
+  fi
   local number
-  for number in "$HANGCTL_SAMPLE_MAX_AGE_SEC" "$HANGCTL_RETRY_SEC" "$HANGCTL_CONFIRM_WINDOW_SEC"; do
+  for number in "$HANGCTL_WORKER_MAX_AGE_SEC" "$HANGCTL_SAMPLE_MAX_AGE_SEC" "$HANGCTL_RETRY_SEC" "$HANGCTL_CONFIRM_WINDOW_SEC"; do
     if [[ ! "$number" =~ ^[1-9][0-9]{0,4}$ ]] || (( number > 86400 )); then
       printf 'Invalid hangctl observation interval\n' >&2
       return 2
