@@ -456,7 +456,7 @@ hangctl_libvirtd_health_gate() {
   fi
 
   if [[ "${HANGCTL_DRY_RUN}" == "1" ]]; then
-    hangctl_log_event "${stage}" "libvirtd.restart.skip" "ok" "" "" "" "reason=dry_run"
+    hangctl_log_event "${stage}" "libvirtd.restart.skip" "ok" "" "" "" "reason=dry_run planned_action=restart_libvirtd"
     return 2
   fi
 

@@ -102,6 +102,7 @@ hangctl_config_init_defaults() {
 
   HANGCTL_POLICY="${HANGCTL_POLICY_DEFAULT}"
   HANGCTL_DRY_RUN="${HANGCTL_DRY_RUN_DEFAULT}"
+  HANGCTL_DRY_RUN_SOURCE=default
 
   HANGCTL_VIRSH_TIMEOUT_SEC="${HANGCTL_VIRSH_TIMEOUT_SEC_DEFAULT}"
   HANGCTL_QMP_TIMEOUT_SEC="${HANGCTL_QMP_TIMEOUT_SEC_DEFAULT}"
@@ -184,8 +185,9 @@ hangctl_config_apply_cli() {
   if [[ -n "${pol}" ]]; then
     HANGCTL_POLICY="${pol}"
   fi
-  if [[ -n "${dry}" ]]; then
-    HANGCTL_DRY_RUN="${dry}"
+  if [[ "${dry}" == 1 ]]; then
+    HANGCTL_DRY_RUN=1
+    HANGCTL_DRY_RUN_SOURCE=cli
   fi
 }
 
@@ -207,7 +209,7 @@ hangctl_config_load_file() {
 }
 
 hangctl_config_load_effective() {
-  # usage: hangctl_config_load_effective <config_path> <policy> <dry_run>
+  # usage: hangctl_config_load_effective <config_path> <policy> <dry_run> [command]
   # The config path must be selected before sourcing the file. Older command
   # paths applied --config after loading defaults, which made --config affect
   # log metadata but not behavior.
@@ -219,8 +221,32 @@ hangctl_config_load_effective() {
   if [[ -n "${cfg}" ]]; then
     HANGCTL_CONFIG_PATH="${cfg}"
   fi
+  # An omitted setting uses the default. An explicit empty value is invalid.
+  unset HANGCTL_DRY_RUN
   hangctl_config_load_file "${HANGCTL_CONFIG_PATH}"
+  if [[ -v HANGCTL_DRY_RUN ]]; then
+    HANGCTL_DRY_RUN_SOURCE=config
+  else
+    HANGCTL_DRY_RUN="${HANGCTL_DRY_RUN_DEFAULT}"
+  fi
+  if [[ "${HANGCTL_DRY_RUN}" != 0 && "${HANGCTL_DRY_RUN}" != 1 ]]; then
+    printf 'ERROR: HANGCTL_DRY_RUN must be 0 or 1 (source=%s, config=%s)\n' \
+      "${HANGCTL_DRY_RUN_SOURCE}" "${HANGCTL_CONFIG_PATH}" >&2
+    if declare -F hangctl_log_event >/dev/null; then
+      hangctl_log_event config config.invalid fail "" "" 2 \
+        "reason=invalid_dry_run dry_run_source=${HANGCTL_DRY_RUN_SOURCE} config=${HANGCTL_CONFIG_PATH// /%20}"
+    fi
+    return 2
+  fi
   hangctl_config_apply_cli "" "${pol}" "${dry}"
+
+  # Retain observations across simulated scans without arming real recovery.
+  # Keep the live VM-operation locks shared with Cloud in every mode.
+  if [[ "${4-}" == check ]]; then
+    HANGCTL_STATE_DIR="${HANGCTL_STATE_DIR}/check"
+  elif [[ "${HANGCTL_DRY_RUN}" == 1 ]]; then
+    HANGCTL_STATE_DIR="${HANGCTL_STATE_DIR}/dry-run"
+  fi
 }
 
 hangctl_ensure_runtime_dirs() {
@@ -233,6 +259,8 @@ hangctl_ensure_runtime_dirs() {
   local log_parent
   log_parent="$(dirname "${HANGCTL_EVENTS_LOG}")"
   hangctl_ensure_dir "${log_parent}" "0755"
+
+  [[ "${HANGCTL_DRY_RUN}" == 1 ]] && return 0
 
   # Commit 09: evidence dir
   hangctl_ensure_dir "${HANGCTL_EVIDENCE_DIR}" "0755"

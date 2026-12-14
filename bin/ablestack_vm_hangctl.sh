@@ -31,7 +31,7 @@ LIBDIR="${REPO_ROOT}/lib/ablestack-qemu-exec-tools"
 # CLI globals (commit 02)
 CLI_CONFIG_PATH=""
 CLI_POLICY=""
-CLI_DRY_RUN="0"
+CLI_DRY_RUN=""
 
 _die_load() {
   echo "ERROR: $*" >&2
@@ -257,7 +257,7 @@ cmd_scan() {
     esac
   done
 
-  hangctl_config_load_effective "${cfg}" "${pol}" "${dry}"
+  hangctl_config_load_effective "${cfg}" "${pol}" "${dry}" scan
   # Logging config (rotate) is applied in hangctl_log_rotate_if_needed called by scan lifecycle events, so no need to handle here separately.
   hangctl_log_rotate_if_needed
 
@@ -273,7 +273,7 @@ cmd_scan() {
   scan_id="$(hangctl_new_scan_id)"
   hangctl_set_scan_id "${scan_id}"
   hangctl_log_event "scan" "scan.start" "ok" "" "" "" \
-    "policy=${HANGCTL_POLICY} dry_run=${HANGCTL_DRY_RUN} config=${HANGCTL_CONFIG_PATH}"
+    "policy=${HANGCTL_POLICY} dry_run=${HANGCTL_DRY_RUN} dry_run_source=${HANGCTL_DRY_RUN_SOURCE} config=${HANGCTL_CONFIG_PATH}"
 
   # -------------------------------------------------------------------
   # Commit 10: Circuit breaker + safe restart
@@ -408,7 +408,7 @@ cmd_check()  {
     exit "${EXIT_USAGE}"
   fi
 
-  hangctl_config_load_effective "${cfg}" "${pol}" "${dry}"
+  hangctl_config_load_effective "${cfg}" "${pol}" "${dry}" check
   hangctl_ensure_runtime_dirs
   hangctl_lock_acquire_or_exit
 
@@ -416,7 +416,7 @@ cmd_check()  {
   scan_id="$(hangctl_new_scan_id)"
   hangctl_set_scan_id "${scan_id}"
   hangctl_log_event "check" "check.start" "ok" "${vm}" "" "" \
-    "policy=${HANGCTL_POLICY} dry_run=${HANGCTL_DRY_RUN} config=${HANGCTL_CONFIG_PATH}"
+    "policy=${HANGCTL_POLICY} dry_run=${HANGCTL_DRY_RUN} dry_run_source=${HANGCTL_DRY_RUN_SOURCE} config=${HANGCTL_CONFIG_PATH}"
 
   # health gate
   local rc=0
@@ -451,7 +451,7 @@ cmd_act()    {
     exit "${EXIT_USAGE}"
   fi
 
-  hangctl_config_load_effective "${cfg}" "${pol}" "${dry}"
+  hangctl_config_load_effective "${cfg}" "${pol}" "${dry}" act
   hangctl_ensure_runtime_dirs
   hangctl_lock_acquire_or_exit
 
@@ -459,7 +459,7 @@ cmd_act()    {
   scan_id="$(hangctl_new_scan_id)"
   hangctl_set_scan_id "${scan_id}"
   hangctl_log_event "act" "act.start" "ok" "${vm}" "" "" \
-    "policy=${HANGCTL_POLICY} dry_run=${HANGCTL_DRY_RUN} config=${HANGCTL_CONFIG_PATH}"
+    "policy=${HANGCTL_POLICY} dry_run=${HANGCTL_DRY_RUN} dry_run_source=${HANGCTL_DRY_RUN_SOURCE} config=${HANGCTL_CONFIG_PATH}"
 
   local rc=0
   hangctl_virsh_event "act" "libvirtd.health" "${HANGCTL_VIRSH_TIMEOUT_SEC}" -- -c qemu:///system list --name || rc=$?
@@ -479,14 +479,14 @@ cmd_health() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --config) cfg="${2-}"; shift 2 ;;
-      --dry-run) dry="1"; shift ;; # 무시하지만 글로벌 옵션 처리
+      --dry-run) dry="1"; shift ;;
       --) shift; break ;;
       -*) echo "ERROR: unknown option for health: $1" >&2; usage >&2; exit "${EXIT_USAGE}" ;;
       *) shift ;;
     esac
   done
 
-  hangctl_config_load_effective "${cfg}" "" "${dry}"
+  hangctl_config_load_effective "${cfg}" "" "${dry}" health
   hangctl_ensure_runtime_dirs
   hangctl_lock_acquire_or_exit
 
@@ -494,7 +494,7 @@ cmd_health() {
   scan_id="$(hangctl_new_scan_id)"
   hangctl_set_scan_id "${scan_id}"
   hangctl_log_event "health" "health.start" "ok" "" "" "" \
-    "config=${HANGCTL_CONFIG_PATH}"
+    "dry_run=${HANGCTL_DRY_RUN} dry_run_source=${HANGCTL_DRY_RUN_SOURCE} config=${HANGCTL_CONFIG_PATH}"
 
   # health command: check only (no restart)
   local result class detail rc
