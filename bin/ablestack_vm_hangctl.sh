@@ -61,6 +61,7 @@ _load_libs() {
   source "${LIBDIR}/hangctl/config.sh"
   # shellcheck source=/dev/null
   source "${LIBDIR}/hangctl/logging.sh"
+  source "${LIBDIR}/hangctl/diagnostics.sh"
   # shellcheck source=/dev/null
   source "${LIBDIR}/hangctl/libvirt_wrap.sh"
   # shellcheck source=/dev/null
@@ -94,6 +95,7 @@ Commands:
   check    Check a single VM (detect/probe only; no actions)
   act      Act on a single VM (detect/probe then action if confirmed)
   health   Check libvirtd health only
+  replay   Read JSONL logs, oldest first, and summarize incidents
 
 Global options:
   -h, --help       Show help
@@ -325,8 +327,10 @@ cmd_scan() {
   done <<< "${out}"
   vm_count="${#vm_array[@]}"
 
-  # Commit 08.1: apply filters
   local -a inventory=("${vm_array[@]}")
+  if [[ -n "${HANGCTL_TARGET_VM-}" ]]; then
+    hangctl_sweep_missing "${inventory[@]}"
+  fi
   local -a vm_filtered
   vm_filtered=()
   if ! hangctl_apply_target_filters vm_array vm_filtered; then
@@ -370,31 +374,10 @@ cmd_scan() {
     ) < /dev/null
   done
 
-  # Commit 09 scope: cleanup orphan state files for VMs that no longer exist (not in current vm_array)
-  local state_dir="${HANGCTL_STATE_DIR}"
-  if [[ -d "${state_dir}" ]]; then
-    for state_file in "${state_dir}"/*.state; do
-      [[ -e "${state_file}" ]] || continue
-      local cached_vm
-      cached_vm=$(basename "${state_file}" .state)
-      
-      # vm_array에 cached_vm이 있는지 확인
-      local found=0
-      for v in "${inventory[@]}"; do
-        if [[ "$(hangctl_state__vm_key "${v}")" == "${cached_vm}" ]]; then
-          found=1; break
-        fi
-      done
-      
-      if [[ "${found}" -eq 0 ]]; then
-        # 실행 중이 아니므로 상태 초기화
-        hangctl_reconcile_missing "$cached_vm" || true
-        hangctl_state_reset_vm "$cached_vm"
-      fi
-    done
+  if [[ -z "${HANGCTL_TARGET_VM-}${HANGCTL_INCLUDE_REGEX-}${HANGCTL_EXCLUDE_REGEX-}" ]]; then
+    hangctl_sweep_missing "${inventory[@]}"
   fi
 
-  # Commit 06 scope ends here: no further VM probing yet (QMP/QGA later).
   # Release the scan lock before the focused scheduler waits for a sample.
   exec 200>&-
   hangctl_focus_run "${vm_array[@]}"
@@ -532,6 +515,7 @@ cmd_health() {
 }
  
 main() {
+  unset HANGCTL_OPERATION_LOCK_UUID HANGCTL_OPERATION_LOCK_OWNER HANGCTL_OPERATION_LOCK_FD
   _load_libs
 
   if [[ "${1-}" == "-h" || "${1-}" == "--help" ]]; then
@@ -555,6 +539,7 @@ main() {
     check)  cmd_check "$@" ;;
     act)    cmd_act "$@" ;;
     health) cmd_health "$@" ;;
+    replay) hangctl_replay_events "$@" ;;
     -h|--help) usage; exit "${EXIT_OK}" ;;
     -V|--version) print_version; exit "${EXIT_OK}" ;;
     *)

@@ -127,12 +127,44 @@ hangctl_reconcile_claim() {
   esac
 }
 
-hangctl_reconcile_missing() {
-  local vm=$1 claim
+hangctl_reconcile_missing() (
+  local vm=$1 claim boot old rest uuid root fd
   [[ "$vm" =~ ^[[:alnum:]_.:-]+$ ]] || return 1
   claim="$HANGCTL_STATE_DIR/$vm.recovery"
-  [[ -f "$claim" ]] || return 0
+  [[ -f "$claim" && ! -L "$claim" ]] || return 0
+  read -r boot old rest < "$claim" || return 1
+  uuid="${old%%:*}"
+  [[ "$uuid" =~ ^[0-9a-f-]{36}$ && "$boot" == "$(hangctl_boot_id)" ]] || return 1
+  [[ "$rest" =~ [[:space:]](pending|stop_unconfirmed)$ ]] || return 0
+  # A vanished transient domain has no domuuid. Serialize on its saved UUID.
+  root="${HANGCTL_OPERATION_ROOT:-/run/ablestack-vm-operations}"
+  local dir
+  for dir in "$root" "$root/locks"; do
+    [[ -d "$dir" && ! -L "$dir" && "$(stat -c '%u:%a' "$dir")" == "$EUID:700" ]] || return 1
+  done
+  [[ ! -L "$root/locks/$uuid.lock" ]] || return 1
+  exec {fd}>>"$root/locks/$uuid.lock" || return 1
+  flock -n "$fd" || return 0
+  [[ "$(cat "$claim")" == "$boot $old $rest" ]] || return 0
   hangctl_reconcile_claim "$claim" "$vm"
+)
+
+hangctl_sweep_missing() {
+  local file vm live
+  local -A present=()
+  for live in "$@"; do [[ -z "$live" ]] || present["$live"]=1; done
+  for file in "$HANGCTL_STATE_DIR"/*.recovery "$HANGCTL_STATE_DIR"/*.state; do
+    [[ -f "$file" && ! -L "$file" ]] || continue
+    vm="${file##*/}"
+    vm="${vm%.*}"
+    [[ "$vm" =~ ^[[:alnum:]_.:-]+$ && -z "${present[$vm]-}" ]] || continue
+    [[ -z "${HANGCTL_TARGET_VM-}" || "$vm" == "$HANGCTL_TARGET_VM" ]] || continue
+    if [[ "$file" == *.recovery ]]; then
+      hangctl_reconcile_missing "$vm" || hangctl_log_event state vm.recovery warn "$vm" '' '' 'reason=unverified_claim'
+    else
+      hangctl_state_reset_vm "$vm"
+    fi
+  done
 }
 
 hangctl_claim_guard() {
@@ -198,15 +230,16 @@ hangctl_liveness_authorize() {
 }
 
 hangctl_focus_activity_locked() {
-  local vm=$1 identity op detail dom guard_reason guard_detail
+  local vm=$1 identity op detail dom guard_reason guard_detail ft_rc=0
+  local HANGCTL_WORKER_STATE=UNSUPPORTED
   identity=$(hangctl_qemu_identity "$vm") || { hangctl_clear_liveness "$vm"; return; }
   if [[ "$identity" != "$HANGCTL_FOCUS_IDENTITY" || "${identity%%:*}" != "$HANGCTL_OPERATION_LOCK_UUID" ]]; then
     hangctl_clear_liveness "$vm"
     return
   fi
   hangctl_probe_operation "$vm" op detail dom
-  if [[ "$op" != NONE || "$(hangctl_classify_protection "$dom")" != NONE ]] ||
-     hangctl_ftctl_guard_should_skip_action "$vm" focus guard_reason guard_detail; then
+  hangctl_ftctl_guard_should_skip_action "$vm" focus guard_reason guard_detail || ft_rc=$?
+  if [[ "$op" != NONE || "$(hangctl_classify_protection "$dom")" != NONE || "$ft_rc" != 1 ]]; then
     hangctl_clear_liveness "$vm"
     return
   fi
@@ -277,14 +310,21 @@ hangctl_liveness_evaluate() {
     hangctl_log_event detect vm.status_check warn "$vm" "$incident" '' \
       "decision=$HANGCTL_OBSERVATION_STATE duration_sec=$HANGCTL_QMP_AGE confirm_window=$HANGCTL_EFFECTIVE_WINDOW qmp_rc=$rc"
   fi
+  HANGCTL_DIAGNOSTIC_DETAIL=''
+  if declare -F hangctl_record_diagnostic >/dev/null; then
+    hangctl_record_diagnostic "$vm" "$identity" "$HANGCTL_OBSERVATION_STATE" "$HANGCTL_QMP_MS" "$incident" || return 1
+  fi
   local decision="final=$HANGCTL_OBSERVATION_STATE previous=$previous verdict=$verdict reason=$HANGCTL_REASON"
   decision+=" qmp_rc=$rc qmp_ms=$HANGCTL_QMP_MS failures=$HANGCTL_FAILURES qmp_age=$HANGCTL_QMP_AGE stopped_age=$HANGCTL_STOPPED_AGE"
   decision+=" window=$HANGCTL_EFFECTIVE_WINDOW confirmations=$HANGCTL_CONFIRMATIONS qga=$HANGCTL_QGA_STATE cpu=$HANGCTL_CPU_STATE"
   decision+=" net_state=$HANGCTL_NET_STATE disk_state=$HANGCTL_DISK_STATE shared=$HANGCTL_SHARED_STATE worker=$HANGCTL_WORKER_STATE"
-  hangctl_log_event detect vm.decision ok "$vm" "$incident" '' "$decision $HANGCTL_POLICY_DETAIL" || return 1
+  hangctl_log_event detect vm.decision ok "$vm" "$incident" '' "$decision $HANGCTL_POLICY_DETAIL $HANGCTL_DIAGNOSTIC_DETAIL" || return 1
 
   if [[ "$HANGCTL_OBSERVATION_STATE" == HANG_CONFIRMED && "$do_action" == 1 &&
         ( "$verdict" == ALLOW || "$HANGCTL_DRY_RUN" == 1 ) ]]; then
+    if [[ "$verdict" == ALLOW ]] && declare -F hangctl_record_diagnostic >/dev/null; then
+      hangctl_record_diagnostic "$vm" "$identity" ACTION_STARTED "$HANGCTL_QMP_MS" "$incident" || return 1
+    fi
     hangctl_action_handle_confirmed_vm "$vm" "$HANGCTL_REASON" "${dom%% *}" \
       "$HANGCTL_STOPPED_AGE" "$status" "$identity" "$incident" || action_rc=$?
     if [[ "$HANGCTL_ACTION_RESULT" == stopped || "$HANGCTL_ACTION_RESULT" == stop_unconfirmed ]]; then
