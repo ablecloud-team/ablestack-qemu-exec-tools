@@ -654,6 +654,13 @@ ftctl_state_unprotect_vm() {
       return "${rc}"
     fi
   fi
+  if [[ "${FTCTL_PROFILE_MODE:-}" == ft ]] && ! ftctl_xcolo_release_firewall "${vm}"; then
+    if [[ "${force_cleanup}" != 1 ]]; then
+      echo "ERROR: FT firewall release unconfirmed for ${vm}" >&2
+      return 1
+    fi
+    ftctl_state_unprotect_add_warning warnings "xcolo_firewall_release_failed"
+  fi
   if [[ "${runtime_release_confirmed}" == "true" ]]; then
     ftctl_state_capture_released_definition "${vm}" || true
     ftctl_state_write_cloud_ft_release_receipt "${vm}" "${receipt}" \

@@ -1907,155 +1907,97 @@ ftctl_xcolo_vnet_hdr_arg() {
   fi
 }
 
-ftctl_xcolo_firewall_probe_cmd() {
-  cat <<'EOF'
-set -euo pipefail
-missing=""
-state="unknown"
-service="unknown"
-if ! command -v firewall-cmd >/dev/null 2>&1; then
-  echo "state=missing"
-  echo "service=unknown"
-  echo "missing_ports="
-  echo "ready=unknown"
-  exit 0
-fi
-if ! systemctl is-active --quiet firewalld 2>/dev/null; then
-  echo "state=inactive"
-  echo "service=unknown"
-  echo "missing_ports="
-  echo "ready=yes"
-  exit 0
-fi
-state="active"
-service="missing"
-if firewall-cmd --query-service=ablestack-vm-ftctl-remote-nbd >/dev/null 2>&1; then
-  service="present"
-fi
-for port in 9000 9003 9004 9998; do
-  if [[ "${service}" == "present" ]] || firewall-cmd --query-port="${port}/tcp" >/dev/null 2>&1; then
-    :
+# Both roles run the same helper, including during a rolling FTCTL upgrade.
+ftctl_xcolo_firewall_call() {
+  local action="$1" vm="$2" role="$3" host user command args
+  local helper="${FTCTL_LIB_BASE}/ftctl/xcolo_firewall.py" out="" err="" rc=0
+  if [[ "$role" == secondary ]]; then
+    ftctl_blockcopy_remote_target_host_user host user || return 1
+    printf -v args '%q ' "$@"
+    command="python3 - $args <<'FTCTL_FIREWALL'
+$(cat "$helper")
+FTCTL_FIREWALL"
+    ftctl_blockcopy_remote_exec "$host" "$user" out err rc "$command" || true
   else
-    missing="${missing}${missing:+,}${port}/tcp"
+    ftctl_cmd_run "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC:-30}" out err rc -- python3 "$helper" "$@" || true
   fi
-done
-if [[ "${service}" == "present" ]] || firewall-cmd --query-port=10809-10872/tcp >/dev/null 2>&1 || firewall-cmd --query-port=10809/tcp >/dev/null 2>&1; then
-  :
-else
-  missing="${missing}${missing:+,}10809-10872/tcp"
-fi
-echo "state=${state}"
-echo "service=${service}"
-echo "missing_ports=${missing}"
-if [[ -z "${missing}" ]]; then
-  echo "ready=yes"
-else
-  echo "ready=no"
-fi
-EOF
+  if [[ "$rc" != 0 || -z "$out" ]]; then
+    ftctl_log_event colo xcolo.firewall_command fail "$vm" "$rc" \
+      "role=$role action=$action detail=$(ftctl_xcolo_compact_log_value "$err")"
+    return 1
+  fi
+  if [[ "$action" != sources && ! "$out" =~ ^(active:[0-2]|inactive|unmanaged)$ ]]; then
+    return 1
+  fi
+  printf '%s\n' "$out"
 }
 
-ftctl_xcolo_parse_probe_field() {
-  local payload="${1-}"
-  local key="${2-}"
-  printf '%s\n' "${payload}" | awk -F= -v k="${key}" '$1 == k {print substr($0, length(k) + 2); exit}'
+ftctl_xcolo_release_firewall() {
+  local vm="$1" role failed=""
+  [[ "${FTCTL_DRY_RUN:-0}" != 1 ]] || return 0
+  [[ "$(ftctl_state_get "$vm" xcolo_firewall_managed 2>/dev/null || true)" == yes ]] || return 0
+  for role in seed primary secondary; do
+    ftctl_xcolo_firewall_call release "$vm" "$role" >/dev/null || failed+=" $role"
+  done
+  if [[ -n "$failed" ]]; then
+    ftctl_log_event colo xcolo.firewall_release fail "$vm" "" "failed_roles=$failed"
+    return 1
+  fi
+  ftctl_state_set "$vm" "xcolo_firewall_managed=no"
+  ftctl_log_event colo xcolo.firewall_release ok "$vm" "" "owned_rules_removed=yes"
 }
 
-ftctl_xcolo_firewall_probe_local() {
-  local out_var="${1}"
-  local err_var="${2}"
-  local rc_var="${3}"
-  local cmd out="" err="" rc=0
-
-  cmd="$(ftctl_xcolo_firewall_probe_cmd)"
-  ftctl_cmd_run "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC:-15}" out err rc -- bash -lc "${cmd}" || true
-  printf -v "${out_var}" '%s' "${out}"
-  printf -v "${err_var}" '%s' "${err}"
-  printf -v "${rc_var}" '%s' "${rc}"
-}
-
-ftctl_xcolo_firewall_probe_remote() {
-  local host="${1-}"
-  local user="${2-}"
-  local out_var="${3}"
-  local err_var="${4}"
-  local rc_var="${5}"
-  local cmd out="" err="" rc=0
-
-  cmd="$(ftctl_xcolo_firewall_probe_cmd)"
-  ftctl_blockcopy_remote_exec "${host}" "${user}" out err rc "${cmd}" || true
-  printf -v "${out_var}" '%s' "${out}"
-  printf -v "${err_var}" '%s' "${err}"
-  printf -v "${rc_var}" '%s' "${rc}"
+ftctl_xcolo_firewall_error() {
+  local vm="$1" role="$2" ports="$3"
+  ftctl_state_set "$vm" "xcolo_firewall_ready=no" "xcolo_firewall_missing_ports=$role:$ports" \
+    "last_error=xcolo_firewall_ports_missing:$role"
+  ftctl_log_event colo xcolo.firewall_preflight fail "$vm" "" "role=$role ports=$ports"
+  return 1
 }
 
 ftctl_xcolo_preflight_firewall_contract() {
-  local vm="${1-}"
-  local host="" user="" primary_out="" primary_err="" secondary_out="" secondary_err=""
-  local primary_rc=0 secondary_rc=0
-  local primary_state primary_service primary_missing primary_ready
-  local secondary_state secondary_service secondary_missing secondary_ready
-  local missing_summary="" ready="yes"
+  local vm="$1" phase="$2" primary secondary
+  local pports="${fw_primary[2]},${fw_primary[5]}" sports="${fw_secondary[2]},${fw_secondary[5]}"
+  primary="$(ftctl_xcolo_firewall_call ensure "$vm" primary "${fw_primary[@]}")" ||
+    { ftctl_xcolo_firewall_error "$vm" primary "$pports"; return 1; }
+  secondary="$(ftctl_xcolo_firewall_call ensure "$vm" secondary "${fw_secondary[@]}")" ||
+    { ftctl_xcolo_firewall_error "$vm" secondary "$sports"; return 1; }
+  ftctl_state_set "$vm" "xcolo_firewall_ready=yes" "xcolo_firewall_missing_ports=" \
+    "xcolo_firewall_primary_state=$primary" "xcolo_firewall_primary_ready=yes" \
+    "xcolo_firewall_secondary_state=$secondary" "xcolo_firewall_secondary_ready=yes"
+  ftctl_log_event colo xcolo.firewall_preflight ok "$vm" "" \
+    "phase=$phase primary=$primary primary_ports=$pports secondary=$secondary secondary_ports=$sports"
+}
 
-  [[ -n "${vm}" ]] || return 1
-  ftctl_xcolo_firewall_probe_local primary_out primary_err primary_rc
-  primary_state="$(ftctl_xcolo_parse_probe_field "${primary_out}" state)"
-  primary_service="$(ftctl_xcolo_parse_probe_field "${primary_out}" service)"
-  primary_missing="$(ftctl_xcolo_parse_probe_field "${primary_out}" missing_ports)"
-  primary_ready="$(ftctl_xcolo_parse_probe_field "${primary_out}" ready)"
-  [[ -n "${primary_state}" ]] || primary_state="probe_failed"
-  [[ -n "${primary_service}" ]] || primary_service="unknown"
-  [[ -n "${primary_ready}" ]] || primary_ready="unknown"
-
-  if ftctl_blockcopy_remote_target_host_user host user; then
-    ftctl_xcolo_firewall_probe_remote "${host}" "${user}" secondary_out secondary_err secondary_rc
-    secondary_state="$(ftctl_xcolo_parse_probe_field "${secondary_out}" state)"
-    secondary_service="$(ftctl_xcolo_parse_probe_field "${secondary_out}" service)"
-    secondary_missing="$(ftctl_xcolo_parse_probe_field "${secondary_out}" missing_ports)"
-    secondary_ready="$(ftctl_xcolo_parse_probe_field "${secondary_out}" ready)"
-    [[ -n "${secondary_state}" ]] || secondary_state="probe_failed"
-    [[ -n "${secondary_service}" ]] || secondary_service="unknown"
-    [[ -n "${secondary_ready}" ]] || secondary_ready="unknown"
-  else
-    secondary_state="target_unresolved"
-    secondary_service="unknown"
-    secondary_missing=""
-    secondary_ready="unknown"
+# Derive the source of each connection on the sending host. Control, migration
+# and storage may traverse different interfaces. Do not expose loopback channels.
+ftctl_xcolo_with_firewall() {
+  local vm="$1" callback="$2" ctrl data nbd_ip nbd_port migrate_ip migrate_port local_ips peer_ips
+  local mirror_src compare_src nbd_src migrate_src
+  local -a fw_primary=() fw_secondary=()
+  if [[ "${FTCTL_DRY_RUN:-0}" == 1 ]]; then
+    "$callback" "$vm"
+    return $?
   fi
-
-  if [[ "${primary_ready}" == "no" ]]; then
-    ready="no"
-    missing_summary="${missing_summary}${missing_summary:+;}primary:${primary_missing:-unknown}"
-  fi
-  if [[ "${secondary_ready}" == "no" ]]; then
-    ready="no"
-    missing_summary="${missing_summary}${missing_summary:+;}secondary:${secondary_missing:-unknown}"
-  fi
-
-  ftctl_state_set "${vm}" \
-    "xcolo_firewall_primary_state=${primary_state}" \
-    "xcolo_firewall_primary_service=${primary_service}" \
-    "xcolo_firewall_primary_missing_ports=${primary_missing}" \
-    "xcolo_firewall_primary_ready=${primary_ready}" \
-    "xcolo_firewall_primary_probe_rc=${primary_rc}" \
-    "xcolo_firewall_secondary_state=${secondary_state}" \
-    "xcolo_firewall_secondary_service=${secondary_service}" \
-    "xcolo_firewall_secondary_missing_ports=${secondary_missing}" \
-    "xcolo_firewall_secondary_ready=${secondary_ready}" \
-    "xcolo_firewall_secondary_probe_rc=${secondary_rc}" \
-    "xcolo_firewall_ready=${ready}" \
-    "xcolo_firewall_missing_ports=${missing_summary}"
-
-  if [[ "${ready}" == "no" ]]; then
-    ftctl_state_set "${vm}" "last_error=xcolo_firewall_ports_missing"
-    ftctl_log_event "colo" "xcolo.firewall_preflight" "fail" "${vm}" "" \
-      "primary_state=${primary_state} primary_missing=${primary_missing} secondary_state=${secondary_state} secondary_missing=${secondary_missing}"
+  ftctl_xcolo_parse_tcp_endpoint "$FTCTL_PROFILE_XCOLO_NBD_ENDPOINT" nbd_ip nbd_port || return 1
+  ftctl_xcolo_parse_tcp_endpoint "$FTCTL_PROFILE_XCOLO_MIGRATE_URI" migrate_ip migrate_port || return 1
+  ctrl="$(ftctl_xcolo_primary_listen_host control)" || return 1
+  data="$(ftctl_xcolo_primary_listen_host data)" || return 1
+  if ! local_ips="$(ftctl_xcolo_firewall_call sources "$vm" primary "$nbd_ip" "$migrate_ip")" ||
+      ! peer_ips="$(ftctl_xcolo_firewall_call sources "$vm" secondary "$ctrl" "$data")"; then
+    ftctl_xcolo_firewall_error "$vm" route "$nbd_port,$migrate_port"
     return 1
   fi
-
-  ftctl_log_event "colo" "xcolo.firewall_preflight" "ok" "${vm}" "" \
-    "primary_state=${primary_state} primary_ready=${primary_ready} secondary_state=${secondary_state} secondary_ready=${secondary_ready}"
-  return 0
+  read -r mirror_src compare_src <<< "$peer_ips"
+  read -r nbd_src migrate_src <<< "$local_ips"
+  fw_primary=("$mirror_src" "$ctrl" "${FTCTL_XCOLO_MIRROR_PORT:-9003}" "$compare_src" "$data" "${FTCTL_XCOLO_COMPARE_PORT:-9004}")
+  fw_secondary=("$nbd_src" "$nbd_ip" "$nbd_port" "$migrate_src" "$migrate_ip" "$migrate_port")
+  ftctl_state_set "$vm" "xcolo_firewall_managed=yes" || return 1
+  if ftctl_xcolo_preflight_firewall_contract "$vm" prepare && "$callback" "$vm"; then
+    return 0
+  fi
+  ftctl_xcolo_release_firewall "$vm" || true
+  return 1
 }
 
 ftctl_xcolo_vnet_hdr_qmp_bool_arg() {
@@ -6993,6 +6935,7 @@ ftctl_xcolo_reconcile_pending_runtime() {
         "xcolo_last_runtime_error=${recover_reason}" \
         "last_error=${recover_reason}"
       ftctl_xcolo_preserve_runtime_error "${vm}"
+      ftctl_xcolo_release_firewall "${vm}" || true
       ftctl_log_event "colo" "xcolo.runtime_reconcile" "fail" "${vm}" "" \
         "secondary_vm=${secondary_vm} rc=${rc}"
       return 0
@@ -7039,6 +6982,9 @@ ftctl_xcolo_prebuilt_secondary_stage() {
   secondary_vm="$(ftctl_xcolo_secondary_domain_name "${vm}")"
 
   ftctl_xcolo_pair_capabilities "${vm}" "${secondary_vm}" negotiate || return 1
+  if [[ -n "${fw_secondary[0]:-}" ]]; then
+    ftctl_xcolo_preflight_firewall_contract "${vm}" before_nbd || return 1
+  fi
   ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
     "{\"execute\":\"nbd-server-start\",\"arguments\":{\"addr\":{\"type\":\"inet\",\"data\":{\"host\":\"${nbd_host}\",\"port\":\"${nbd_port}\"}}}}" \
     "colo" "secondary.nbd_server_start" || return 1
@@ -7063,7 +7009,6 @@ ftctl_xcolo_prebuilt_primary_stage() {
     "colo" "primary.x_blockdev_change" || return 1
   ftctl_xcolo_require_checkpoint_delay_before_migrate "${vm}" || return 1
   ftctl_xcolo_record_pre_migrate_evidence "${vm}" "on" || true
-  ftctl_xcolo_preflight_firewall_contract "${vm}" || return 1
   ftctl_xcolo_require_secondary_startup_materialization_gate "${vm}" "${secondary_vm}" "secondary_startup_materialization" || return 1
   ftctl_xcolo_pair_capabilities "${vm}" "${secondary_vm}" incoming || return 1
   ftctl_xcolo_secondary_accept_deferred_incoming "${vm}" "${secondary_vm}" "pre_migrate" || return 1
@@ -9729,8 +9674,12 @@ ftctl_xcolo_seed_secondary_baseline_disk() {
     }
   fi
 
-  if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
-    firewall-cmd --quiet --add-port="${port}/tcp" >/dev/null 2>&1 && firewall_added="1"
+  if [[ -n "${fw_primary[3]:-}" ]]; then
+    if ! ftctl_xcolo_firewall_call ensure "${vm}" seed "${fw_primary[3]}" "${bind_host}" "${port}" >/dev/null; then
+      ftctl_xcolo_firewall_error "${vm}" seed "${port}"
+      return 1
+    fi
+    firewall_added="1"
   fi
 
   out=""
@@ -9762,7 +9711,7 @@ ftctl_xcolo_seed_secondary_baseline_disk() {
   fi
   if [[ "${rc}" != "0" ]]; then
     if [[ "${firewall_added}" == "1" ]]; then
-      firewall-cmd --quiet --remove-port="${port}/tcp" >/dev/null 2>&1 || true
+      ftctl_xcolo_firewall_call release "${vm}" seed >/dev/null || true
     fi
     ftctl_log_event "colo" "block_conversion.baseline_seed.nbd_start" "fail" "${vm}" "${rc}" \
       "target=${target} source=${source} port=${port} export=${export_name} error=$(ftctl_xcolo_compact_log_value "${err:-${out}}")"
@@ -9946,7 +9895,7 @@ EOF
     ftctl_xcolo_stop_seed_nbd "${pid_file}" "${export_name}"
   fi
   if [[ "${firewall_added}" == "1" ]]; then
-    firewall-cmd --quiet --remove-port="${port}/tcp" >/dev/null 2>&1 || true
+    ftctl_xcolo_firewall_call release "${vm}" seed >/dev/null || { ftctl_xcolo_firewall_error "${vm}" seed_cleanup "${port}"; return 1; }
   fi
 
   if [[ "${export_rc}" != "0" ]]; then
@@ -11032,6 +10981,9 @@ ftctl_xcolo_execute_handshake_with_nodes() {
   ftctl_xcolo_parse_tcp_endpoint "${FTCTL_PROFILE_XCOLO_NBD_ENDPOINT}" nbd_host nbd_port
 
   ftctl_xcolo_pair_capabilities "${vm}" "${secondary_vm}" negotiate || return 1
+  if [[ -n "${fw_secondary[0]:-}" ]]; then
+    ftctl_xcolo_preflight_firewall_contract "${vm}" before_nbd || return 1
+  fi
   ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
     "{\"execute\":\"nbd-server-start\",\"arguments\":{\"addr\":{\"type\":\"inet\",\"data\":{\"host\":\"${nbd_host}\",\"port\":\"${nbd_port}\"}}}}" \
     "colo" "secondary.nbd_server_start" || return 1
@@ -11048,7 +11000,6 @@ ftctl_xcolo_execute_handshake_with_nodes() {
   ftctl_xcolo_attach_primary_net_filters "${vm}" || return 1
   ftctl_xcolo_require_checkpoint_delay_before_migrate "${vm}" || return 1
   ftctl_xcolo_record_pre_migrate_evidence "${vm}" "on" || true
-  ftctl_xcolo_preflight_firewall_contract "${vm}" || return 1
   ftctl_xcolo_require_primary_filter_cmdline_ready "${vm}" "pre_migrate" || return 1
   ftctl_xcolo_require_topology_audit_ready "${vm}" "${secondary_vm}" "pre_migrate" || return 1
   ftctl_xcolo_require_secondary_startup_materialization_gate "${vm}" "${secondary_vm}" "secondary_startup_materialization" || return 1
@@ -11097,6 +11048,9 @@ ftctl_xcolo_execute_handshake_with_disk_plan() {
   ftctl_xcolo_parse_tcp_endpoint "${FTCTL_PROFILE_XCOLO_NBD_ENDPOINT}" nbd_host nbd_port
 
   ftctl_xcolo_pair_capabilities "${vm}" "${secondary_vm}" negotiate || return 1
+  if [[ -n "${fw_secondary[0]:-}" ]]; then
+    ftctl_xcolo_preflight_firewall_contract "${vm}" before_nbd || return 1
+  fi
   ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
     "{\"execute\":\"nbd-server-start\",\"arguments\":{\"addr\":{\"type\":\"inet\",\"data\":{\"host\":\"${nbd_host}\",\"port\":\"${nbd_port}\"}}}}" \
     "colo" "secondary.nbd_server_start" || return 1
@@ -11143,7 +11097,6 @@ ftctl_xcolo_execute_handshake_with_disk_plan() {
   ftctl_xcolo_attach_primary_net_filters "${vm}" || return 1
   ftctl_xcolo_require_checkpoint_delay_before_migrate "${vm}" || return 1
   ftctl_xcolo_record_pre_migrate_evidence "${vm}" "${filter_status}" || true
-  ftctl_xcolo_preflight_firewall_contract "${vm}" || return 1
   ftctl_xcolo_require_primary_filter_cmdline_ready "${vm}" "pre_migrate" "${filter_status}" || return 1
   ftctl_xcolo_require_topology_audit_ready "${vm}" "${secondary_vm}" "pre_migrate" "${filter_status}" || return 1
   ftctl_xcolo_require_secondary_startup_materialization_gate "${vm}" "${secondary_vm}" "secondary_startup_materialization" || return 1
@@ -14561,6 +14514,14 @@ ftctl_xcolo_execute_block_cold_conversion() {
     return 1
   }
 
+  # Baseline seeding can take hours. Recheck after it, before either
+  # QEMU attempts to establish red0/red1 on the primary.
+  if ! ftctl_xcolo_preflight_firewall_contract "${vm}" before_channels; then
+    if [[ "${live}" != yes ]]; then
+      ftctl_xcolo_rollback_block_primary_create_failure "${vm}" "$(ftctl_state_get "${vm}" last_error)" || true
+    fi
+    return 1
+  fi
   if [[ "${live}" == "yes" ]]; then
     if ! ftctl_xcolo_start_live_reprotection_peer "${vm}"; then
       ftctl_state_set "${vm}" "last_error=xcolo_live_peer_attach_failed"
@@ -15224,7 +15185,7 @@ ftctl_xcolo_plan_protect_block_cold_conversion() {
     return 0
   fi
 
-  ftctl_xcolo_execute_block_cold_conversion "${vm}" || return 1
+  ftctl_xcolo_with_firewall "${vm}" ftctl_xcolo_execute_block_cold_conversion || return 1
   return 0
 }
 
@@ -15282,7 +15243,7 @@ ftctl_xcolo_plan_protect() {
     ftctl_log_event colo xcolo.live_reprotect fail "${vm}" "" "reason=xcolo_released_definition_unavailable"
     return 1
   fi
-  ftctl_xcolo_plan_protect_prebuilt "${vm}"
+  ftctl_xcolo_with_firewall "${vm}" ftctl_xcolo_plan_protect_prebuilt
 }
 
 ftctl_xcolo_rearm() {
