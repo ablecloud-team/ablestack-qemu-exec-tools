@@ -103,6 +103,10 @@ hangctl_config_init_defaults() {
   HANGCTL_POLICY="${HANGCTL_POLICY_DEFAULT}"
   HANGCTL_DRY_RUN="${HANGCTL_DRY_RUN_DEFAULT}"
   HANGCTL_DRY_RUN_SOURCE=default
+  HANGCTL_SAMPLE_MAX_AGE_SEC=90
+  HANGCTL_RETRY_SEC=1800
+  HANGCTL_FOCUS_MAX_WORKERS=4
+  HANGCTL_QGA_PROBE_ENABLED=0
 
   HANGCTL_VIRSH_TIMEOUT_SEC="${HANGCTL_VIRSH_TIMEOUT_SEC_DEFAULT}"
   HANGCTL_QMP_TIMEOUT_SEC="${HANGCTL_QMP_TIMEOUT_SEC_DEFAULT}"
@@ -238,7 +242,14 @@ hangctl_config_load_effective() {
     fi
     return 2
   fi
-  hangctl_config_apply_cli "" "${pol}" "${dry}"
+  hangctl_config_apply_cli "" "$pol" "$dry"
+  local number
+  for number in "$HANGCTL_SAMPLE_MAX_AGE_SEC" "$HANGCTL_RETRY_SEC" "$HANGCTL_CONFIRM_WINDOW_SEC"; do
+    if [[ ! "$number" =~ ^[1-9][0-9]{0,4}$ ]] || (( number > 86400 )); then
+      printf 'Invalid hangctl observation interval\n' >&2
+      return 2
+    fi
+  done
 
   # Retain observations across simulated scans without arming real recovery.
   # Keep the live VM-operation locks shared with Cloud in every mode.

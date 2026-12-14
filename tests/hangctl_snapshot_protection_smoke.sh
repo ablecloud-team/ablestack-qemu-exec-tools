@@ -5,6 +5,11 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 source "${ROOT_DIR}/lib/hangctl/common.sh"
 source "${ROOT_DIR}/lib/hangctl/config.sh"
+source "$ROOT_DIR/lib/hangctl/timeline.sh"
+source "$ROOT_DIR/lib/hangctl/focus.sh"
+source "$ROOT_DIR/lib/hangctl/liveness.sh"
+hangctl_sample_guest() { HANGCTL_GUEST_DETAIL=''; HANGCTL_CPU_STATE=IDLE; HANGCTL_QGA_STATE=SKIPPED; }
+hangctl_shared_health() { HANGCTL_SHARED_STATE=OK; HANGCTL_SHARED_DETAIL=''; }
 source "${ROOT_DIR}/lib/hangctl/state_cache.sh"
 source "${ROOT_DIR}/lib/hangctl/detect.sh"
 source "${ROOT_DIR}/lib/hangctl/actions.sh"
@@ -99,8 +104,8 @@ reset_case() {
   QMP=''; QMP_RC=143; FTCTL=0; BASE_ID=11111111-1111-1111-1111-111111111111:1234:1; IDENTITY="$BASE_ID"; IDENTITY_FAIL=0
   ALLOW=1; GONE=0; HANGCTL_DUMP_ENABLE=1; HANGCTL_DUMP_MODE=live; DENY_PHASE=none
   DESTROY_RC=143; RACE=''; HANGCTL_DRY_RUN=0
-  : > "${LOG}"; : > "${CALLS}"
   hangctl_state_reset_vm test-vm
+  : > "${LOG}"; : > "${CALLS}"
 }
 fail() { echo "FAIL: $*" >&2; cat "${LOG}" "${CALLS}" >&2; exit 1; }
 assert_absent() { ! grep -Eq "$1" "${CALLS}" || fail "unexpected $1"; }

@@ -73,6 +73,11 @@ _load_libs() {
   # shellcheck source=/dev/null
   source "${LIBDIR}/hangctl/detect.sh"
   source "${LIBDIR}/hangctl/activity.sh"
+  source "${LIBDIR}/hangctl/guest.sh"
+  source "${LIBDIR}/hangctl/shared_health.sh"
+  source "${LIBDIR}/hangctl/timeline.sh"
+  source "${LIBDIR}/hangctl/focus.sh"
+  source "${LIBDIR}/hangctl/liveness.sh"
   # shellcheck source=/dev/null
   source "${LIBDIR}/hangctl/evidence.sh"
   # shellcheck source=/dev/null
@@ -158,7 +163,8 @@ hangctl_detect_probe_maybe_act_one_vm() {
 hangctl_detect_probe_maybe_act_one_vm_guarded() {
   local vm="${1}" do_action="${2:-0}"
   local operation_state operation_detail domstate_full
-  hangctl_probe_operation "${vm}" operation_state operation_detail domstate_full
+  HANGCTL_OBSERVATION_VM=$vm
+  hangctl_probe_operation "$vm" operation_state operation_detail domstate_full
   if [[ "$operation_state" == NONE ]]; then
     local ft_reason='' ft_detail='' protection
     protection="$(hangctl_classify_protection "$domstate_full")" || protection=UNKNOWN
@@ -171,6 +177,7 @@ hangctl_detect_probe_maybe_act_one_vm_guarded() {
       operation_state=UNKNOWN
     fi
   fi
+  HANGCTL_OPERATION_STATE=$operation_state
   hangctl_state_observe_operation "$vm" "$operation_state" || return 1
   if [[ "${operation_state}" != NONE ]]; then
     local protected_since protected_sec attention=0 guard_result=skip
@@ -194,34 +201,18 @@ hangctl_detect_probe_maybe_act_one_vm_guarded() {
     hangctl_log_event detect vm.operation_guard skip "$vm" '' '' 'reason=operation_identity_unknown'
     return 0
   fi
-  hangctl_sample_activity "$vm" "$identity"
-  hangctl_log_event detect vm.activity ok "$vm" '' '' \
-    "net_state=$HANGCTL_NET_STATE disk_state=$HANGCTL_DISK_STATE $HANGCTL_ACTIVITY_DETAIL"
-
-  local qmp_status='' qmp_rc=0 qmp_status_lc
-  hangctl_probe_qmp_query_status "${vm}" qmp_status qmp_rc || true
-  qmp_status_lc="$(hangctl__trim_one_line "${qmp_status}" | tr '[:upper:]' '[:lower:]')"
-  local domstate="${domstate_full%% *}"
-  # An idle, responsive running VM is healthy. No block I/O is not a hang.
-  if [[ "${qmp_rc}" == 0 && "${qmp_status_lc}" == running && "${domstate}" == running ]]; then
-    hangctl_state_touch_heartbeat "${vm}"
-    hangctl_log_event detect vm.heartbeat ok "${vm}" '' '' 'reason=healthy status=running'
-    return 0
+  if [[ -n "${HANGCTL_FOCUS_IDENTITY:-}" && "$HANGCTL_FOCUS_IDENTITY" != "$identity" ]]; then
+    hangctl_clear_liveness "$vm"
+    return
   fi
-
-  # A missed monitor response is not independent evidence of a stopped VM.
-  local decision=UNKNOWN reason=missing_evidence
-  if [[ "$HANGCTL_NET_STATE" == PROGRESS ||
-        ( "$HANGCTL_DISK_STATE" == PROGRESS && "$HANGCTL_DISK_AUX" == 0 ) ]]; then
-    decision=QMP_DEGRADED
-    reason=guest_activity
-  elif [[ "$HANGCTL_NET_STATE" == NO_PROGRESS && "$HANGCTL_DISK_STATE" == NO_PROGRESS ]]; then
-    decision=SUSPECT
-    reason=unconfirmed
-  fi
-  hangctl_log_event detect vm.decision warn "$vm" '' "$qmp_rc" \
-    "final=$decision verdict=DEFER reason=$reason $operation_detail"
-  return 0
+  HANGCTL_IDENTITY=$identity
+  local qmp_status='' qmp_rc=0
+  HANGCTL_QMP_START_MS=$(hangctl_mono_ms) || return 1
+  hangctl_probe_qmp_query_status "$vm" qmp_status qmp_rc || true
+  HANGCTL_QMP_END_MS=$(hangctl_mono_ms) || return 1
+  HANGCTL_QMP_MS=$((HANGCTL_QMP_END_MS-HANGCTL_QMP_START_MS))
+  HANGCTL_QMP_RC=$qmp_rc
+  hangctl_liveness_evaluate "$vm" "$identity" "$domstate_full" "${qmp_status,,}" "$qmp_rc" "$do_action"
 }
 
 cmd_scan() {
@@ -287,7 +278,8 @@ cmd_scan() {
 
   local scan_id
   scan_id="$(hangctl_new_scan_id)"
-  hangctl_set_scan_id "${scan_id}"
+  hangctl_set_scan_id "$scan_id"
+  HANGCTL_SCAN_START=$(hangctl_mono_sec)
   hangctl_log_event "scan" "scan.start" "ok" "" "" "" \
     "policy=${HANGCTL_POLICY} dry_run=${HANGCTL_DRY_RUN} dry_run_source=${HANGCTL_DRY_RUN_SOURCE} config=${HANGCTL_CONFIG_PATH}"
 
@@ -334,6 +326,7 @@ cmd_scan() {
   vm_count="${#vm_array[@]}"
 
   # Commit 08.1: apply filters
+  local -a inventory=("${vm_array[@]}")
   local -a vm_filtered
   vm_filtered=()
   if ! hangctl_apply_target_filters vm_array vm_filtered; then
@@ -387,7 +380,7 @@ cmd_scan() {
       
       # vm_array에 cached_vm이 있는지 확인
       local found=0
-      for v in "${vm_array[@]}"; do
+      for v in "${inventory[@]}"; do
         if [[ "$(hangctl_state__vm_key "${v}")" == "${cached_vm}" ]]; then
           found=1; break
         fi
@@ -395,12 +388,16 @@ cmd_scan() {
       
       if [[ "${found}" -eq 0 ]]; then
         # 실행 중이 아니므로 상태 초기화
-        hangctl_state_reset_vm "${cached_vm}"
+        hangctl_reconcile_missing "$cached_vm" || true
+        hangctl_state_reset_vm "$cached_vm"
       fi
     done
   fi
 
   # Commit 06 scope ends here: no further VM probing yet (QMP/QGA later).
+  # Release the scan lock before the focused scheduler waits for a sample.
+  exec 200>&-
+  hangctl_focus_run "${vm_array[@]}"
   hangctl_log_event "scan" "scan.end" "ok" "" "" "" \
     "policy=${HANGCTL_POLICY} dry_run=${HANGCTL_DRY_RUN} scanned_vms=${vm_count}"
 }

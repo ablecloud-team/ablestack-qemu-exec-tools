@@ -92,7 +92,7 @@ hangctl_cmd_run() {
 
   # Use timeout if available; otherwise run without timeout (best effort)
   if command -v timeout >/dev/null 2>&1; then
-    timeout --preserve-status "${timeout_sec}" "$@" >"${tmp_out}" 2>"${tmp_err}"
+    timeout --preserve-status -k 1 "${timeout_sec}" "$@" >"${tmp_out}" 2>"${tmp_err}"
     _rc=$?
   else
     "$@" >"${tmp_out}" 2>"${tmp_err}"
@@ -553,7 +553,8 @@ hangctl_with_operation_lock() (
   hangctl_virsh "${HANGCTL_VIRSH_TIMEOUT_SEC}" uuid err rc -- -c qemu:///system domuuid "${vm}" || true
   uuid="$(hangctl__trim_one_line "${uuid}")"
   if [[ "${rc}" != 0 || ! "${uuid}" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
-    hangctl_log_event detect vm.operation_guard skip "${vm}" '' '' 'reason=operation_identity_unknown'
+    if declare -F hangctl_clear_liveness >/dev/null; then hangctl_clear_liveness "$vm" || true; fi
+    hangctl_log_event detect vm.operation_guard skip "$vm" '' '' 'reason=operation_identity_unknown'
     return 0
   fi
   uuid="${uuid,,}"
