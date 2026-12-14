@@ -76,8 +76,9 @@ hangctl_action_check_protection() {
     hangctl_state_observe_operation "$vm" ACTIVE || true
     return 1
   fi
+  HANGCTL_GATE_REASON=operation_lock_unverified
+  hangctl_operation_lock_valid "${expected%%:*}" || return 1
   HANGCTL_GATE_REASON=identity_changed
-  [[ -n "$expected" && "${HANGCTL_OPERATION_LOCK_UUID:-}" == "${expected%%:*}" ]] || return 1
   actual="$(hangctl_qemu_identity "$vm")" || return 1
   [[ "$actual" == "$expected" ]] || return 1
   if hangctl_ftctl_guard_should_skip_action "$vm" action_gate guard_reason guard_detail; then
@@ -89,9 +90,42 @@ hangctl_action_check_protection() {
   fi
 }
 
+# Only a successful destroy authorization creates a new durable claim. Roll
+# that exact claim back when this gate failed before the caller could dispatch
+# virsh. An old, malformed or possibly dispatched claim must remain in place.
+hangctl_release_unsent_claim() (
+  local vm="$1" incident="$2" expected="$3" boot old stamp recorded outcome extra fd
+  local file="$HANGCTL_STATE_DIR/$vm.recovery"
+  [[ "$vm" =~ ^[a-zA-Z0-9_.:-]+$ && -f "$file" && ! -L "$file" ]] || return 1
+  exec {fd}<"$file" || return 1
+  read -r boot old stamp recorded outcome extra <&"$fd" || return 1
+  [[ -n "$boot" && "$boot" == "${HANGCTL_BOOT_ID:-}" && "$old" == "$expected" &&
+     "$stamp" =~ ^[1-9][0-9]{0,11}$ && "$recorded" == "$incident" && "$outcome" == pending &&
+     -z "$extra" && "/proc/$BASHPID/fd/$fd" -ef "$file" ]] || return 1
+  rm -- "$file"
+)
+
+hangctl_action_final_admission() {
+  local vm="$1" identity="$2"
+  if [[ "${HANGCTL_WORKER_REQUIRED:-0}" == 1 ]]; then
+    # QGA and storage probes may have spanned a Lease renewal or a drain.
+    HANGCTL_GATE_REASON=worker_revalidation
+    [[ "${HANGCTL_WORKER_STATE:-}" == STALE ]] || return 1
+    local HANGCTL_WORKER_RECHECK_ID="${HANGCTL_WORKER_SAMPLE_ID:-}"
+    hangctl_sample_worker "$vm" "$identity" || return 1
+    [[ "$HANGCTL_WORKER_STATE" == STALE ]] || return 1
+  fi
+  HANGCTL_GATE_REASON=operation_lock_unverified
+  hangctl_operation_lock_valid "${identity%%:*}"
+}
+
 hangctl_action_gate() {
   local vm="$1" incident="$2" phase="$3" expected="$4"
   local verdict=DEFER result=skip fresh_status='' fresh_rc='' observed_at=''
+  local reserved=0 HANGCTL_WORKER_RECHECK_ID=''
+  if [[ "${HANGCTL_WORKER_STATE:-}" == STALE ]]; then
+    HANGCTL_WORKER_RECHECK_ID="${HANGCTL_WORKER_SAMPLE_ID:-}"
+  fi
   HANGCTL_ACTION_PHASE="$phase"
   HANGCTL_GATE_REASON=dry_run
   if [[ "${HANGCTL_DRY_RUN:-}" == 0 ]] && hangctl_action_check_protection "$vm" "$expected"; then
@@ -106,20 +140,30 @@ hangctl_action_gate() {
         HANGCTL_GATE_REASON=liveness_unconfirmed
         if declare -F hangctl_liveness_authorize >/dev/null &&
            hangctl_liveness_authorize "$vm" "$expected" "$phase"; then
-          verdict=ALLOW
-          result=ok
-          HANGCTL_GATE_REASON=confirmed_by_policy
+          [[ "$phase" != destroy ]] || reserved=1
+          if hangctl_action_final_admission "$vm" "$expected"; then
+            verdict=ALLOW
+            result=ok
+            HANGCTL_GATE_REASON=confirmed_by_policy
+          fi
         fi
       fi
     fi
   fi
-  if [[ "$verdict" != ALLOW ]] && declare -F hangctl_clear_liveness >/dev/null; then
+  if ! read -r observed_at _ < /proc/uptime ||
+     ! hangctl_log_event action action.gate "$result" "$vm" "$incident" '' \
+       "phase=$phase verdict=$verdict reason=$HANGCTL_GATE_REASON identity=$expected observed_boottime=$observed_at qmp_rc=${fresh_rc:-unavailable}"; then
+    verdict=DEFER
+    HANGCTL_GATE_REASON=gate_log_failed
+  fi
+  [[ "$verdict" != ALLOW ]] || return 0
+  if (( reserved )); then
+    hangctl_release_unsent_claim "$vm" "$incident" "$expected" || true
+  fi
+  if declare -F hangctl_clear_liveness >/dev/null; then
     hangctl_clear_liveness "$vm" || true
   fi
-  read -r observed_at _ < /proc/uptime || return 1
-  hangctl_log_event action action.gate "$result" "$vm" "$incident" '' \
-    "phase=$phase verdict=$verdict reason=$HANGCTL_GATE_REASON identity=$expected observed_boottime=$observed_at qmp_rc=${fresh_rc:-unavailable}" || return 1
-  [[ "$verdict" == ALLOW ]]
+  return 1
 }
 
 # Bind the signal to a process, not to a reusable numeric PID. A missing
@@ -255,7 +299,7 @@ hangctl_action_handle_confirmed_vm() {
   HANGCTL_ACTION_PHASE=admission
   HANGCTL_ACTION_INCIDENT="${6-}"
   # Preserve the outcome for the detector already holding the VM lock.
-  if [[ -n "${HANGCTL_OPERATION_LOCK_UUID:-}" ]]; then
+  if [[ "${HANGCTL_OPERATION_LOCK_OWNER:-}" == "$BASHPID" && -n "${HANGCTL_OPERATION_LOCK_FD:-}" ]]; then
     hangctl_action_handle_confirmed_vm_guarded "$vm" "$@"
   else
     hangctl_with_operation_lock "$vm" hangctl_action_handle_confirmed_vm_guarded "$@"
@@ -298,7 +342,7 @@ hangctl_action_handle_confirmed_vm_guarded() {
 }
 
 hangctl_action_live_dump() {
-  local vm="$1" incident="$2" expected="$3" dump_file='' digest='' bytes=0
+  local vm="$1" incident="$2" expected="$3" dump_file='' digest='' dump_bytes=0
   [[ "${HANGCTL_DUMP_ENABLE:-}" != 0 ]] || return 0
   if [[ "${HANGCTL_DUMP_ENABLE:-}" != 1 ]]; then
     HANGCTL_GATE_REASON=dump_setting_unknown
@@ -311,7 +355,7 @@ hangctl_action_live_dump() {
     *) HANGCTL_GATE_REASON=dump_mode_unapproved; return 1 ;;
   esac
   hangctl_action_gate "$vm" "$incident" dump "$expected" || return 1
-  if ! hangctl_collect_dump_pre_action "$vm" "$incident" dump_file digest bytes "$expected"; then
+  if ! hangctl_collect_dump_pre_action "$vm" "$incident" dump_file digest dump_bytes "$expected"; then
     HANGCTL_GATE_REASON=dump_failed
     return 1
   fi

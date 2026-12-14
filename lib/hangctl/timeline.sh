@@ -46,7 +46,7 @@ hangctl_clear_liveness() {
   # A stale suspicion must never survive a protected operation or a lost lock.
   # Recovery claims have a separate lifetime and are not touched here.
   rm -f -- "$HANGCTL_STATE_DIR/$name.liveness" "$HANGCTL_STATE_DIR/$name.activity" \
-    "$HANGCTL_STATE_DIR/$name.guest" || return 1
+    "$HANGCTL_STATE_DIR/$name.guest" "$HANGCTL_STATE_DIR/$name.worker" || return 1
   hangctl_focus_clear "$name"
 }
 

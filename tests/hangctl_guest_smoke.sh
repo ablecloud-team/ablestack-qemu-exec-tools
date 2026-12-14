@@ -44,6 +44,7 @@ root = Path(sys.argv.pop())
 source = sys.stdin.read().rsplit("main(*sys.argv[1:])", 1)[0]
 exec(compile(source, "guest.sh", "exec"))
 ROOT = root
+time.monotonic_ns = lambda: int(os.environ["mock_tick"]) * 1000000000
 main(*sys.argv[1:])
 ' "$@" "$root"
 }
@@ -66,9 +67,20 @@ hangctl_virsh() {
   printf -v "$4" '%s' "$rc"
 }
 
+export mock_tick=1000
+HANGCTL_POLICY_VERSION=first
+hangctl_focus_activity_locked() {
+  local HANGCTL_FOCUS_IDENTITY=$identity
+  hangctl_sample_guest "$vm" "$identity" 0
+}
 check() {
   local fixture=$1
-  hangctl_sample_guest "$vm" "$identity" "${4:-1}" > "$root/output"
+  mock_tick=$((mock_tick + 1))
+  if [[ "$fixture" == focus ]]; then
+    hangctl_focus_activity_locked > "$root/output"
+  else
+    hangctl_sample_guest "$vm" "$identity" "${4:-1}" > "$root/output"
+  fi
   if [[ "$HANGCTL_QGA_STATE $HANGCTL_CPU_STATE" != "$2" || "$HANGCTL_GUEST_DETAIL" != *"$3"* ]]; then
     echo "expected $* got $HANGCTL_QGA_STATE $HANGCTL_CPU_STATE $HANGCTL_GUEST_DETAIL" >&2
     exit 1
@@ -81,9 +93,45 @@ check absent 'ABSENT IDLE' qga_seen=0
 check denied 'DENIED IDLE' qga_seen=0
 check ok 'ALIVE IDLE' qga_prior=0
 check timeout 'TIMEOUT IDLE' qga_prior=1
-check error 'ERROR IDLE' qga_seen=1
-check malformed 'ERROR IDLE' qga_seen=1
-check absent 'ABSENT IDLE' qga_prior=1
+check timeout 'TIMEOUT IDLE' qga_prior=1
+check error 'ERROR IDLE' qga_seen=0
+check timeout 'TIMEOUT IDLE' qga_prior=0
+check ok 'ALIVE IDLE' qga_prior=0
+check malformed 'ERROR IDLE' qga_seen=0
+check ok 'ALIVE IDLE' qga_prior=0
+check absent 'ABSENT IDLE' qga_seen=0
+check timeout 'TIMEOUT IDLE' qga_prior=0
+check ok 'ALIVE IDLE' qga_prior=0
+check denied 'DENIED IDLE' qga_seen=0
+check timeout 'TIMEOUT IDLE' qga_prior=0
+check ok 'ALIVE IDLE' qga_prior=0
+check skip 'SKIPPED IDLE' qga_seen=0 0
+check timeout 'TIMEOUT IDLE' qga_prior=0
+
+# Ordinary focus ticks do not extend the last actual guest observation.
+check ok 'ALIVE IDLE' qga_prior=0
+HANGCTL_POLICY_VERSION='' check focus 'SKIPPED IDLE' qga_seen=1
+check timeout 'TIMEOUT IDLE' qga_prior=1
+mock_tick=$((mock_tick + 79))
+check focus 'SKIPPED IDLE' qga_seen=1
+mock_tick=$((mock_tick + 9))
+check timeout 'TIMEOUT IDLE' qga_prior=1
+mock_tick=$((mock_tick + 79))
+check focus 'SKIPPED IDLE' qga_seen=1
+mock_tick=$((mock_tick + 10))
+check timeout 'TIMEOUT IDLE' qga_prior=0
+check ok 'ALIVE IDLE' qga_prior=0
+mock_tick=$((mock_tick + 90))
+check timeout 'TIMEOUT UNKNOWN' sample_gap
+[[ "$HANGCTL_GUEST_DETAIL" == *qga_seen=0* && "$HANGCTL_GUEST_DETAIL" == *qga_prior=0* ]]
+check ok 'ALIVE IDLE' qga_prior=0
+check focus 'SKIPPED IDLE' qga_seen=1
+HANGCTL_POLICY_VERSION=second
+check timeout 'TIMEOUT IDLE' qga_prior=0
+check ok 'ALIVE IDLE' qga_prior=0
+sed -i -E 's/"qga_ms":[0-9]+/"qga_ms":99999999999/' "$cache"
+check timeout 'TIMEOUT IDLE' qga_prior=0
+check ok 'ALIVE IDLE' qga_prior=0
 check ok 'ALIVE IDLE' qga_prior=1
 thread 43 R 900000 777 900
 check ok 'ALIVE PROGRESS' vcpu_ran=1

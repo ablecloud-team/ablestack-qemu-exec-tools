@@ -35,6 +35,11 @@ hangctl_sample_activity() {
   HANGCTL_ACTIVITY_DETAIL=''
 }
 hangctl_liveness_authorize() {
+  if [[ "$RACE" == "lease_$3" ]]; then
+    echo pending > "$HANGCTL_OPERATION_ROOT/$HANGCTL_OPERATION_LOCK_UUID/late"
+  elif [[ "$RACE" == "unlock_$3" ]]; then
+    flock -u "$HANGCTL_OPERATION_LOCK_FD"
+  fi
   [[ "$2" == "$IDENTITY" && "$3" != "$DENY_PHASE" && "$ALLOW" == 1 ]]
 }
 hangctl_clear_liveness() { echo reset >> "$CALLS"; }
@@ -196,6 +201,21 @@ for phase in pre_action dump destroy term kill; do
   esac
   assert_present reset
   grep -q "phase=$phase verdict=DEFER" "$LOG" || fail "missing defer at $phase"
+done
+# Even a positive liveness result cannot outlive its lock or a new lease.
+for change in lease unlock; do
+  for phase in pre_action dump destroy term kill; do
+    running_case; RACE="${change}_$phase"
+    case "$phase" in
+      pre_action) run_action; assert_absent 'evidence|dump|destroy|TERM|KILL' ;;
+      dump) run_action; assert_present evidence; assert_absent 'dump|destroy|TERM|KILL' ;;
+      destroy) run_action; assert_present '^dump$'; assert_absent 'destroy|TERM|KILL' ;;
+      term) expect_unconfirmed; assert_present destroy; assert_absent 'TERM|KILL' ;;
+      kill) expect_unconfirmed; assert_present TERM; assert_absent KILL ;;
+    esac
+    grep -q "phase=$phase verdict=DEFER reason=operation_lock_unverified" "$LOG" || fail "missing $RACE veto"
+    rm -f -- "$HANGCTL_OPERATION_ROOT/${BASE_ID%%:*}/late"
+  done
 done
 for rc in 124 137 143; do
   running_case; DESTROY_RC="$rc"; expect_unconfirmed

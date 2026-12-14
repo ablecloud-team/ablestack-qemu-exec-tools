@@ -11,6 +11,12 @@ trap 'rm -rf -- "$tmp"' EXIT
 hangctl_config_init_defaults
 HANGCTL_STATE_DIR=$tmp HANGCTL_DUMP_ENABLE=0 HANGCTL_QMP_MS=5000
 HANGCTL_OPERATION_LOCK_UUID=11111111-1111-4111-8111-111111111111
+# Model the detector callback under the real exclusive per-VM lock.
+HANGCTL_OPERATION_ROOT=$tmp/operations
+mkdir -m 0700 "$HANGCTL_OPERATION_ROOT" "$HANGCTL_OPERATION_ROOT/locks" "$HANGCTL_OPERATION_ROOT/$HANGCTL_OPERATION_LOCK_UUID"
+HANGCTL_OPERATION_LOCK_OWNER=$BASHPID
+exec {HANGCTL_OPERATION_LOCK_FD}>>"$HANGCTL_OPERATION_ROOT/locks/$HANGCTL_OPERATION_LOCK_UUID.lock"
+flock -nx "$HANGCTL_OPERATION_LOCK_FD"
 generation=$HANGCTL_OPERATION_LOCK_UUID:23:99
 hangctl_mono_sec() { echo "$fixture_time"; }
 hangctl_new_incident_id() { echo "test-$fixture_time"; }

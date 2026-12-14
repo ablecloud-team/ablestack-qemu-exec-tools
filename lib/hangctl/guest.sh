@@ -32,7 +32,7 @@ hangctl__guest_run() {
 }
 
 hangctl_sample_guest() {
-  local vm="${1-}" identity="${2-}" enabled="${3:-1}" cache result
+  local vm="${1-}" identity="${2-}" enabled="${3:-1}" cache result intermediate=0
   HANGCTL_QGA_STATE=SKIPPED
   HANGCTL_CPU_STATE=UNKNOWN
   HANGCTL_GUEST_DETAIL="cpu_reason=sample_failed"
@@ -40,8 +40,12 @@ hangctl_sample_guest() {
   cache="${HANGCTL_STATE_DIR}/${vm}.guest"
   if [[ "$enabled" == 1 && -n "$identity" ]]; then
     hangctl__guest_ping "$vm"
+  elif [[ "$enabled" == 0 && "${FUNCNAME[1]-}" == hangctl_focus_activity_locked &&
+          -n "$identity" && "${HANGCTL_FOCUS_IDENTITY:-}" == "$identity" ]]; then
+    intermediate=1
   fi
-  if ! result="$(hangctl__guest_run "$vm" "$identity" "$cache" "${HANGCTL_SAMPLE_MAX_AGE_SEC:-90}" "$HANGCTL_QGA_STATE" 2>/dev/null <<'PY'
+  if ! result="$(hangctl__guest_run "$vm" "$identity" "$cache" "${HANGCTL_SAMPLE_MAX_AGE_SEC:-90}" \
+      "$HANGCTL_QGA_STATE" "$intermediate" "${HANGCTL_POLICY_VERSION:-}" 2>/dev/null <<'PY'
 import json
 import os
 import re
@@ -137,7 +141,7 @@ def classify(old, rows):
     return "UNKNOWN", "inconclusive", totals
 
 
-def main(vm, identity, filename, max_age, ping):
+def main(vm, identity, filename, max_age, ping, intermediate, policy):
     uuid, pid, start = identity.split(":")
     require(re.fullmatch(r"[a-f0-9-]{36}", uuid))
     require(re.fullmatch(r"[1-9][0-9]*", pid) and start.isdigit())
@@ -159,7 +163,6 @@ def main(vm, identity, filename, max_age, ping):
     if cache.is_file() and not cache.is_symlink():
         previous = json.loads(read(cache, 2**20))
     same = previous.get("generation") == gen
-    seen = same and previous.get("qga_seen") is True
     now = time.monotonic_ns() // 1000000
     rows = snapshot(proc, pid, start, dom)
     require(read(pidfile) == pid and thread_stats(proc / "task" / pid)[0] == start)
@@ -170,7 +173,21 @@ def main(vm, identity, filename, max_age, ping):
         state, reason, detail = "UNKNOWN", "sample_gap", {}
     else:
         state, reason, detail = classify(previous["threads"], rows)
-    current = {"generation": gen, "ms": now, "threads": rows, "qga_seen": seen or ping == "ALIVE"}
+    # Only an ALIVE followed by uninterrupted real probes can qualify a
+    # timeout. CPU-only focus ticks cannot refresh that independent clock.
+    focus_only = intermediate == "1" and ping == "SKIPPED"
+    if focus_only and not policy:
+        policy = previous.get("qga_policy", "")
+    last = previous.get("qga_ms")
+    seen = (same and 0 < age <= int(max_age) * 1000 and
+            previous.get("qga_seen") is True and previous.get("qga_policy") == policy and
+            type(last) is int and 0 < last <= previous["ms"] and
+            0 < now - last <= int(max_age) * 1000 and
+            (focus_only or ping in ("ALIVE", "TIMEOUT")))
+    qualified = ping == "ALIVE" or seen
+    qga_ms = last if focus_only and seen else now if qualified else 0
+    current = {"generation": gen, "ms": now, "threads": rows, "qga_seen": qualified,
+               "qga_ms": qga_ms, "qga_policy": policy}
     tmp = tempfile.NamedTemporaryFile(mode="w", dir=cache.parent, delete=False)
     try:
         with tmp:
@@ -179,7 +196,7 @@ def main(vm, identity, filename, max_age, ping):
     finally:
         Path(tmp.name).unlink(missing_ok=True)
     print(state, "cpu_reason=" + reason, "cpu_sample_ms=" + str(max(0, age)),
-          "qga_seen=" + str(int(current["qga_seen"])), "qga_prior=" + str(int(seen)),
+          "qga_seen=" + str(int(qualified)), "qga_prior=" + str(int(seen and not focus_only)),
           *(key + "=" + str(value) for key, value in detail.items()))
 
 

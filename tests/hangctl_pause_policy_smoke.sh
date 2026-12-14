@@ -10,8 +10,8 @@ done
 hangctl_config_init_defaults
 HANGCTL_STATE_DIR="$tmp/state"
 mkdir -p "$HANGCTL_STATE_DIR"
-HANGCTL_OPERATION_LOCK_UUID=11111111-1111-1111-1111-111111111111
-identity="$HANGCTL_OPERATION_LOCK_UUID:1234:1"
+HANGCTL_OPERATION_ROOT="$tmp/operations"
+identity="11111111-1111-1111-1111-111111111111:1234:1"
 dom_rc=0
 job_rc=0
 job_text='Job type: None'
@@ -30,6 +30,7 @@ hangctl_virsh() {
   local -n output="$2" errors="$3" status="$4"
   errors=''
   case "$*" in
+    *domuuid*) output="${identity%%:*}"; status=0 ;;
     *domstate*) output="$dom_text"; status="$dom_rc" ;;
     *domjobinfo*) output="$job_text"; status="$job_rc" ;;
     *) unexpected "$*" ;;
