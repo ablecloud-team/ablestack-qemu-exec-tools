@@ -11,6 +11,9 @@ hangctl_sample_activity() {
   HANGCTL_NET_STATE=UNKNOWN
   HANGCTL_DISK_STATE=UNKNOWN
   HANGCTL_DISK_AUX=0
+  HANGCTL_IO_STATE=UNKNOWN
+  HANGCTL_POOL_ID=none
+  HANGCTL_CLUSTER_ID=none
   HANGCTL_ACTIVITY_DETAIL="net_reason=sample_failed disk_reason=sample_failed"
   [[ "$vm" =~ ^[[:alnum:]_.:-]+$ && -n "${HANGCTL_STATE_DIR:-}" ]] || return 0
   cache="${HANGCTL_STATE_DIR}/${vm}.activity"
@@ -31,7 +34,7 @@ PROC = ROOT / "proc"
 SYS = ROOT / "sys"
 RUNTIME = ROOT / "run/libvirt/qemu"
 NET = ("rx_packets", "rx_bytes", "tx_packets", "tx_bytes", "rx_dropped", "tx_dropped")
-DISK = ("read_ops", "read_bytes", "write_ops", "write_bytes")
+DISK = ("read_ops", "read_bytes", "write_ops", "write_bytes", "read_ms", "write_ms", "queue_ms")
 
 
 def require(ok):
@@ -136,11 +139,21 @@ def mapped_disk(path):
     require(pool and image and image_id)
     if path.startswith("/dev/rbd/"):
         require(path == "/dev/rbd/" + pool + "/" + image)
+    # Pool names alone can collide across independent Ceph clusters.
+    fsid_file = meta / "cluster_fsid"
+    fsid = read(fsid_file) if fsid_file.exists() else ""
+    pool_id = digest(fsid, pool)[:16] if fsid else "none"
+    cluster_id = digest(fsid)[:16] if fsid else "none"
     fields = read(block / "stat").split()
+    # Linux block/stat sectors are always in 512-byte units. In-flight is
+    # a gauge, while read/write and weighted queue time are counters.
     values = [number(fields[0]), 512 * number(fields[2]),
-              number(fields[4]), 512 * number(fields[6])]
+              number(fields[4]), 512 * number(fields[6]),
+              number(fields[3]), number(fields[7]), number(fields[10])]
     require(number(read(block / "diskseq")) == seq and devno(device) == number_pair)
-    return name, number_pair, seq, digest(path, pool, image, image_id), values
+    return {"id": [number_pair, seq, digest(path, fsid, pool, image, image_id)],
+            "pool": pool_id, "cluster": cluster_id,
+            "inflight": number(fields[8]), "values": values}
 
 
 def disk_devices(devices, pid):
@@ -155,16 +168,19 @@ def disk_devices(devices, pid):
         require(re.fullmatch(r"[a-zA-Z0-9_-]+", target) and target not in disks)
         cache = disk.find("driver").get("cache", "default")
         path = disk.find("source").get("dev")
-        name, pair, seq, image, values = mapped_disk(path)
-        require(name not in mapped)
-        mapped.add(name)
+        item = mapped_disk(path)
+        pair = item["id"][0]
+        require(pair not in mapped)
+        mapped.add(pair)
         shared = disk.find("shareable") is not None or disk.find("readonly") is not None
-        if any((SYS / "class/block" / name / "holders").iterdir()):
+        if any((SYS / "dev/block" / pair / "holders").iterdir()):
             shared = True
         serial = disk.findtext("serial", "")
-        disks[target] = {"id": [pair, seq, digest(image, serial, cache, shared)],
-                         "shared": shared, "buffered": cache not in ("none", "directsync", "writethrough"),
-                         "values": values}
+        item["id"].append(digest(serial, cache, shared))
+        item["shared"] = shared
+        item["buffered"] = cache not in ("none", "directsync", "writethrough")
+        item["writeback"] = cache == "writeback"
+        disks[target] = item
     if not disks:
         return {}
     # A block device can be opened by multiple guests even without <shareable/>.
@@ -199,6 +215,8 @@ def compare(rows, previous, keys, reset):
         return "UNKNOWN", "mapping_changed", {}, 0
     totals = dict.fromkeys(keys, 0)
     progress = auxiliary = shared = False
+    if keys == DISK:
+        totals.update(inflight=0, stalled=0, writeback=0)
     for name, row in rows.items():
         old = previous[name]
         if row["id"] != old["id"] or row.get("shared") != old.get("shared"):
@@ -217,17 +235,28 @@ def compare(rows, previous, keys, reset):
             progress |= delta["rx_packets"] > 0
         elif row["shared"]:
             shared = True
-            auxiliary |= any(delta.values())
+            auxiliary |= bool(delta["read_ops"] or delta["write_ops"])
         else:
             for op in ("read", "write"):
                 if bool(delta[op + "_ops"]) != bool(delta[op + "_bytes"]):
                     return "UNKNOWN", "partial_io", {}, 0
+            # Per-device accounting keeps a busy root disk from hiding an
+            # outstanding, non-completing queue on a separate data volume.
+            totals["inflight"] += row["inflight"]
+            totals["writeback"] += int(row["writeback"])
+            if (old["inflight"] and row["inflight"] and
+                    not delta["read_ops"] and not delta["write_ops"]):
+                totals["stalled"] += 1
             progress |= delta["read_ops"] > 0
             if delta["write_ops"]:
                 if row["buffered"]:
                     auxiliary = True
                 else:
                     progress = True
+    if keys == DISK:
+        completions = totals["read_ops"] + totals["write_ops"]
+        if completions:
+            totals["await_ms"] = (totals["read_ms"] + totals["write_ms"]) // completions
     if progress:
         return "PROGRESS", "guest_rx" if keys == NET else "completed_io", totals, 0
     if shared:
@@ -235,6 +264,17 @@ def compare(rows, previous, keys, reset):
     if auxiliary:
         return "PROGRESS", "buffered_write", totals, 1
     return "NO_PROGRESS", "unchanged", totals, 0
+
+
+def memory_detail():
+    # These are host-wide diagnostics only. Never infer guest activity here.
+    try:
+        mem = read(PROC / "meminfo", 65536)
+    except (OSError, ValueError):
+        mem = ""
+    for field in ("Dirty", "Writeback"):
+        match = re.search(r"^" + field + r":\s+(\d+)\s+kB$", mem, re.M)
+        yield "host_" + field.lower() + "_kib=" + (match[1] if match else "unknown")
 
 
 def main(vm, identity, cache, max_age):
@@ -269,6 +309,13 @@ def main(vm, identity, cache, max_age):
         detail.append(label + "_reason=" + why)
         detail += [label + "_" + k + "=" + str(v) for k, v in delta.items()]
     require(gen == generation(vm, uuid, pid, start))
+    disks = current.get("disk", {})
+    pools = {(item["pool"], item["cluster"]) for item in disks.values()}
+    pool, cluster = pools.pop() if len(pools) == 1 else ("none", "none")
+    io = "UNKNOWN"
+    if state in ("NO_PROGRESS", "PROGRESS") and not any(item["shared"] for item in disks.values()):
+        io = "STALLED" if delta["stalled"] else "OK"
+    detail += ["io_state=" + io, "pool_id=" + pool, *memory_detail()]
     # Never persist raw XML, command lines, device paths, or exception text.
     tmp = tempfile.NamedTemporaryFile(mode="w", dir=cache.parent, delete=False)
     try:
@@ -277,7 +324,7 @@ def main(vm, identity, cache, max_age):
         os.replace(tmp.name, cache)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
-    print(*states, aux, "disk_aux=" + str(aux), *detail)
+    print(*states, aux, io, pool, cluster, "disk_aux=" + str(aux), *detail)
 
 
 main(*sys.argv[1:])
@@ -286,5 +333,7 @@ PY
     rm -f -- "$cache" 2>/dev/null || true
     return 0
   fi
-  read -r HANGCTL_NET_STATE HANGCTL_DISK_STATE HANGCTL_DISK_AUX HANGCTL_ACTIVITY_DETAIL <<< "$result"
+  # shellcheck disable=SC2034 # Output variables read by the policy caller.
+  read -r HANGCTL_NET_STATE HANGCTL_DISK_STATE HANGCTL_DISK_AUX \
+    HANGCTL_IO_STATE HANGCTL_POOL_ID HANGCTL_CLUSTER_ID HANGCTL_ACTIVITY_DETAIL <<< "$result"
 }

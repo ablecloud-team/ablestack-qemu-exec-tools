@@ -15,7 +15,8 @@ xml=$run/$vm.xml
 proc=$root/proc
 sys=$root/sys
 dev=$root/dev
-mkdir -p "$run" "$proc"/{sys/kernel/random,42/{fd,fdinfo},self} "$dev/rbd/rbd" "$HANGCTL_STATE_DIR"
+mkdir -p "$sys/dev/block" "$run" "$proc"/{sys/kernel/random,42/{fd,fdinfo},self} "$dev/rbd/rbd" "$HANGCTL_STATE_DIR"
+printf 'Dirty: 12345 kB\nWriteback: 456 kB\n' > "$proc/meminfo"
 echo "$uuid" > "$proc/sys/kernel/random/boot_id"
 echo '1 2 0:42 / /' > "$proc/self/mountinfo"
 echo 42 > "$run/$vm.pid"
@@ -63,6 +64,8 @@ for i in 1 2; do
   ln -s "/dev/rbd$i" "$proc/42/fd/1$i"
   echo "252:$i" > "$disk/dev"
   echo "$i" > "$disk/diskseq"
+  ln -s "$disk" "$sys/dev/block/252:$i"
+  echo "$uuid" > "$meta/cluster_fsid"
   echo '11 0 32 0 45 0 64 0 0 0 8' > "$disk/stat"
   echo image$i > "$meta/name"
   echo rbd > "$meta/pool"
@@ -84,12 +87,15 @@ check() {
     exit 1
   fi
   [[ ! -s "$root/output" && ! -e "$root/calls" ]]
-  [[ "$HANGCTL_ACTIVITY_DETAIL" =~ ^[a-z0-9_\ =]+$ ]]
+  [[ "$HANGCTL_ACTIVITY_DETAIL" =~ ^[a-zA-Z0-9_\ =]+$ ]]
 }
 check 'UNKNOWN UNKNOWN 0' net_reason=baseline
 [[ $(stat -c %a "$cache") == 600 ]]
 ! grep -Eq 'not-for-cache|/dev/rbd|serial1|image2' "$cache"
-check 'NO_PROGRESS NO_PROGRESS 0'
+[[ "$HANGCTL_IO_STATE" == UNKNOWN && "$HANGCTL_POOL_ID" =~ ^[a-f0-9]{16}$ ]]
+pool=$HANGCTL_POOL_ID
+check 'NO_PROGRESS NO_PROGRESS 0' disk_writeback=1
+[[ "$HANGCTL_IO_STATE" == OK && "$HANGCTL_ACTIVITY_DETAIL" == *'host_dirty_kib=12345 host_writeback_kib=456'* ]]
 echo 88 > "$tap/statistics/tx_packets"
 echo 33 > "$tap/statistics/tx_dropped"
 check 'NO_PROGRESS NO_PROGRESS 0' net_tx_dropped=23
@@ -101,6 +107,23 @@ echo '11 0 32 0 46 0 72 0 0 0 9' > "$disk/stat"
 check 'NO_PROGRESS PROGRESS 0' disk_write_ops=1
 echo '12 0 40 0 46 0 72 0 0 0 9' > "$sys/class/block/rbd1/stat"
 check 'NO_PROGRESS PROGRESS 0' disk_read_bytes=4096
+
+# Sustained outstanding work on one KRBD, completions on the other.
+echo '11 0 32 0 46 0 72 0 2 1 10' > "$disk/stat"
+check 'NO_PROGRESS NO_PROGRESS 0' disk_inflight=2
+echo '11 0 32 0 46 0 72 0 2 3 20' > "$disk/stat"
+echo '13 0 41 11 46 0 72 0 0 0 9' > "$sys/class/block/rbd1/stat"
+check 'NO_PROGRESS PROGRESS 0' disk_queue_ms=10
+[[ "$HANGCTL_IO_STATE" == STALLED && "$HANGCTL_POOL_ID" == "$pool" ]]
+[[ "$HANGCTL_ACTIVITY_DETAIL" == *'disk_await_ms=11'* ]]
+echo '12 0 40 12 46 0 72 0 0 4 30' > "$disk/stat"
+check 'NO_PROGRESS PROGRESS 0' disk_inflight=0
+[[ "$HANGCTL_IO_STATE" == OK ]]
+echo 11111111-1234-1234-1234-012345678901 > "$meta/cluster_fsid"
+check 'NO_PROGRESS UNKNOWN 0' mapping_changed
+[[ "$HANGCTL_POOL_ID" == none && "$HANGCTL_IO_STATE" == UNKNOWN ]]
+echo "$uuid" > "$meta/cluster_fsid"
+check 'NO_PROGRESS UNKNOWN 0' mapping_changed
 
 echo 1 > "$tap/statistics/rx_packets"
 check 'UNKNOWN NO_PROGRESS 0' counter_reset
@@ -127,6 +150,7 @@ sed -i 's/<serial>serial2/<shareable\/><serial>serial2/' "$xml"
 check 'NO_PROGRESS UNKNOWN 0' mapping_changed
 echo '2 0 11 0 1 0 10 0 0 0 9' > "$disk/stat"
 check 'NO_PROGRESS UNKNOWN 1' disk_reason=shared
+[[ "$HANGCTL_IO_STATE" == UNKNOWN ]]
 sed -i 's/<shareable\/>//' "$xml"
 check 'NO_PROGRESS UNKNOWN 0' mapping_changed
 mkdir -p "$proc/54/fd"
