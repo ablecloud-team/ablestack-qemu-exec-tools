@@ -94,14 +94,16 @@ hangctl_action_check_protection() {
 # that exact claim back when this gate failed before the caller could dispatch
 # virsh. An old, malformed or possibly dispatched claim must remain in place.
 hangctl_release_unsent_claim() (
-  local vm="$1" incident="$2" expected="$3" boot old stamp recorded outcome extra fd
+  local vm="$1" incident="$2" expected="$3" boot old stamp recorded outcome extra fd tail
   local file="$HANGCTL_STATE_DIR/$vm.recovery"
   [[ "$vm" =~ ^[a-zA-Z0-9_.:-]+$ && -f "$file" && ! -L "$file" ]] || return 1
   exec {fd}<"$file" || return 1
   read -r boot old stamp recorded outcome extra <&"$fd" || return 1
+  if IFS= read -r tail <&"$fd" || [[ -n "$tail" ]]; then return 1; fi
   [[ -n "$boot" && "$boot" == "${HANGCTL_BOOT_ID:-}" && "$old" == "$expected" &&
      "$stamp" =~ ^[1-9][0-9]{0,11}$ && "$recorded" == "$incident" && "$outcome" == pending &&
      -z "$extra" && "/proc/$BASHPID/fd/$fd" -ef "$file" ]] || return 1
+  [[ "${HANGCTL_DECISION_SEC:-}" =~ ^[1-9][0-9]{0,11}$ ]] && (( stamp >= HANGCTL_DECISION_SEC )) || return 1
   rm -- "$file"
 )
 
@@ -124,6 +126,7 @@ hangctl_action_gate() {
   local verdict=DEFER result=skip fresh_status='' fresh_rc='' observed_at=''
   local reserved=0 HANGCTL_WORKER_RECHECK_ID=''
   if [[ "${HANGCTL_WORKER_STATE:-}" == STALE ]]; then
+    # shellcheck disable=SC2034 # Dynamically scoped to hangctl_sample_worker calls in this gate.
     HANGCTL_WORKER_RECHECK_ID="${HANGCTL_WORKER_SAMPLE_ID:-}"
   fi
   HANGCTL_ACTION_PHASE="$phase"

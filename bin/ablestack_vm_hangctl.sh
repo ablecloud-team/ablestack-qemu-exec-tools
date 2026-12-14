@@ -78,6 +78,8 @@ _load_libs() {
   source "${LIBDIR}/hangctl/shared_health.sh"
   source "${LIBDIR}/hangctl/timeline.sh"
   source "${LIBDIR}/hangctl/focus.sh"
+  source "${LIBDIR}/hangctl/policy.sh"
+  source "${LIBDIR}/hangctl/worker.sh"
   source "${LIBDIR}/hangctl/liveness.sh"
   # shellcheck source=/dev/null
   source "${LIBDIR}/hangctl/evidence.sh"
@@ -96,6 +98,8 @@ Commands:
   act      Act on a single VM (detect/probe then action if confirmed)
   health   Check libvirtd health only
   replay   Read JSONL logs, oldest first, and summarize incidents
+  policy-status   Print the effective recovery policy for --vm NAME
+  worker-publish  Observe the bound Node and Lease for --vm NAME --context NAME
 
 Global options:
   -h, --help       Show help
@@ -514,6 +518,31 @@ cmd_health() {
   exit "${EXIT_RUNTIME}"
 }
  
+cmd_policy() {
+  local op="$1" vm='' cfg='' ctx='' dry="$CLI_DRY_RUN" identity=''
+  shift
+  while (( $# )); do
+    case "$1" in
+      --dry-run) dry=1; shift; continue ;;
+      --vm) vm="${2-}" ;;
+      --config) cfg="${2-}" ;;
+      --context) ctx="${2-}" ;;
+      *) return "$EXIT_USAGE" ;;
+    esac
+    [[ $# -ge 2 && -n "$2" ]] || return "$EXIT_USAGE"
+    shift 2
+  done
+  [[ "$vm" =~ ^[[:alnum:]_][[:alnum:]_.:-]*$ ]] || return "$EXIT_USAGE"
+  hangctl_config_load_effective "$cfg" "" "$dry" || return 1
+  if [[ "$op" == policy-status ]]; then
+    hangctl_policy_status "$vm"
+    return
+  fi
+  [[ -n "$ctx" ]] || return "$EXIT_USAGE"
+  identity="$(hangctl_qemu_identity "$vm")" || return 1
+  hangctl_publish_worker "$vm" "$identity" "$ctx"
+}
+
 main() {
   unset HANGCTL_OPERATION_LOCK_UUID HANGCTL_OPERATION_LOCK_OWNER HANGCTL_OPERATION_LOCK_FD
   _load_libs
@@ -540,6 +569,7 @@ main() {
     act)    cmd_act "$@" ;;
     health) cmd_health "$@" ;;
     replay) hangctl_replay_events "$@" ;;
+    policy-status|worker-publish) cmd_policy "$cmd" "$@" ;;
     -h|--help) usage; exit "${EXIT_OK}" ;;
     -V|--version) print_version; exit "${EXIT_OK}" ;;
     *)
