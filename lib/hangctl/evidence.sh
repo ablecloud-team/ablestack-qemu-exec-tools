@@ -20,12 +20,41 @@
 # - Memory dump generation (virsh dump --memory-only) with disk/rate checks
 # - Write pointer files under evidence dir; keep dump files under HANGCTL_DUMP_DIR
 
-# Dump watch tuning (Commit 09.0.1 hotfix)
-# If dump file size is stable for N consecutive checks, treat as "completed".
-HANGCTL__DUMP_STABLE_COUNT_DEFAULT=3
-HANGCTL__DUMP_STABLE_INTERVAL_SEC_DEFAULT=1
-
-HANGCTL__DUMP_COUNT_THIS_SCAN=0
+# Scans run each VM in its own subshell. Reserve an attempt before launching
+# virsh; a failed or timed-out dump also consumes the slot. Use one ledger,
+# lock and temporary file regardless of the number of scans and workers.
+hangctl__reserve_dump_slot() (
+  local root="${HANGCTL_STATE_DIR:-${HANGCTL_RUN_DIR:-}}" max="${HANGCTL_DUMP_MAX_PER_SCAN:-1}"
+  local scan now id stamp used count=0 active=0 ledger lock_fd
+  umask 077
+  scan="$(hangctl_get_scan_id)" || return 2
+  [[ "$scan" =~ ^[a-zA-Z0-9._-]{1,96}$ && "$max" =~ ^[0-9]{1,6}$ && -n "$root" ]] || return 2
+  [[ -d "$root" && ! -L "$root" ]] || return 2
+  ledger="$root/.dump-slots"
+  [[ ! -L "$ledger" && ! -L "$ledger.lock" && ! -L "$ledger.new" ]] || return 2
+  exec {lock_fd}>>"$ledger.lock" || return 2
+  flock -w 1 "$lock_fd" || return 2
+  read -r now _ < /proc/uptime || return 2
+  now="${now%%.*}"
+  trap 'rm -f -- "$ledger.new"' EXIT
+  : > "$ledger.new" || return 2
+  if [[ -e "$ledger" ]]; then
+    [[ -f "$ledger" && -r "$ledger" ]] || return 2
+    while read -r id stamp used; do
+      [[ "$id" =~ ^[a-zA-Z0-9._-]{1,96}$ && "$stamp" =~ ^[0-9]+$ && "$used" =~ ^[0-9]+$ ]] || return 2
+      if [[ "$id" == "$scan" ]]; then
+        count=$used
+      elif (( stamp <= now && now - stamp < 86400 )); then
+        active=$((active + 1))
+        (( active < 1024 )) || return 2
+        printf '%s %s %s\n' "$id" "$stamp" "$used" >> "$ledger.new" || return 2
+      fi
+    done < "$ledger"
+  fi
+  (( count < 10#$max )) || return 1
+  printf '%s %s %s\n' "$scan" "$now" "$((count + 1))" >> "$ledger.new" || return 2
+  mv -f -- "$ledger.new" "$ledger" || return 2
+)
 
 hangctl__sanitize_name() {
   local s="${1-}"
@@ -68,49 +97,90 @@ hangctl__write_file() {
   local content="${2-}"
   local dir
   dir="$(dirname "${path}")"
-  mkdir -p "${dir}" 2>/dev/null || true
-  printf "%s\n" "${content}" > "${path}"
+  (umask 077
+    mkdir -p "$dir" || exit 1
+    [[ ! -L "$path" ]] || exit 1
+    printf '%s\n' "$content" > "$path"
+  )
+}
+
+# Keep raw journals, libvirt XML and diagnostics out of temporary files, too.
+# Only fixed fields and known event categories cross the pipe.
+hangctl__safe_evidence() {
+  python3 -I -S -c '
+import json
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+kind = sys.argv[1]
+raw = sys.stdin.buffer.read(1024 * 1024 + 1)
+if len(raw) > 1024 * 1024:
+    sys.exit(1)
+text = raw.decode(errors="replace").strip()
+uuid = r"[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}"
+if kind == "journal.libvirtd":
+    categories = {
+        "timeout": r"timed? out|timeout",
+        "eof": "end of file",
+        "domain_missing": "domain not found",
+        "monitor": "monitor|qmp",
+        "io_error": "input/output error",
+        "busy": "resource busy",
+    }
+    for line in text.splitlines():
+        row = json.loads(line)
+        safe = {k: str(row[k]) for k in ("__REALTIME_TIMESTAMP", "__MONOTONIC_TIMESTAMP", "PRIORITY", "_PID")
+                if re.fullmatch(r"[0-9]{1,20}", str(row.get(k, "")))}
+        msg = str(row.get("MESSAGE", "")).lower()
+        safe["category"] = next((k for k, regex in categories.items() if re.search(regex, msg)), "other")
+        print(json.dumps(safe, separators=(",", ":")))
+elif kind == "virsh.dumpxml":
+    if "<!" in text.replace("<!--", ""):
+        sys.exit(1)
+    root = ET.fromstring(text)
+    safe = ET.Element("domain")
+    for key in ("uuid", "memory", "currentMemory", "vcpu", "iothreads"):
+        value = root.findtext(key, "")
+        if re.fullmatch(uuid if key == "uuid" else "[0-9]+", value):
+            ET.SubElement(safe, key).text = value
+    devices = ET.SubElement(safe, "devices")
+    for key in ("interface", "disk"):
+        for target in root.findall("devices/" + key + "/target"):
+            name = target.get("dev", "")
+            if re.fullmatch(r"(?:vnet|tap)[0-9]+|[vsh]d[a-z]+", name):
+                ET.SubElement(ET.SubElement(devices, key), "target", dev=name)
+    print(ET.tostring(safe, encoding="unicode"))
+elif kind == "virsh.domuuid" and re.fullmatch(uuid, text):
+    print(text)
+elif kind == "virsh.domstate" and re.fullmatch(r"[a-z ]{1,30}", text):
+    print(text)
+elif kind == "virsh.dominfo":
+    for line in text.splitlines():
+        if re.fullmatch(r"(?:Id|CPU\(s\)|Max memory|Used memory|CPU time):\s+[0-9.]+(?: KiB|s)?", line):
+            print(line)
+else:
+    sys.exit(1)
+' "$1"
 }
 
 hangctl__save_cmd_output() {
-  # usage:
-  #   hangctl__save_cmd_output <vm> <incident_id> <kind> <timeout_sec> <outfile> -- <cmd...>
-  local vm="${1-}"
-  local incident_id="${2-}"
-  local kind="${3-}"
-  local timeout_sec="${4-}"
-  local outfile="${5-}"
+  local vm="$1" incident_id="$2" kind="$3" timeout_sec="$4" outfile="$5"
   shift 5
-  if [[ "${1-}" != "--" ]]; then
-    hangctl_log_event "evidence" "evidence.item" "fail" "${vm}" "${incident_id}" "2" "kind=${kind} reason=invalid_args"
-    return 2
-  fi
+  [[ "$1" == -- ]] || return 2
   shift
-
-  local out err rc
-  out=""; err=""; rc=0
-  hangctl_cmd_run "${timeout_sec}" out err rc -- "$@" || true
-
-  # journalctl sometimes returns rc=1 when no entries are available; treat as warn/ok (not a hard fail)
-  if [[ "${kind}" == journal.* && "${rc}" == "1" ]]; then
-    # keep files for evidence, but mark as warn so pipeline is not interrupted
-    rc=0
+  local out='' rc=0 result
+  out="$(set -o pipefail
+    LC_ALL=C timeout -k 1 "$timeout_sec" "$@" 2>/dev/null | hangctl__safe_evidence "$kind" 2>/dev/null
+  )" || rc=$?
+  result="$(hangctl__result_from_rc "$rc")"
+  if [[ "$rc" == 0 ]]; then
+    hangctl__write_file "$outfile" "$out" || return 1
+  else
+    out=''
   fi
-
-  hangctl__write_file "${outfile}" "${out}"
-  if [[ -n "${err}" ]]; then
-    hangctl__write_file "${outfile}.err" "${err}"
-  fi
-
-  local result
-  result="$(hangctl__result_from_rc "${rc}")"
-  local sz
-  sz="$(wc -c < "${outfile}" 2>/dev/null | xargs || echo 0)"
-  local path_url
-  path_url="${outfile// /%20}"
-  hangctl_log_event "evidence" "evidence.item" "${result}" "${vm}" "${incident_id}" "${rc}" \
-    "kind=${kind} bytes=${sz} path_url=${path_url}"
-  return 0
+  hangctl_log_event evidence evidence.item "$result" "$vm" "$incident_id" "$rc" \
+    "kind=$kind bytes=${#out} path_url=${outfile// /%20}"
 }
 
 hangctl_fs_free_gb() {
@@ -123,117 +193,6 @@ hangctl_fs_free_gb() {
   fi
   # df -BG: Avail column as e.g. "123G"
   df -BG "${p}" 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$4); print $4}' | head -n 1
-}
-
-hangctl__kill_best_effort() {
-  local pid="${1-}"
-  [[ -z "${pid}" ]] && return 0
-  if kill -0 "${pid}" 2>/dev/null; then
-    kill -TERM "${pid}" 2>/dev/null || true
-    sleep 2
-  fi
-  if kill -0 "${pid}" 2>/dev/null; then
-    kill -KILL "${pid}" 2>/dev/null || true
-    sleep 1
-  fi
-  return 0
-}
-
-hangctl__run_dump_with_watch() {
-  # Run virsh dump in background and watch dump file growth.
-  # Success conditions:
-  #   - virsh exits with rc=0
-  #   - OR dump file becomes stable (size unchanged for stable_count checks) before timeout
-  #
-  # usage:
-  #   hangctl__run_dump_with_watch <timeout_sec> <stable_count> <stable_interval_sec> \
-  #     <out_var> <err_var> <rc_var> -- <cmd...> <dump_path>
-  local timeout_sec="${1-}"
-  local stable_count_need="${2-}"
-  local stable_interval="${3-}"
-  local -n _out="${4}"
-  local -n _err="${5}"
-  local -n _rc="${6}"
-  shift 6
-  if [[ "${1-}" != "--" ]]; then
-    _out=""; _err="invalid_args"; _rc=2
-    return 2
-  fi
-  shift
-
-  _out=""; _err=""; _rc=0
-  [[ -z "${timeout_sec}" ]] && timeout_sec="60"
-  [[ -z "${stable_count_need}" ]] && stable_count_need="${HANGCTL__DUMP_STABLE_COUNT_DEFAULT}"
-  [[ -z "${stable_interval}" ]] && stable_interval="${HANGCTL__DUMP_STABLE_INTERVAL_SEC_DEFAULT}"
-
-  # last arg is dump_path
-  local dump_path="${@: -1}"
-
-  local tmp_out tmp_err
-  tmp_out="$(mktemp -t hangctl.dump.out.XXXXXX)"
-  tmp_err="$(mktemp -t hangctl.dump.err.XXXXXX)"
-  # shellcheck disable=SC2064
-  trap "rm -f '${tmp_out}' '${tmp_err}' 2>/dev/null || true" RETURN
-
-  # Start in background (inherit stdin; capture stdout/stderr)
-  "$@" >"${tmp_out}" 2>"${tmp_err}" &
-  local pid=$!
-
-  local start_ts now_ts elapsed
-  start_ts="$(date +%s)"
-
-  local last_size="-1"
-  local stable_count="0"
-  local assumed_complete="0"
-
-  while true; do
-    now_ts="$(date +%s)"
-    elapsed="$((now_ts - start_ts))"
-
-    # process finished?
-    if ! kill -0 "${pid}" 2>/dev/null; then
-      wait "${pid}" 2>/dev/null
-      _rc=$?
-      break
-    fi
-
-    # watch dump file growth
-    if [[ -f "${dump_path}" ]]; then
-      local sz
-      sz="$(wc -c < "${dump_path}" 2>/dev/null | xargs || echo 0)"
-      if [[ "${sz}" -gt 0 && "${sz}" == "${last_size}" ]]; then
-        stable_count="$((stable_count + 1))"
-      else
-        stable_count="0"
-        last_size="${sz}"
-      fi
-      if [[ "${stable_count}" -ge "${stable_count_need}" ]]; then
-        assumed_complete="1"
-        break
-      fi
-    fi
-
-    # timeout?
-    if [[ "${elapsed}" -ge "${timeout_sec}" ]]; then
-      _rc=124
-      break
-    fi
-    sleep "${stable_interval}"
-  done
-
-  # If file seems complete but virsh still running, kill it and treat as success.
-  if [[ "${assumed_complete}" == "1" ]]; then
-    hangctl__kill_best_effort "${pid}"
-    _rc=0
-  elif [[ "${_rc}" == "124" ]]; then
-    hangctl__kill_best_effort "${pid}"
-  fi
-
-  _out="$(cat "${tmp_out}" 2>/dev/null || true)"
-  _err="$(cat "${tmp_err}" 2>/dev/null || true)"
-
-  # Export extra markers via stderr prefix for caller if needed (kept simple: caller checks rc + file size)
-  return "${_rc}"
 }
 
 hangctl_collect_evidence_pre_action() {
@@ -253,7 +212,7 @@ hangctl_collect_evidence_pre_action() {
 
   local edir
   edir="$(hangctl_evidence_dir "${vm}" "${incident_id}")"
-  mkdir -p "${edir}" 2>/dev/null || true
+  (umask 077; mkdir -p "$edir") || return 1
 
   local t
   t="${HANGCTL_EVIDENCE_TIMEOUT_SEC-3}"
@@ -275,7 +234,7 @@ qmp_status=${qmp_status}
 policy=${HANGCTL_POLICY}
 dry_run=${HANGCTL_DRY_RUN}
 ts=$(date -Is)
-scan_id=$(hangctl_get_scan_id)"
+scan_id=$(hangctl_get_scan_id)" || return 1
   hangctl_log_event "evidence" "evidence.item" "ok" "${vm}" "${incident_id}" "" \
     "kind=meta path_url=${edir_url}/meta.txt"
 
@@ -293,9 +252,10 @@ scan_id=$(hangctl_get_scan_id)"
     hangctl_log_event "evidence" "evidence.item" "skip" "${vm}" "${incident_id}" "" "kind=virsh.dumpxml reason=disabled"
   fi
 
-  local since="now-${jsec} seconds"
+  [[ "$jsec" =~ ^[0-9]+$ ]] || return 1
+  local since="$jsec seconds ago"
   hangctl__save_cmd_output "${vm}" "${incident_id}" "journal.libvirtd" "${t}" "${edir}/journal.libvirtd.txt" -- \
-    journalctl -u libvirtd --since "${since}" --no-pager
+    journalctl -u libvirtd --since "$since" --no-pager -n 128 -o json --output-fields=PRIORITY,_PID,MESSAGE
 
   hangctl_log_event "evidence" "evidence.end" "ok" "${vm}" "${incident_id}" "" \
     "evidence_dir_url=${edir_url}"
@@ -304,7 +264,7 @@ scan_id=$(hangctl_get_scan_id)"
 
 hangctl_collect_dump_pre_action() {
   # usage:
-  #   hangctl_collect_dump_pre_action <vm> <incident_id> <out_dump_path> <out_sha256> <out_bytes>
+  #   hangctl_collect_dump_pre_action <vm> <incident_id> <out_dump_path> <out_sha256> <out_bytes> <identity>
   local vm="${1-}"
   local incident_id="${2-}"
   local -n _out_dump_path="${3}"
@@ -315,123 +275,79 @@ hangctl_collect_dump_pre_action() {
   _out_sha256=""
   _out_bytes="0"
 
-  if [[ "${HANGCTL_DUMP_ENABLE-1}" != "1" ]]; then
-    hangctl_log_event "evidence" "dump.start" "skip" "${vm}" "${incident_id}" "" "reason=disabled"
+  local expected="${6-}" dump_mode="${HANGCTL_DUMP_MODE:-live}"
+  if [[ "${HANGCTL_DRY_RUN:-}" != 0 || "${HANGCTL_DUMP_ENABLE:-}" != 1 ]]; then
+    hangctl_log_event evidence dump.start skip "$vm" "$incident_id" '' 'reason=disabled'
     return 0
   fi
-
-  local max_per
-  max_per="${HANGCTL_DUMP_MAX_PER_SCAN-1}"
-  if [[ "${HANGCTL__DUMP_COUNT_THIS_SCAN}" -ge "${max_per}" ]]; then
-    hangctl_log_event "evidence" "dump.start" "skip" "${vm}" "${incident_id}" "" "reason=rate_limited max_per_scan=${max_per}"
-    return 0
+  if [[ "$dump_mode" != live || -z "$expected" ]]; then
+    hangctl_log_event evidence dump.start skip "$vm" "$incident_id" '' 'reason=dump_not_authorized'
+    return 1
   fi
-
-  local dump_base
-  dump_base="${HANGCTL_DUMP_DIR-}"
-  [[ -z "${dump_base}" ]] && dump_base="/var/lib/libvirt/dump"
-
-  local free_gb need_gb
-  free_gb="$(hangctl_fs_free_gb "${dump_base}")"
-  need_gb="${HANGCTL_DUMP_MIN_FREE_GB-10}"
-  if [[ -n "${free_gb}" && -n "${need_gb}" ]]; then
-    if [[ "${free_gb}" -lt "${need_gb}" ]]; then
-      hangctl_log_event "evidence" "dump.start" "skip" "${vm}" "${incident_id}" "" \
-        "reason=disk_low free_gb=${free_gb} min_free_gb=${need_gb} dump_dir=${dump_base}"
-      return 0
-    fi
+  local dump_base="${HANGCTL_DUMP_DIR:-/var/lib/libvirt/dump}" free_gb need_gb
+  need_gb="${HANGCTL_DUMP_MIN_FREE_GB:-10}"
+  free_gb="$(hangctl_fs_free_gb "$dump_base")" || free_gb=''
+  if [[ ! "$free_gb" =~ ^[0-9]+$ || ! "$need_gb" =~ ^[0-9]+$ ]] || (( free_gb < need_gb )); then
+    hangctl_log_event evidence dump.start skip "$vm" "$incident_id" '' \
+      "reason=disk_low_or_unknown free_gb=$free_gb min_free_gb=$need_gb"
+    return 1
   fi
-
-  local ddir
-  ddir="$(hangctl_dump_dir_for_incident "${vm}" "${incident_id}")"
-  mkdir -p "${ddir}" 2>/dev/null || true
-
-  local dump_path
-  dump_path="${ddir}/memdump.bin"
-
-  # Set output dump path early (helps upper layer even if dump runner behaves unexpectedly)
-  _out_dump_path="${dump_path}"
-
-  local ddir_url
-  ddir_url="${ddir// /%20}"
-  local tout
-  tout="${HANGCTL_DUMP_TIMEOUT_SEC-60}"
-  hangctl_log_event "evidence" "dump.start" "ok" "${vm}" "${incident_id}" "" \
-    "dump_dir_url=${ddir_url} timeout_sec=${tout} min_free_gb=${need_gb} free_gb=${free_gb}"
-
-  local out err rc
-  out=""; err=""; rc=0
-  local dump_mode
-  dump_mode="${HANGCTL_DUMP_MODE:-live}"
-  case "${dump_mode}" in
-    disabled|none|off)
-      hangctl_log_event "evidence" "dump.start" "skip" "${vm}" "${incident_id}" "" "reason=mode_disabled"
-      return 0
-      ;;
-    live|crash)
-      ;;
+  local ddir dump_result_path tout="${HANGCTL_DUMP_TIMEOUT_SEC:-60}" rc=0
+  ddir="$(hangctl_dump_dir_for_incident "$vm" "$incident_id")" || return 1
+  [[ "$tout" =~ ^[1-9][0-9]*$ && -n "$ddir" ]] || return 1
+  local slot_rc=0
+  hangctl__reserve_dump_slot || slot_rc=$?
+  case "$slot_rc" in
+    0) ;;
+    1)
+      hangctl_log_event evidence dump.start skip "$vm" "$incident_id" '' 'reason=rate_limited'
+      return 0 ;;
     *)
-      hangctl_log_event "evidence" "dump.start" "skip" "${vm}" "${incident_id}" "" "reason=invalid_mode mode=${dump_mode}"
-      return 0
-      ;;
+      hangctl_log_event evidence dump.start fail "$vm" "$incident_id" '' 'reason=quota_unavailable'
+      return 1 ;;
   esac
+  (umask 077; mkdir -p "$ddir") || return 1
+  dump_result_path="$ddir/memdump.bin"
+  [[ ! -e "$dump_result_path" && ! -L "$dump_result_path" ]] || return 1
+  hangctl_log_event evidence dump.start ok "$vm" "$incident_id" '' \
+    "dump_dir_url=${ddir// /%20} mode=live timeout_sec=$tout min_free_gb=$need_gb free_gb=$free_gb" || return 1
 
-  # Commit 09.0.1:
-  # virsh dump may create the file but keep running (rare). Watch the dump file and accept "stable" completion.
-  local stable_need stable_interval
-  stable_need="${HANGCTL_DUMP_STABLE_COUNT-${HANGCTL__DUMP_STABLE_COUNT_DEFAULT}}"
-  stable_interval="${HANGCTL_DUMP_STABLE_INTERVAL_SEC-${HANGCTL__DUMP_STABLE_INTERVAL_SEC_DEFAULT}}"
-  if [[ "${dump_mode}" == "crash" ]]; then
-    hangctl__run_dump_with_watch "${tout}" "${stable_need}" "${stable_interval}" out err rc -- \
-      virsh -c qemu:///system dump --memory-only --crash "${vm}" "${dump_path}" || true
-  else
-    hangctl__run_dump_with_watch "${tout}" "${stable_need}" "${stable_interval}" out err rc -- \
-      virsh -c qemu:///system dump --memory-only --live "${vm}" "${dump_path}" || true
+  # File growth can pause while libvirt still owns a job. Only an actual
+  # successful exit and a nonempty dump count as completion.
+  timeout -k 5 "$tout" virsh -c qemu:///system dump --memory-only --live \
+    "${expected%%:*}" "$dump_result_path" >/dev/null 2>&1 || rc=$?
+  if [[ "$rc" != 0 || ! -s "$dump_result_path" ]]; then
+    [[ "$rc" != 0 ]] || rc=1
+    hangctl_log_event evidence dump.end "$(hangctl__result_from_rc "$rc")" "$vm" "$incident_id" "$rc" \
+      "dump_path_url=${dump_result_path// /%20} mode=live timeout_sec=$tout"
+    return 1
+  fi
+  local dump_size dump_digest=''
+  dump_size="$(stat -c %s -- "$dump_result_path")" || return 1
+  if [[ "${HANGCTL_DUMP_SHA256:-1}" == 1 ]]; then
+    dump_digest="$(sha256sum -- "$dump_result_path")" || return 1
+    dump_digest="${dump_digest%% *}"
   fi
 
-  local result
-  if [[ "${rc}" == "124" || "${rc}" == "143" ]]; then
-    result="timeout"
-  else
-    result="$(hangctl__result_from_rc "${rc}")"
-  fi
-
-  if [[ "${result}" != "ok" ]]; then
-    local err_short="${err:0:200}"
-    local err_url="${err_short// /%20}"
-    hangctl_log_event "evidence" "dump.end" "${result}" "${vm}" "${incident_id}" "${rc}" \
-      "dump_path_url=${dump_path// /%20} mode=${dump_mode} err_url=${err_url} timeout_sec=${tout} stable_need=${stable_need} stable_interval_sec=${stable_interval}"
-    return 0
-  fi
-
-  local bytes
-  bytes="$(wc -c < "${dump_path}" 2>/dev/null | xargs || echo 0)"
-  local sha=""
-  if [[ "${HANGCTL_DUMP_SHA256-1}" == "1" ]] && command -v sha256sum >/dev/null 2>&1; then
-    sha="$(sha256sum "${dump_path}" 2>/dev/null | awk '{print $1}' | head -n 1)"
-  fi
-
-  _out_dump_path="${dump_path}"
-  _out_sha256="${sha}"
-  _out_bytes="${bytes}"
-
-  HANGCTL__DUMP_COUNT_THIS_SCAN="$((HANGCTL__DUMP_COUNT_THIS_SCAN + 1))"
+  _out_dump_path="${dump_result_path}"
+  _out_sha256="${dump_digest}"
+  _out_bytes="${dump_size}"
 
   hangctl_log_event "evidence" "dump.file" "ok" "${vm}" "${incident_id}" "" \
-    "dump_path_url=${dump_path// /%20} mode=${dump_mode} bytes=${bytes} sha256=${sha}"
+    "dump_path_url=${dump_result_path// /%20} mode=${dump_mode} bytes=${dump_size} sha256=${dump_digest}"
 
   # write pointer under evidence dir
   local edir
   edir="$(hangctl_evidence_dir "${vm}" "${incident_id}")"
-  mkdir -p "${edir}" 2>/dev/null || true
+  (umask 077; mkdir -p "$edir") || return 1
   hangctl__write_file "${edir}/dump.pointer" \
-    "dump_path=${dump_path}
-bytes=${bytes}
-sha256=${sha}
+    "dump_path=${dump_result_path}
+bytes=${dump_size}
+sha256=${dump_digest}
 ts=$(date -Is)
 scan_id=$(hangctl_get_scan_id)
 incident_id=${incident_id}
-vm=${vm}"
+vm=${vm}" || return 1
   local pointer_path pointer_url
   pointer_path="${edir}/dump.pointer"
   pointer_url="${pointer_path// /%20}"
@@ -439,6 +355,6 @@ vm=${vm}"
     "kind=dump.pointer path_url=${pointer_url}"
 
   hangctl_log_event "evidence" "dump.end" "ok" "${vm}" "${incident_id}" "" \
-    "dump_path_url=${dump_path// /%20} mode=${dump_mode} bytes=${bytes}"
+    "dump_path_url=${dump_result_path// /%20} mode=${dump_mode} bytes=${dump_size}"
   return 0
 }

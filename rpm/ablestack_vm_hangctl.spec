@@ -15,6 +15,7 @@ Requires:       coreutils
 Requires:       device-mapper
 Requires:       findutils
 Requires:       jq
+Requires:       python3
 Requires:       libvirt-client
 Requires:       systemd
 Requires:       util-linux

@@ -102,6 +102,16 @@ hangctl_config_init_defaults() {
 
   HANGCTL_POLICY="${HANGCTL_POLICY_DEFAULT}"
   HANGCTL_DRY_RUN="${HANGCTL_DRY_RUN_DEFAULT}"
+  HANGCTL_DRY_RUN_SOURCE=default
+  HANGCTL_AUTO_RECOVERY_ENABLED=0
+  HANGCTL_POLICY_DIR=/etc/ablestack/hangctl-policies
+  HANGCTL_WORKER_DIR=/run/ablestack-vm-hangctl/workers
+  HANGCTL_WORKER_MAX_AGE_SEC=30
+  HANGCTL_CONFIG_REVISION=''
+  HANGCTL_SAMPLE_MAX_AGE_SEC=90
+  HANGCTL_RETRY_SEC=1800
+  HANGCTL_FOCUS_MAX_WORKERS=4
+  HANGCTL_QGA_PROBE_ENABLED=0
 
   HANGCTL_VIRSH_TIMEOUT_SEC="${HANGCTL_VIRSH_TIMEOUT_SEC_DEFAULT}"
   HANGCTL_QMP_TIMEOUT_SEC="${HANGCTL_QMP_TIMEOUT_SEC_DEFAULT}"
@@ -184,30 +194,63 @@ hangctl_config_apply_cli() {
   if [[ -n "${pol}" ]]; then
     HANGCTL_POLICY="${pol}"
   fi
-  if [[ -n "${dry}" ]]; then
-    HANGCTL_DRY_RUN="${dry}"
+  if [[ "${dry}" == 1 ]]; then
+    HANGCTL_DRY_RUN=1
+    HANGCTL_DRY_RUN_SOURCE=cli
   fi
+}
+
+# A long-running scan must use the exact file that supplied the settings.
+# Pin the open inode while sourcing. Rechecks later compare metadata only,
+# so replacing the file cannot execute a new shell program inside the scan.
+hangctl__config_revision() {
+  python3 -I -S -c '
+import os
+import stat
+import sys
+s = os.stat(sys.argv[1])
+if not stat.S_ISREG(s.st_mode):
+    sys.exit(1)
+print(s.st_dev, s.st_ino, s.st_ctime_ns, s.st_size, sep=":")
+' "$1"
+}
+
+hangctl_config_is_current() {
+  local path="${HANGCTL_CONFIG_PATH:-}" current
+  if [[ "${HANGCTL_CONFIG_REVISION:-}" == missing ]]; then
+    [[ ! -e "$path" && ! -L "$path" ]]
+    return
+  fi
+  current="$(hangctl__config_revision "$path" 2>/dev/null)" || return 1
+  [[ -n "$current" && "$current" == "${HANGCTL_CONFIG_REVISION:-}" ]]
 }
 
 hangctl_config_load_file() {
-  # usage: hangctl_config_load_file <path>
-  local path="${1-}"
-  if [[ -z "${path}" ]]; then
+  local path="${1-}" config_fd revision rc=0
+  HANGCTL_CONFIG_REVISION=missing
+  if [[ -z "$path" || ( ! -e "$path" && ! -L "$path" ) ]]; then
     return 0
   fi
-  if [[ ! -f "${path}" ]]; then
-    # config is optional in early stage; later commits may enforce existence
-    return 0
+  [[ -f "$path" ]] || return 2
+  exec {config_fd}<"$path" || return 2
+  if ! revision="$(hangctl__config_revision "/proc/self/fd/$config_fd")"; then
+    exec {config_fd}<&-
+    return 2
   fi
-
- # shellcheck disable=SC1090
   set -a
-  source "${path}"
+  # shellcheck disable=SC1090
+  source "/proc/self/fd/$config_fd" || rc=$?
   set +a
+  exec {config_fd}<&-
+  HANGCTL_CONFIG_REVISION=$revision
+  if (( rc != 0 )) || [[ "$path" != "$HANGCTL_CONFIG_PATH" ]] || ! hangctl_config_is_current; then
+    printf 'ERROR: hangctl configuration changed or failed while loading\n' >&2
+    return 2
+  fi
 }
 
 hangctl_config_load_effective() {
-  # usage: hangctl_config_load_effective <config_path> <policy> <dry_run>
+  # usage: hangctl_config_load_effective <config_path> <policy> <dry_run> [command]
   # The config path must be selected before sourcing the file. Older command
   # paths applied --config after loading defaults, which made --config affect
   # log metadata but not behavior.
@@ -219,8 +262,43 @@ hangctl_config_load_effective() {
   if [[ -n "${cfg}" ]]; then
     HANGCTL_CONFIG_PATH="${cfg}"
   fi
-  hangctl_config_load_file "${HANGCTL_CONFIG_PATH}"
-  hangctl_config_apply_cli "" "${pol}" "${dry}"
+  # An omitted setting uses the default. An explicit empty value is invalid.
+  unset HANGCTL_DRY_RUN
+  hangctl_config_load_file "${HANGCTL_CONFIG_PATH}" || return 2
+  if [[ -v HANGCTL_DRY_RUN ]]; then
+    HANGCTL_DRY_RUN_SOURCE=config
+  else
+    HANGCTL_DRY_RUN="${HANGCTL_DRY_RUN_DEFAULT}"
+  fi
+  if [[ "${HANGCTL_DRY_RUN}" != 0 && "${HANGCTL_DRY_RUN}" != 1 ]]; then
+    printf 'ERROR: HANGCTL_DRY_RUN must be 0 or 1 (source=%s, config=%s)\n' \
+      "${HANGCTL_DRY_RUN_SOURCE}" "${HANGCTL_CONFIG_PATH}" >&2
+    if declare -F hangctl_log_event >/dev/null; then
+      hangctl_log_event config config.invalid fail "" "" 2 \
+        "reason=invalid_dry_run dry_run_source=${HANGCTL_DRY_RUN_SOURCE} config=${HANGCTL_CONFIG_PATH// /%20}"
+    fi
+    return 2
+  fi
+  hangctl_config_apply_cli "" "$pol" "$dry"
+  if [[ "${HANGCTL_AUTO_RECOVERY_ENABLED-}" != 0 && "${HANGCTL_AUTO_RECOVERY_ENABLED-}" != 1 ]]; then
+    printf 'ERROR: HANGCTL_AUTO_RECOVERY_ENABLED must be 0 or 1\n' >&2
+    return 2
+  fi
+  local number
+  for number in "$HANGCTL_WORKER_MAX_AGE_SEC" "$HANGCTL_SAMPLE_MAX_AGE_SEC" "$HANGCTL_RETRY_SEC" "$HANGCTL_CONFIRM_WINDOW_SEC"; do
+    if [[ ! "$number" =~ ^[1-9][0-9]{0,4}$ ]] || (( number > 86400 )); then
+      printf 'Invalid hangctl observation interval\n' >&2
+      return 2
+    fi
+  done
+
+  # Retain observations across simulated scans without arming real recovery.
+  # Keep the live VM-operation locks shared with Cloud in every mode.
+  if [[ "${4-}" == check ]]; then
+    HANGCTL_STATE_DIR="${HANGCTL_STATE_DIR}/check"
+  elif [[ "${HANGCTL_DRY_RUN}" == 1 ]]; then
+    HANGCTL_STATE_DIR="${HANGCTL_STATE_DIR}/dry-run"
+  fi
 }
 
 hangctl_ensure_runtime_dirs() {
@@ -233,6 +311,8 @@ hangctl_ensure_runtime_dirs() {
   local log_parent
   log_parent="$(dirname "${HANGCTL_EVENTS_LOG}")"
   hangctl_ensure_dir "${log_parent}" "0755"
+
+  [[ "${HANGCTL_DRY_RUN}" == 1 ]] && return 0
 
   # Commit 09: evidence dir
   hangctl_ensure_dir "${HANGCTL_EVIDENCE_DIR}" "0755"

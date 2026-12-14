@@ -31,7 +31,7 @@ LIBDIR="${REPO_ROOT}/lib/ablestack-qemu-exec-tools"
 # CLI globals (commit 02)
 CLI_CONFIG_PATH=""
 CLI_POLICY=""
-CLI_DRY_RUN="0"
+CLI_DRY_RUN=""
 
 _die_load() {
   echo "ERROR: $*" >&2
@@ -61,6 +61,7 @@ _load_libs() {
   source "${LIBDIR}/hangctl/config.sh"
   # shellcheck source=/dev/null
   source "${LIBDIR}/hangctl/logging.sh"
+  source "${LIBDIR}/hangctl/diagnostics.sh"
   # shellcheck source=/dev/null
   source "${LIBDIR}/hangctl/libvirt_wrap.sh"
   # shellcheck source=/dev/null
@@ -72,6 +73,14 @@ _load_libs() {
   source "${LIBDIR}/hangctl/state_cache.sh"
   # shellcheck source=/dev/null
   source "${LIBDIR}/hangctl/detect.sh"
+  source "${LIBDIR}/hangctl/activity.sh"
+  source "${LIBDIR}/hangctl/guest.sh"
+  source "${LIBDIR}/hangctl/shared_health.sh"
+  source "${LIBDIR}/hangctl/timeline.sh"
+  source "${LIBDIR}/hangctl/focus.sh"
+  source "${LIBDIR}/hangctl/policy.sh"
+  source "${LIBDIR}/hangctl/worker.sh"
+  source "${LIBDIR}/hangctl/liveness.sh"
   # shellcheck source=/dev/null
   source "${LIBDIR}/hangctl/evidence.sh"
   # shellcheck source=/dev/null
@@ -88,6 +97,9 @@ Commands:
   check    Check a single VM (detect/probe only; no actions)
   act      Act on a single VM (detect/probe then action if confirmed)
   health   Check libvirtd health only
+  replay   Read JSONL logs, oldest first, and summarize incidents
+  policy-status   Print the effective recovery policy for --vm NAME
+  worker-publish  Observe the bound Node and Lease for --vm NAME --context NAME
 
 Global options:
   -h, --help       Show help
@@ -157,8 +169,22 @@ hangctl_detect_probe_maybe_act_one_vm() {
 hangctl_detect_probe_maybe_act_one_vm_guarded() {
   local vm="${1}" do_action="${2:-0}"
   local operation_state operation_detail domstate_full
-  hangctl_probe_operation "${vm}" operation_state operation_detail domstate_full
-  hangctl_state_observe_operation "${vm}" "${operation_state}" || return 1
+  HANGCTL_OBSERVATION_VM=$vm
+  hangctl_probe_operation "$vm" operation_state operation_detail domstate_full
+  if [[ "$operation_state" == NONE ]]; then
+    local ft_reason='' ft_detail='' protection
+    protection="$(hangctl_classify_protection "$domstate_full")" || protection=UNKNOWN
+    if [[ "$protection" != NONE ]]; then
+      operation_state="${protection:-UNKNOWN}"
+    elif hangctl_ftctl_guard_should_skip_action "$vm" detection ft_reason ft_detail; then
+      operation_state=PROTECTED
+      operation_detail+=" guard_reason=$ft_reason"
+    elif [[ $? != 1 ]]; then
+      operation_state=UNKNOWN
+    fi
+  fi
+  HANGCTL_OPERATION_STATE=$operation_state
+  hangctl_state_observe_operation "$vm" "$operation_state" || return 1
   if [[ "${operation_state}" != NONE ]]; then
     local protected_since protected_sec attention=0 guard_result=skip
     protected_since="$(hangctl_state__read_kv "$(hangctl_state__path "${vm}")" operation_started_ts || true)"
@@ -174,38 +200,25 @@ hangctl_detect_probe_maybe_act_one_vm_guarded() {
     return 0
   fi
 
-  local qmp_status='' qmp_rc=0 qmp_status_lc
-  hangctl_probe_qmp_query_status "${vm}" qmp_status qmp_rc || true
-  qmp_status_lc="$(hangctl__trim_one_line "${qmp_status}" | tr '[:upper:]' '[:lower:]')"
-  local domstate="${domstate_full%% *}"
-  # An idle, responsive running VM is healthy. No block I/O is not a hang.
-  if [[ "${qmp_rc}" == 0 && "${qmp_status_lc}" == running && "${domstate}" == running ]]; then
-    hangctl_state_touch_heartbeat "${vm}"
-    hangctl_log_event detect vm.heartbeat ok "${vm}" '' '' 'reason=healthy status=running'
+  local identity
+  identity="$(hangctl_qemu_identity "$vm")" || identity=''
+  if [[ -z "$identity" || "${identity%%:*}" != "$HANGCTL_OPERATION_LOCK_UUID" ]]; then
+    hangctl_state_observe_operation "$vm" UNKNOWN || return 1
+    hangctl_log_event detect vm.operation_guard skip "$vm" '' '' 'reason=operation_identity_unknown'
     return 0
   fi
-
-  hangctl_state_begin_suspect "${vm}" || return 1
-  local duration_sec current_window="${HANGCTL_CONFIRM_WINDOW_SEC}"
-  duration_sec="$(hangctl_state_suspect_duration "${vm}")"
-  [[ "${domstate}" == paused ]] && current_window="${HANGCTL_PAUSED_CONFIRM_WINDOW_SEC}"
-  hangctl_log_event detect vm.status_check ok "${vm}" '' '' \
-    "${operation_detail} duration_sec=${duration_sec} confirm_window=${current_window} qmp_rc=${qmp_rc}"
-  (( duration_sec >= current_window )) || return 0
-
-  local confirm_reason=qmp_no_response
-  if [[ "${domstate_full}" == 'paused (disk error)' ]]; then
-    confirm_reason=libvirt_reported_disk_error
-  elif [[ "${domstate}" == paused ]]; then
-    confirm_reason=stuck_in_paused_state
-  elif [[ "${qmp_rc}" == 0 && "${qmp_status_lc}" == running ]]; then
-    return 0
+  if [[ -n "${HANGCTL_FOCUS_IDENTITY:-}" && "$HANGCTL_FOCUS_IDENTITY" != "$identity" ]]; then
+    hangctl_clear_liveness "$vm"
+    return
   fi
-  hangctl_log_event detect vm.decision ok "${vm}" '' '' \
-    "final=confirmed reason=${confirm_reason} stuck_sec=${duration_sec} ${operation_detail}"
-  if [[ "${do_action}" == 1 ]]; then
-    hangctl_action_handle_confirmed_vm "${vm}" "${confirm_reason}" "${domstate}" "${duration_sec}" "${qmp_status}" || true
-  fi
+  HANGCTL_IDENTITY=$identity
+  local qmp_status='' qmp_rc=0
+  HANGCTL_QMP_START_MS=$(hangctl_mono_ms) || return 1
+  hangctl_probe_qmp_query_status "$vm" qmp_status qmp_rc || true
+  HANGCTL_QMP_END_MS=$(hangctl_mono_ms) || return 1
+  HANGCTL_QMP_MS=$((HANGCTL_QMP_END_MS-HANGCTL_QMP_START_MS))
+  HANGCTL_QMP_RC=$qmp_rc
+  hangctl_liveness_evaluate "$vm" "$identity" "$domstate_full" "${qmp_status,,}" "$qmp_rc" "$do_action"
 }
 
 cmd_scan() {
@@ -257,7 +270,7 @@ cmd_scan() {
     esac
   done
 
-  hangctl_config_load_effective "${cfg}" "${pol}" "${dry}"
+  hangctl_config_load_effective "${cfg}" "${pol}" "${dry}" scan
   # Logging config (rotate) is applied in hangctl_log_rotate_if_needed called by scan lifecycle events, so no need to handle here separately.
   hangctl_log_rotate_if_needed
 
@@ -271,9 +284,10 @@ cmd_scan() {
 
   local scan_id
   scan_id="$(hangctl_new_scan_id)"
-  hangctl_set_scan_id "${scan_id}"
+  hangctl_set_scan_id "$scan_id"
+  HANGCTL_SCAN_START=$(hangctl_mono_sec)
   hangctl_log_event "scan" "scan.start" "ok" "" "" "" \
-    "policy=${HANGCTL_POLICY} dry_run=${HANGCTL_DRY_RUN} config=${HANGCTL_CONFIG_PATH}"
+    "policy=${HANGCTL_POLICY} dry_run=${HANGCTL_DRY_RUN} dry_run_source=${HANGCTL_DRY_RUN_SOURCE} config=${HANGCTL_CONFIG_PATH}"
 
   # -------------------------------------------------------------------
   # Commit 10: Circuit breaker + safe restart
@@ -317,7 +331,10 @@ cmd_scan() {
   done <<< "${out}"
   vm_count="${#vm_array[@]}"
 
-  # Commit 08.1: apply filters
+  local -a inventory=("${vm_array[@]}")
+  if [[ -n "${HANGCTL_TARGET_VM-}" ]]; then
+    hangctl_sweep_missing "${inventory[@]}"
+  fi
   local -a vm_filtered
   vm_filtered=()
   if ! hangctl_apply_target_filters vm_array vm_filtered; then
@@ -361,30 +378,13 @@ cmd_scan() {
     ) < /dev/null
   done
 
-  # Commit 09 scope: cleanup orphan state files for VMs that no longer exist (not in current vm_array)
-  local state_dir="${HANGCTL_STATE_DIR}"
-  if [[ -d "${state_dir}" ]]; then
-    for state_file in "${state_dir}"/*.state; do
-      [[ -e "${state_file}" ]] || continue
-      local cached_vm
-      cached_vm=$(basename "${state_file}" .state)
-      
-      # vm_array에 cached_vm이 있는지 확인
-      local found=0
-      for v in "${vm_array[@]}"; do
-        if [[ "$(hangctl_state__vm_key "${v}")" == "${cached_vm}" ]]; then
-          found=1; break
-        fi
-      done
-      
-      if [[ "${found}" -eq 0 ]]; then
-        # 실행 중이 아니므로 상태 초기화
-        hangctl_state_reset_vm "${cached_vm}"
-      fi
-    done
+  if [[ -z "${HANGCTL_TARGET_VM-}${HANGCTL_INCLUDE_REGEX-}${HANGCTL_EXCLUDE_REGEX-}" ]]; then
+    hangctl_sweep_missing "${inventory[@]}"
   fi
 
-  # Commit 06 scope ends here: no further VM probing yet (QMP/QGA later).
+  # Release the scan lock before the focused scheduler waits for a sample.
+  exec 200>&-
+  hangctl_focus_run "${vm_array[@]}"
   hangctl_log_event "scan" "scan.end" "ok" "" "" "" \
     "policy=${HANGCTL_POLICY} dry_run=${HANGCTL_DRY_RUN} scanned_vms=${vm_count}"
 }
@@ -408,7 +408,7 @@ cmd_check()  {
     exit "${EXIT_USAGE}"
   fi
 
-  hangctl_config_load_effective "${cfg}" "${pol}" "${dry}"
+  hangctl_config_load_effective "${cfg}" "${pol}" "${dry}" check
   hangctl_ensure_runtime_dirs
   hangctl_lock_acquire_or_exit
 
@@ -416,7 +416,7 @@ cmd_check()  {
   scan_id="$(hangctl_new_scan_id)"
   hangctl_set_scan_id "${scan_id}"
   hangctl_log_event "check" "check.start" "ok" "${vm}" "" "" \
-    "policy=${HANGCTL_POLICY} dry_run=${HANGCTL_DRY_RUN} config=${HANGCTL_CONFIG_PATH}"
+    "policy=${HANGCTL_POLICY} dry_run=${HANGCTL_DRY_RUN} dry_run_source=${HANGCTL_DRY_RUN_SOURCE} config=${HANGCTL_CONFIG_PATH}"
 
   # health gate
   local rc=0
@@ -451,7 +451,7 @@ cmd_act()    {
     exit "${EXIT_USAGE}"
   fi
 
-  hangctl_config_load_effective "${cfg}" "${pol}" "${dry}"
+  hangctl_config_load_effective "${cfg}" "${pol}" "${dry}" act
   hangctl_ensure_runtime_dirs
   hangctl_lock_acquire_or_exit
 
@@ -459,7 +459,7 @@ cmd_act()    {
   scan_id="$(hangctl_new_scan_id)"
   hangctl_set_scan_id "${scan_id}"
   hangctl_log_event "act" "act.start" "ok" "${vm}" "" "" \
-    "policy=${HANGCTL_POLICY} dry_run=${HANGCTL_DRY_RUN} config=${HANGCTL_CONFIG_PATH}"
+    "policy=${HANGCTL_POLICY} dry_run=${HANGCTL_DRY_RUN} dry_run_source=${HANGCTL_DRY_RUN_SOURCE} config=${HANGCTL_CONFIG_PATH}"
 
   local rc=0
   hangctl_virsh_event "act" "libvirtd.health" "${HANGCTL_VIRSH_TIMEOUT_SEC}" -- -c qemu:///system list --name || rc=$?
@@ -479,14 +479,14 @@ cmd_health() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --config) cfg="${2-}"; shift 2 ;;
-      --dry-run) dry="1"; shift ;; # 무시하지만 글로벌 옵션 처리
+      --dry-run) dry="1"; shift ;;
       --) shift; break ;;
       -*) echo "ERROR: unknown option for health: $1" >&2; usage >&2; exit "${EXIT_USAGE}" ;;
       *) shift ;;
     esac
   done
 
-  hangctl_config_load_effective "${cfg}" "" "${dry}"
+  hangctl_config_load_effective "${cfg}" "" "${dry}" health
   hangctl_ensure_runtime_dirs
   hangctl_lock_acquire_or_exit
 
@@ -494,7 +494,7 @@ cmd_health() {
   scan_id="$(hangctl_new_scan_id)"
   hangctl_set_scan_id "${scan_id}"
   hangctl_log_event "health" "health.start" "ok" "" "" "" \
-    "config=${HANGCTL_CONFIG_PATH}"
+    "dry_run=${HANGCTL_DRY_RUN} dry_run_source=${HANGCTL_DRY_RUN_SOURCE} config=${HANGCTL_CONFIG_PATH}"
 
   # health command: check only (no restart)
   local result class detail rc
@@ -518,7 +518,33 @@ cmd_health() {
   exit "${EXIT_RUNTIME}"
 }
  
+cmd_policy() {
+  local op="$1" vm='' cfg='' ctx='' dry="$CLI_DRY_RUN" identity=''
+  shift
+  while (( $# )); do
+    case "$1" in
+      --dry-run) dry=1; shift; continue ;;
+      --vm) vm="${2-}" ;;
+      --config) cfg="${2-}" ;;
+      --context) ctx="${2-}" ;;
+      *) return "$EXIT_USAGE" ;;
+    esac
+    [[ $# -ge 2 && -n "$2" ]] || return "$EXIT_USAGE"
+    shift 2
+  done
+  [[ "$vm" =~ ^[[:alnum:]_][[:alnum:]_.:-]*$ ]] || return "$EXIT_USAGE"
+  hangctl_config_load_effective "$cfg" "" "$dry" || return 1
+  if [[ "$op" == policy-status ]]; then
+    hangctl_policy_status "$vm"
+    return
+  fi
+  [[ -n "$ctx" ]] || return "$EXIT_USAGE"
+  identity="$(hangctl_qemu_identity "$vm")" || return 1
+  hangctl_publish_worker "$vm" "$identity" "$ctx"
+}
+
 main() {
+  unset HANGCTL_OPERATION_LOCK_UUID HANGCTL_OPERATION_LOCK_OWNER HANGCTL_OPERATION_LOCK_FD
   _load_libs
 
   if [[ "${1-}" == "-h" || "${1-}" == "--help" ]]; then
@@ -542,6 +568,8 @@ main() {
     check)  cmd_check "$@" ;;
     act)    cmd_act "$@" ;;
     health) cmd_health "$@" ;;
+    replay) hangctl_replay_events "$@" ;;
+    policy-status|worker-publish) cmd_policy "$cmd" "$@" ;;
     -h|--help) usage; exit "${EXIT_OK}" ;;
     -V|--version) print_version; exit "${EXIT_OK}" ;;
     *)

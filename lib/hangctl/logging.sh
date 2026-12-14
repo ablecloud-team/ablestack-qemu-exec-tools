@@ -15,227 +15,251 @@
 # limitations under the License.
 # ---------------------------------------------------------------------
 
-# Commit 01 scope:
-# - Provide scan_id generator and a stub logger.
-# - JSONL file logging will be implemented in commit 03.
-# Commit 02:
-# - still stub; runtime dirs are ensured in config.sh
-# Commit 03:
-# - JSONL events logging with fixed schema
-# - scan lifecycle events
-
+# Retain the original JSONL envelope. v2 adds a delivery ID, source boot and
+# ordering data, and the VM/policy context of the current observation.
 hangctl_log_rotate_if_needed() {
-  local log_file="${HANGCTL_EVENTS_LOG}"
-  local max_size_mb="${HANGCTL_LOG_MAX_SIZE_MB}"
-  local rotate_count="${HANGCTL_LOG_ROTATE_COUNT}"
-
-  [[ -f "${log_file}" ]] || return 0
-
-  # ?„ìž¬ ?¬ê¸° ?•ì¸ (KB ?¨ìœ„)
-  local current_size_kb
-  current_size_kb=$(du -k "${log_file}" | cut -f1)
-  local max_size_kb=$(( max_size_mb * 1024 ))
-
-  if [[ "${current_size_kb}" -ge "${max_size_kb}" ]]; then
-    # ?Œì „ ?œìž‘ ë¡œê·¸ ê¸°ë¡
-    hangctl_log_event "logging" "log.rotate" "ok" "" "" "" "reason=size_limit size_kb=${current_size_kb}"
-    
-    # ?´ì „ ë°±ì—… ?Œì¼??ë°€?´ë‚´ê¸?(Rotation)
-    local i
-    for ((i=rotate_count-1; i>=1; i--)); do
-      [[ -f "${log_file}.${i}" ]] && mv -f "${log_file}.${i}" "${log_file}.$((i+1))"
-    done
-    mv -f "${log_file}" "${log_file}.1"
-    
-    # ??ë¡œê·¸ ?Œì¼ ?ì„± ë°?ê¶Œí•œ ?¤ì •
-    touch "${log_file}"
-    chmod 0644 "${log_file}" 2>/dev/null || true
-  fi
+  local file="$HANGCTL_EVENTS_LOG" size limit="$HANGCTL_LOG_MAX_SIZE_MB"
+  local count="$HANGCTL_LOG_ROTATE_COUNT" i
+  [[ -f "$file" ]] || return 0
+  size="$(stat -c %s -- "$file")" || return 1
+  (( size >= limit * 1024 * 1024 )) || return 0
+  hangctl_log_event logging log.rotate ok '' '' '' "reason=size_limit size_kb=$((size / 1024))" || return 1
+  for ((i=count-1; i>=1; i--)); do
+    if [[ -f "$file.$i" ]]; then
+      mv -f -- "$file.$i" "$file.$((i+1))" || return 1
+    fi
+  done
+  mv -f -- "$file" "$file.1" || return 1
+  (umask 027; : > "$file")
 }
 
 hangctl_new_scan_id() {
-  # Example: 20260211-191500-acde12
-  local ts rid
-  ts="$(date +"%Y%m%d-%H%M%S")"
-  rid="$(hangctl_rand_id)"
-  echo "${ts}-${rid}"
+  printf '%s-%s\n' "$(date +"%Y%m%d-%H%M%S")" "$(hangctl_rand_id)"
 }
 
 HANGCTL_SCAN_ID=""
+HANGCTL_EVENT_SEQ=0
 
 hangctl_set_scan_id() {
   HANGCTL_SCAN_ID="${1-}"
 }
 
 hangctl_get_scan_id() {
-  echo "${HANGCTL_SCAN_ID}"
+  echo "$HANGCTL_SCAN_ID"
 }
 
-hangctl__json_escape() {
-  # Escape string for JSON value (minimal escaping).
-  # usage: hangctl__json_escape "raw"
-  local s="${1-}"
-  s="${s//\\/\\\\}"
-  s="${s//\"/\\\"}"
-  s="${s//$'\n'/\\n}"
-  s="${s//$'\r'/\\r}"
-  s="${s//$'\t'/\\t}"
-  echo -n "${s}"
+hangctl__json_string() {
+  local text="${1//\\/\\\\}"
+  text="${text//\"/\\\"}"
+  text="${text//$'\n'/\\n}"
+  text="${text//$'\r'/\\r}"
+  text="${text//$'\t'/\\t}"
+  REPLY="\"${text//[[:cntrl:]]/?}\""
 }
 
-hangctl__details_kv_to_json() {
-  # Convert "k=v k2=v2" into {"k":"v","k2":"v2"} (best effort).
-  # - Values are treated as strings.
-  # - Keys must not contain '='.
-  # - Tokens are separated by spaces (do not put spaces around '=').
-  local kvs="${1-}"
-  if [[ -z "${kvs}" ]]; then
-    echo -n ""
-    return 0
+hangctl__format_event() {
+  local stage="$1" event="$2" result="$3" vm="${4-}" incident="${5-}"
+  local rc="${6-}" kvs="${7-}" REPLY ts boot uptime seconds fraction event_id seq
+  local identity='' observation='' policy='' mode='' json details='' k v token
+  local -a fields=()
+  local -A used=()
+  [[ -n "${HANGCTL_SCAN_ID:-}" ]] || HANGCTL_SCAN_ID="$(hangctl_new_scan_id)"
+  HANGCTL_EVENT_SEQ=$((HANGCTL_EVENT_SEQ + 1))
+  seq=$HANGCTL_EVENT_SEQ
+  read -r boot < /proc/sys/kernel/random/boot_id || boot=unknown
+  read -r event_id < /proc/sys/kernel/random/uuid || event_id="$boot-$BASHPID-$seq"
+  read -r uptime _ < /proc/uptime || uptime=0.00
+  seconds="${uptime%%.*}"
+  fraction="${uptime#*.}000"
+  ts="$(date '+%Y-%m-%dT%H:%M:%S.%N%:z')"
+  if [[ -n "$vm" && "$vm" == "${HANGCTL_OBSERVATION_VM:-}" ]]; then
+    identity="${HANGCTL_IDENTITY:-}"
+    observation="${HANGCTL_OBSERVATION_STATE:-}"
+    policy="${HANGCTL_POLICY_VERSION:-}"
+    mode="${HANGCTL_EFFECTIVE_MODE:-}"
+    incident="${incident:-${HANGCTL_INCIDENT_ID:-}}"
   fi
 
-  local out="{"
-  local first="1"
-  local token k v
-  for token in ${kvs}; do
+  # Split without pathname expansion. Drop unstructured payloads at source
+  # (virsh stderr, command lines, file paths, XML and credentials).
+  IFS=' ' read -r -a fields <<< "${kvs:0:16384}"
+  for token in "${fields[@]}"; do
+    [[ "$token" == *=* ]] || continue
     k="${token%%=*}"
     v="${token#*=}"
-    [[ -z "${k}" ]] && continue
-    if [[ "${first}" == "1" ]]; then
-      first="0"
-    else
-      out+=","
-    fi
-    out+="\"$(hangctl__json_escape "${k}")\":\"$(hangctl__json_escape "${v}")\""
+    [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]{0,63}$ ]] || continue
+    [[ -z "${used[$k]-}" ]] || continue
+    used[$k]=1
+    case "${k,,}" in
+      *password*|*passwd*|*secret*|*credential*|*token*|*key*|*cookie*|*authorization*|*auth*|*xml*|*argv*|*command*|*raw*|*stderr*|*stdout*|*err*|*message*|*payload*|*environ*|*path*|*url*|*stack*|config|detail|server|mount*|include_re*|exclude_re*)
+        v=redacted ;;
+      *)
+        if [[ ! "$v" =~ ^[a-zA-Z0-9_.,:%+@/-]{0,256}$ || "$v" == *://* || "$v" == *@* ]]; then
+          v=redacted
+        fi ;;
+    esac
+    [[ "$k" != identity || "$v" == redacted ]] || identity="$v"
+    [[ "$k" != final || "$v" == redacted ]] || observation="$v"
+    [[ "$k" != policy_version || "$v" == redacted ]] || policy="$v"
+    details+="${details:+,}\"$k\":\"$v\""
   done
-  out+="}"
-  echo -n "${out}"
-}
 
-hangctl__jsonl_write_safe() {
-  # Ensure each line written to events.log is a JSON OBJECT.
-  # If 'line' is not a JSON object, wrap it as {"ts":..,"stage":"logging","event":"log.invalid","result":"warn","details":{"raw":...}}
-  local line="${1-}"
-  local ts
-  ts="$(date -Is)"
-
-  # Fast-path: object-like line
-  if [[ "${line}" == \{*} ]]; then
-    printf "%s\n" "${line}" >> "${HANGCTL_EVENTS_LOG}"
-    return 0
+  json="{\"schema_version\":2,\"event_id\":\"$event_id\",\"seq\":$seq"
+  json+=",\"ts\":\"$ts\",\"boot_id\":\"$boot\",\"boottime_ms\":$((10#$seconds * 1000 + 10#${fraction:0:3}))"
+  hangctl__json_string "$HANGCTL_SCAN_ID"
+  json+=",\"scan_id\":$REPLY"
+  if [[ -n "$vm" ]]; then
+    hangctl__json_string "$vm"
+    json+=",\"vm\":$REPLY"
   fi
-
-  # Fallback wrap (escape quotes minimally)
-  local raw="${line//\\/\\\\}"
-  raw="${raw//\"/\\\"}"
-  printf "%s\n" \
-    "{\"ts\":\"${ts}\",\"stage\":\"logging\",\"event\":\"log.invalid\",\"result\":\"warn\",\"details\":{\"raw\":\"${raw}\"}}" \
-    >> "${HANGCTL_EVENTS_LOG}"
-  return 0
+  if [[ "$incident" =~ ^[A-Za-z0-9_.:-]{1,128}$ ]]; then
+    json+=",\"incident_id\":\"$incident\""
+  fi
+  if [[ "$identity" =~ ^([0-9a-fA-F-]{36}):([0-9]+):([0-9]+)$ ]]; then
+    json+=",\"vm_uuid\":\"${BASH_REMATCH[1]}\",\"generation\":\"$identity\""
+  fi
+  if [[ "$observation" =~ ^[a-zA-Z_]{1,64}$ ]]; then
+    json+=",\"state\":\"$observation\""
+  fi
+  [[ "$policy" =~ ^[a-zA-Z0-9_.:-]{1,96}$ ]] || policy=unknown
+  [[ "$mode" =~ ^[a-zA-Z_-]{1,48}$ ]] || mode=unknown
+  json+=",\"policy_version\":\"$policy\",\"mode\":\"$mode\""
+  local dry="${HANGCTL_DRY_RUN:-unknown}"
+  [[ "$dry" == 0 || "$dry" == 1 ]] || dry=unknown
+  json+=",\"dry_run\":\"$dry\""
+  if [[ "${kvs}" =~ (^|[[:space:]])qmp_ms=([0-9]{1,10})($|[[:space:]]) ]]; then
+    json+=",\"elapsed_ms\":$((10#${BASH_REMATCH[2]}))"
+  fi
+  for k in stage event result; do
+    hangctl__json_string "${!k}"
+    json+=",\"$k\":$REPLY"
+  done
+  [[ ! "$rc" =~ ^(0|[1-9][0-9]{0,8})$ ]] || json+=",\"rc\":$rc"
+  [[ -z "$details" ]] || json+=",\"details\":{$details}"
+  HANGCTL_EVENT_JSON="$json}"
 }
 
 hangctl_log_event() {
-  # Fixed schema JSONL logger (append-only)
-  #
-  # usage:
-  #   hangctl_log_event <stage> <event> <result> <vm> <incident_id> <rc> <details_kv>
-  #
-  # notes:
-  # - elapsed_ms is optional and currently not emitted in commit 03 (reserved)
-  # - rc is optional; pass "" to omit
-  local stage="${1-}"
-  local event="${2-}"
-  local result="${3-}"
-  local vm="${4-}"
-  local incident_id="${5-}"
-  local rc="${6-}"
-  local details_kv="${7-}"
-
-  local ts scan_id
-  ts="$(hangctl_now_iso8601)"
-  scan_id="$(hangctl_get_scan_id)"
-  if [[ -z "${scan_id}" ]]; then
-    scan_id="$(hangctl_new_scan_id)"
-    hangctl_set_scan_id "${scan_id}"
+  local path="${HANGCTL_EVENTS_LOG:-/var/log/ablestack-vm-hangctl/events.log}"
+  local parent="${path%/*}"
+  [[ "$parent" != "$path" ]] || parent=.
+  [[ -d "$parent" ]] || mkdir -p -- "$parent" || return 1
+  hangctl__format_event "$@" || return 1
+  if [[ ! -e "$path" ]]; then
+    (umask 027; : >> "$path") || return 1
   fi
-
-  local json="{"
-  json+="\"ts\":\"$(hangctl__json_escape "${ts}")\""
-  json+=",\"scan_id\":\"$(hangctl__json_escape "${scan_id}")\""
-  if [[ -n "${vm}" ]]; then
-    json+=",\"vm\":\"$(hangctl__json_escape "${vm}")\""
-  fi
-  if [[ -n "${incident_id}" ]]; then
-    json+=",\"incident_id\":\"$(hangctl__json_escape "${incident_id}")\""
-  fi
-  json+=",\"stage\":\"$(hangctl__json_escape "${stage}")\""
-  json+=",\"event\":\"$(hangctl__json_escape "${event}")\""
-  json+=",\"result\":\"$(hangctl__json_escape "${result}")\""
-  if [[ -n "${rc}" ]]; then
-    # numeric rc
-    json+=",\"rc\":${rc}"
-  fi
-
-  local details_json
-  details_json="$(hangctl__details_kv_to_json "${details_kv}")"
-  if [[ -n "${details_json}" ]]; then
-    json+=",\"details\":${details_json}"
-  fi
-  json+="}"
-
-  # Ensure log dir exists (best effort). config.sh ensures runtime dirs,
-  # but this keeps logger safe for direct calls.
-  local log_path="${HANGCTL_EVENTS_LOG-}"
-  if [[ -z "${log_path}" ]]; then
-    log_path="/var/log/ablestack-vm-hangctl/events.log"
-  fi
-  local parent
-  parent="$(dirname "${log_path}")"
-  if [[ ! -d "${parent}" ]]; then
-    mkdir -p "${parent}" 2>/dev/null || true
-  fi
-
-  hangctl__jsonl_write_safe "${json}"
+  printf '%s\n' "$HANGCTL_EVENT_JSON" >> "$path"
 }
 
 hangctl_log_event_console() {
-  # Optional helper for development; prints JSON to stdout (no file append)
-  local stage="${1-}"
-  local event="${2-}"
-  local result="${3-}"
-  local vm="${4-}"
-  local incident_id="${5-}"
-  local rc="${6-}"
-  local details_kv="${7-}"
+  hangctl__format_event "$@" || return 1
+  printf '%s\n' "$HANGCTL_EVENT_JSON"
+}
 
-  local ts scan_id
-  ts="$(hangctl_now_iso8601)"
-  scan_id="$(hangctl_get_scan_id)"
-  if [[ -z "${scan_id}" ]]; then
-    scan_id="$(hangctl_new_scan_id)"
-    hangctl_set_scan_id "${scan_id}"
-  fi
+# Reduce rotated logs without re-executing any probes or importing policy.
+# Keep the latest observation and action separately; a stop is not recovery.
+hangctl_replay_events() {
+  (( $# > 0 )) || { echo 'replay requires at least one JSONL file' >&2; return 2; }
+  python3 -I -S - "$@" <<'PY'
+import datetime
+import hashlib
+import json
+import re
+import sys
 
-  local json="{"
-  json+="\"ts\":\"$(hangctl__json_escape "${ts}")\""
-  json+=",\"scan_id\":\"$(hangctl__json_escape "${scan_id}")\""
-  if [[ -n "${incident_id}" ]]; then
-    json+=",\"incident_id\":\"$(hangctl__json_escape "${incident_id}")\""
-  fi
-  if [[ -n "${vm}" ]]; then
-    json+=",\"vm\":\"$(hangctl__json_escape "${vm}")\""
-  fi
-  json+=",\"stage\":\"$(hangctl__json_escape "${stage}")\""
-  json+=",\"event\":\"$(hangctl__json_escape "${event}")\""
-  json+=",\"result\":\"$(hangctl__json_escape "${result}")\""
-  if [[ -n "${rc}" ]]; then
-    json+=",\"rc\":${rc}"
-  fi
-  local details_json
-  details_json="$(hangctl__details_kv_to_json "${details_kv}")"
-  if [[ -n "${details_json}" ]]; then
-    json+=",\"details\":${details_json}"
-  fi
-  json+="}"
-  echo "${json}"
+KINDS = {
+    "vm.decision": "decision", "vm.operation_guard": "guard",
+    "incident.start": "attempt", "action.gate": "gate",
+    "action.destroy": "command", "action.kill.term": "command",
+    "action.kill.k9": "command", "verify.domstate": "verification",
+    "incident.end": "outcome", "vm.recovery": "recovery",
+}
+SAFE = set("""previous final state verdict reason result note phase dry_run
+planned_action policy_version mode qmp_rc qmp_ms failures qmp_age stopped_age
+window confirmations qga cpu net_state disk_state shared worker sample_ms
+activity_mono_ms disk_aux net_rx_packets net_rx_bytes net_tx_dropped
+disk_read_ops disk_write_ops disk_await_ms disk_inflight guest_reason cpu_reason
+net_reason disk_reason qga_reason worker_reason shared_reason io_state
+service_recovery confirm_window duration_sec status decision domstate
+attention_required stuck_sec elapsed_ms diagnostic_id diag_incident""".split())
+
+
+def clean(value):
+    if isinstance(value, (str, int)) and re.fullmatch(r"[A-Za-z0-9_.:,%+-]{1,160}", str(value)):
+        return value
+    return "unknown"
+
+
+def order(record):
+    stamp = record["ts"]
+    converted = re.sub(r"(\.\d{6})\d+", r"\1", stamp).replace("Z", "+00:00")
+    wall = datetime.datetime.fromisoformat(converted).timestamp()
+    return (wall, record.get("seq", 0), record["event_id"])
+
+
+def newer(new, old):
+    if (old.get("boot_id") and old.get("boot_id") == new.get("boot_id") and
+            type(old.get("boottime_ms")) is int and type(new.get("boottime_ms")) is int and
+            old["boottime_ms"] != new["boottime_ms"]):
+        return new["boottime_ms"] > old["boottime_ms"]
+    return order(new) > order(old)
+
+
+def consume(raw):
+    rec = json.loads(raw)
+    if not isinstance(rec, dict) or not rec.get("vm") or rec.get("event") not in KINDS:
+        return
+    version = rec.get("schema_version", 1)
+    if version not in (1, 2):
+        raise ValueError()
+    meta = rec.get("details", {})
+    details = {k: clean(v) for k, v in meta.items() if k in SAFE}
+    selected = {k: clean(rec[k]) for k in (
+        "event", "stage", "result", "ts", "scan_id", "event_id", "boot_id",
+        "generation", "vm_uuid", "policy_version", "mode", "state", "rc",
+        "elapsed_ms", "boottime_ms", "seq") if k in rec}
+    selected["schema_version"] = version
+    selected["details"] = details
+    selected.setdefault("event_id", hashlib.sha256(raw.strip()).hexdigest())
+    order(selected)
+    vm = clean(rec["vm"])
+    incident = clean(rec.get("incident_id", "unassigned"))
+    simulation = str(rec.get("dry_run", details.get("dry_run", "0"))) == "1"
+    key = (vm, incident, simulation)
+    group = latest.setdefault(key, {})
+    kind = KINDS[selected["event"]]
+    if kind not in group or newer(selected, group[kind]):
+        group[kind] = selected
+
+
+latest = {}
+bad = 0
+for filename in sys.argv[1:]:
+    try:
+        with open(filename, "rb") as stream:
+            for raw in stream:
+                try:
+                    if len(raw) > 65536:
+                        raise ValueError()
+                    consume(raw)
+                except (ValueError, AttributeError, TypeError, KeyError, OverflowError, RecursionError):
+                    bad += 1
+    except OSError:
+        sys.exit("replay: input unavailable")
+
+for (vm, incident, simulation), group in sorted(latest.items()):
+    decision = group.get("decision", {})
+    state = decision.get("details", {}).get("final", decision.get("state", "UNKNOWN"))
+    outcome = group.get("outcome", {}).get("details", {}).get("result", "none")
+    verify = group.get("verification", {})
+    confirmed = (not simulation and verify.get("result") == "ok" and
+                 verify.get("details", {}).get("result") == "stopped")
+    recovery = not simulation and state == "RECOVERED"
+    print(json.dumps({"schema_version": 2, "vm": vm, "incident_id": incident,
+                      "dry_run": simulation, "state": state, "action_result": outcome,
+                      "stop_verified": confirmed, "recovery_verified": recovery,
+                      "observations": group}, sort_keys=True, separators=(",", ":")))
+if bad:
+    print("replay: skipped %d invalid records" % bad, file=sys.stderr)
+PY
 }

@@ -185,7 +185,8 @@ hangctl_state_reset_vm() {
   local path
   path="$(hangctl_state__path "${vm}")"
   rm -f "${path}" 2>/dev/null || true
-  hangctl_state_reset_migration "${vm}"
+  hangctl_state_reset_migration "$vm"
+  if declare -F hangctl_clear_liveness >/dev/null; then hangctl_clear_liveness "$vm" || return 1; fi
   hangctl_log_event "state" "state.reset" "ok" "${vm}" "" "" "reason=vm_not_running"
 }
 
@@ -275,7 +276,8 @@ hangctl_state_observe_operation() {
   path="$(hangctl_state__path "${vm}")"
   previous="$(hangctl_state__read_kv "${path}" operation_state || true)"
   now="$(date +%s)"
-  if [[ "${observed}" != NONE ]]; then
+  if [[ "$observed" != NONE ]]; then
+    if declare -F hangctl_clear_liveness >/dev/null; then hangctl_clear_liveness "$vm" || return 1; fi
     if [[ "${previous}" == NONE || -z "${previous}" ]]; then
       hangctl_state__write_kv_all "${path}" "operation_started_ts=${now}" || return 1
     fi
