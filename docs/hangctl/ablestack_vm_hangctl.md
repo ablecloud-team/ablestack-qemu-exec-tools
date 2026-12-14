@@ -39,7 +39,7 @@ ablestack_vm_hangctl worker-publish --vm example-worker --context verified-conte
 ablestack_vm_hangctl replay /var/log/ablestack-vm-hangctl/events.log
 ```
 
-`check`와 `--dry-run`은 실조치용 이력과 분리됩니다. 워커 공급자는 보호된 Kubernetes 컨텍스트가 준비된 곳에서 별도로 실행합니다. 정책 CLI는 유효 모드·선택 근거·시간·버전을 표시합니다. [이벤트 및 재생 규격](ablestack_vm_hangctl_events.md)과 [기존 워커 부하 시험](worker-lab-baseline.md)을 참고하십시오.
+`check`와 `--dry-run`은 실조치용 이력과 분리됩니다. 워커 공급자는 보호된 Kubernetes 컨텍스트가 준비된 곳에서 별도로 실행합니다. 정책 CLI는 유효 모드·선택 근거·시간·버전을 표시합니다. [이벤트 및 재생 규격](ablestack_vm_hangctl_events.md)과 [기존 워커 부하 시험](worker-lab-baseline.md), [오판 방지와 복구 시험 결과](hangctl-155-validation.md)를 참고하십시오.
 
 ## 운영 안전 설계 문서
 
