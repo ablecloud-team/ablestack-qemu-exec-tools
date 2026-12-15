@@ -156,7 +156,7 @@ ftctl_xcolo_promote_secondary() (
   if process="$(PYTHONPATH="${BASH_SOURCE[0]%/*}" python3 - "${standby}" 2>/dev/null <<'PYTHON'
 import json
 import sys
-from xcolo_live import Domain, process_identity
+from xcolo_release import Domain, process_identity
 
 print(json.dumps(process_identity(Domain("qemu:///system", sys.argv[1]))))
 PYTHON

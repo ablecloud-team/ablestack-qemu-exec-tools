@@ -117,6 +117,7 @@ if ftctl_xcolo_assert_no_premigrate_filter_mirror_send test transfer; then exit 
 FTCTL_PROFILE_PRIMARY_URI=local
 FTCTL_PROFILE_SECONDARY_URI=remote
 ftctl_xcolo_secondary_domain_name() { echo peer; }
+ftctl_xcolo_qom_get_property() { printf -v "$5" on; }
 ftctl_xcolo_query_colo_mode() { if [[ $1 == local ]];then printf -v "$3" primary;else printf -v "$3" secondary;fi; }
 ftctl_xcolo_primary_channels_ready() { return 0; }
 for n in -1 -1 0 0; do

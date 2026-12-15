@@ -6,6 +6,7 @@ path, and a sink avoids depending on an OS driver to drain the virtual NIC.
 import argparse
 import json
 import os
+import errno
 from pathlib import Path
 import select
 import socket
@@ -95,11 +96,18 @@ def probe(qemu, accel, guarded=True):
                 qmp("cont")
                 after = [send(i) for i in range(3, 10)]
                 mirror_read(peer, after)
-            count = len(errors())
+            initial = errors()
+            count = len(initial)
+            if count and "errno=" in initial[0]:
+                assert all(f"errno={errno.ENOTCONN}" in msg for msg in initial), initial
             time.sleep(.2)
             disconnected = send(10)
             time.sleep(.2)
             assert len(errors()) == count + 1, errors()
+            loss = errors()[-1]
+            if "errno=" in loss:
+                assert any(loss.endswith(f"errno={value}") for value in
+                           (errno.EPIPE, errno.ECONNRESET, errno.ENOTCONN)), loss
             with socket.create_connection(endpoint, timeout=2) as peer:
                 time.sleep(.1)
                 final = send(11)
@@ -111,7 +119,7 @@ def probe(qemu, accel, guarded=True):
             assert original == b"".join(struct.pack("!I", len(pkt)) + pkt for pkt in expected)
             print(json.dumps(dict(accel=accel, guarded=guarded, original=len(expected),
                                   before_connection=count, connected=len(after), reconnected=1,
-                                  diagnostic=errors()[-1])))
+                                  initial=initial, diagnostic=loss)))
         finally:
             tx.close()
             if proc.poll() is None:

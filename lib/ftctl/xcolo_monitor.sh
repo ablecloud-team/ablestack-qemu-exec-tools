@@ -104,7 +104,7 @@ ftctl_xcolo_mirror_transition() {
 
 ftctl_xcolo_monitor_delivery() {
   local vm="$1" generation="$2" failure="$3" ack="$4" last secondary primary_role="" peer_role=""
-  local rx="" prior_rx stalled=0
+  local rx="" prior_rx stalled=0 filter=""
   last="$(ftctl_state_get "$vm" xcolo_mirror_acked 2>/dev/null || true)"
   prior_rx="$(ftctl_state_get "$vm" xcolo_mirror_input 2>/dev/null || true)"
   # TAP tx_packets are host-to-guest packets. Never treat idle TCP as loss.
@@ -116,6 +116,13 @@ ftctl_xcolo_monitor_delivery() {
     rx=""
   fi
   if [[ "$failure" == none && $ack == -1 ]]; then failure=channel_disconnected; fi
+  if [[ "$failure" == none ]]; then
+    if ! ftctl_xcolo_qom_get_property "$FTCTL_PROFILE_PRIMARY_URI" "$vm" /objects/m0 status filter; then
+      failure=filter_unconfirmed
+    elif [[ "$filter" != on && "$filter" != true ]]; then
+      failure=filter_inactive
+    fi
+  fi
   if [[ "$failure" == none && "$last" == "$ack" && "$rx" =~ ^[0-9]+$ && "$prior_rx" =~ ^[0-9]+$ && $rx -gt $prior_rx ]]; then
     stalled="$(ftctl_state_get "$vm" xcolo_mirror_stalled 2>/dev/null || true)"
     [[ "$stalled" =~ ^[0-9]+$ ]] || stalled=0

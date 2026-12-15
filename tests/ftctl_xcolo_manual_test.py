@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -68,6 +69,13 @@ class ManualFence(unittest.TestCase):
             self.check({})
         self.assertEqual(incident.hook(self.vm, 'start', 'begin', '-'), 1)
         self.assertNotIn('cutback_until', json.loads(incident.state_path(self.vm).read_text()))
+
+    def test_installed_peer_identity_import(self):
+        source = (LIB / 'xcolo_promotion.sh').read_text()
+        helper = source.split("<<'PYTHON'", 1)[1].split('\nPYTHON', 1)[0]
+        code = helper.split('print(json.dumps(process_identity', 1)[0]
+        subprocess.run([sys.executable, '-B', '-c', code + '\nassert Domain and process_identity'],
+                       cwd=LIB, check=True)
 
     def test_unrelated_fence_not_overwritten(self):
         path = incident.state_path(self.vm)
