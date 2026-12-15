@@ -185,9 +185,9 @@ ftctl_failover_request() {
     0)
       if [[ "${mode}" == "ft" ]]; then
         if ! ftctl_xcolo_failover "${vm}"; then
-          ftctl_state_set "${vm}" \
-            "protection_state=error" \
-            "last_error=xcolo_failover_failed"
+          local failover_error
+          failover_error="$(ftctl_state_get "$vm" last_error 2>/dev/null || true)"
+          ftctl_state_set "$vm" "protection_state=error" "last_error=${failover_error:-xcolo_failover_failed}"
           ftctl_log_event "failover" "failover.request" "fail" "${vm}" "" \
             "reason=${reason} failover_count=${count} xcolo=failover_failed"
           return 1

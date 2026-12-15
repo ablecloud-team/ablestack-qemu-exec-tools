@@ -115,8 +115,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m unittest tests.ftctl_xcolo_capabilities_test tests.ftctl_xcolo_firewall_test
-          FTCTL_SELFTEST_CASES=selftest_case_xcolo_pair_capabilities bash bin/ablestack_vm_ftctl_selftest.sh
+          python3 -m unittest tests.ftctl_xcolo_capabilities_test tests.ftctl_xcolo_firewall_test tests.ftctl_xcolo_manual_test tests.ftctl_xcolo_monitor_test tests.ftctl_xcolo_online_transfer_test
+          FTCTL_SELFTEST_CASES=selftest_case_xcolo_pair_capabilities,selftest_case_ft_secondary_promotion_uses_single_verified_generation,selftest_case_xcolo_failback_recovers_target_receipt_after_source_reboot,selftest_case_xcolo_pre_guest_gate_warns_closed_chardev_contract bash bin/ablestack_vm_ftctl_selftest.sh
           python3 -m unittest tests.ftctl_dr_export_ownership_test tests.ftctl_dr_disk_shape_test
           python3 -m unittest tests.ftctl_dr_checkpoint_test tests.ftctl_dr_common_baseline_test tests.ftctl_dr_resume_state_test
           bash tests/ftctl_dr_ablestack_remote_rbd_smoke.sh
@@ -169,7 +169,7 @@ jobs:
             cd "$verify_root"
             rpm2cpio "$GITHUB_WORKSPACE/$rpm_path" | cpio -idm --quiet
           )
-          for script in dr_rbd_snapshot.py dr_user_snapshot.py dr_checkpoint.py dr_checkpoint_store.py dr_export_ownership.py dr_ablestack.sh dr_runtime.sh dr_scheduler.sh qcow2_checkpoint.py qcow2_bitmap_baseline.py qcow2_bitmap_backup.py qcow2_bitmap_offline_backup.py qcow2_bitmap_commit.py; do
+          for script in xcolo_manual.py xcolo_monitor.py xcolo_manual.sh xcolo_monitor.sh dr_rbd_snapshot.py dr_user_snapshot.py dr_checkpoint.py dr_checkpoint_store.py dr_export_ownership.py dr_ablestack.sh dr_runtime.sh dr_scheduler.sh qcow2_checkpoint.py qcow2_bitmap_baseline.py qcow2_bitmap_backup.py qcow2_bitmap_offline_backup.py qcow2_bitmap_commit.py; do
             packaged="$verify_root/usr/local/lib/ablestack-qemu-exec-tools/ftctl/$script"
             source="lib/ftctl/$script"
             expected_interpreter='#!/usr/bin/bash'

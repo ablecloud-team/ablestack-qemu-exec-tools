@@ -243,6 +243,8 @@ def observe(vm, request):
         # A release hook from this boot attests process termination and prevents all later starts.
         if recorded["boot_id"] != boot_id():
             return {**result, "fault": "vm_fence_previous_boot"}
+        if recorded.get("manual_secondary"):
+            return {**result, "fault": "expected_stop", "stop_reason": "manual_stop_verified"}
         plan = recorded.get("plan")
         planned = plan and plan.get("fence_id") == recorded["fence_id"]
         return {

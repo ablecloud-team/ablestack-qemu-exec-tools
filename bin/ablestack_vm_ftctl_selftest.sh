@@ -336,6 +336,8 @@ selftest_run_lint() {
     "lib/ftctl/blockcopy.sh"
     "lib/ftctl/standby.sh"
     "lib/ftctl/xcolo.sh"
+    "lib/ftctl/xcolo_manual.sh"
+    "lib/ftctl/xcolo_monitor.sh"
     "lib/ftctl/fencing.sh"
     "lib/ftctl/failover.sh"
     "lib/ftctl/events.sh"
@@ -3109,6 +3111,7 @@ selftest_case_xcolo_primary_filter_binding_defers_to_runtime_validation() (
     return 0
   }
 
+  ftctl_xcolo_assert_no_premigrate_filter_mirror_send() { return 0; }
   # This test isolates filter binding. The channel and activation gates have separate fixtures.
   ftctl_xcolo_gate_before_guest_traffic() { return 0; }
   ftctl_xcolo_activate_primary_filters_after_migrate() { return 0; }
@@ -4338,9 +4341,9 @@ selftest_case_xcolo_pre_guest_gate_warns_closed_chardev_contract() (
     if [[ "${payload}" == *"query-status"* ]]; then
       printf -v "${out_var}" '%s' '{"return":{"running":false,"status":"paused"}}'
     elif [[ "${payload}" == *"query-chardev"* && "${uri}" == "${FTCTL_PROFILE_PRIMARY_URI}" ]]; then
-      printf -v "${out_var}" '%s' '{"return":[{"label":"mirror0","frontend-open":false},{"label":"compare1","frontend-open":true}]}'
+      printf -v "${out_var}" '%s' '{"return":[{"label":"mirror0","frontend-open":false,"filename":"tcp:primary:9103<->secondary:5000"},{"label":"compare1","frontend-open":true}]}'
     elif [[ "${payload}" == *"query-chardev"* ]]; then
-      printf -v "${out_var}" '%s' '{"return":[{"label":"red0","frontend-open":true},{"label":"red1","frontend-open":false}]}'
+      printf -v "${out_var}" '%s' '{"return":[{"label":"red0","frontend-open":true},{"label":"red1","frontend-open":false,"filename":"tcp:secondary:5001<->primary:9104"}]}'
     else
       printf -v "${out_var}" '%s' '{"return":{}}'
     fi
@@ -4357,15 +4360,11 @@ selftest_case_xcolo_pre_guest_gate_warns_closed_chardev_contract() (
   selftest_assert_eq "$(ftctl_state_get "${vm}" "xcolo_pre_guest_traffic_gate")" \
     "ready" "pre-guest gate ready"
   selftest_assert_eq "$(ftctl_state_get "${vm}" "xcolo_pre_guest_traffic_gate_policy")" \
-    "qemu_doc_topology_socket" "pre-guest policy"
-  selftest_assert_eq "$(ftctl_state_get "${vm}" "xcolo_qemu_doc_runtime_frontend")" \
-    "diagnostic_closed" "pre-guest doc frontend diagnostic classification"
-  selftest_assert_eq "$(ftctl_state_get "${vm}" "xcolo_pre_guest_traffic_frontend_contract")" \
-    "diagnostic_closed" "pre-guest frontend diagnostic state"
-  selftest_assert_contains "$(ftctl_state_get "${vm}" "xcolo_pre_guest_traffic_gate_reason")" \
-    "mirror_path_primary_mirror0=present_closed" "pre-guest reason includes mirror0"
-  selftest_assert_contains "$(ftctl_state_get "${vm}" "xcolo_pre_guest_traffic_gate_reason")" \
-    "compare_path_secondary_red1=present_closed" "pre-guest reason includes red1"
+    "qemu_9_2_directional_chardev_contract" "pre-guest policy"
+  selftest_assert_eq "$(ftctl_state_get "${vm}" "xcolo_chardev_contract_strict_frontend_ready")" \
+    "no" "closed output remains diagnostic when backends are connected"
+  selftest_assert_eq "$(ftctl_state_get "${vm}" "xcolo_chardev_contract_ready")" \
+    "yes" "directional contract is required"
 )
 
 selftest_case_xcolo_runtime_validation_reports_pending_convergence() (
@@ -5094,6 +5093,7 @@ selftest_case_xcolo_runtime_reconcile_marks_steady_after_guest_health_recovers()
     return 0
   }
   # shellcheck disable=SC2317
+  ftctl_xcolo_assert_no_premigrate_filter_mirror_send() { return 0; }
   ftctl_xcolo_primary_qemu_log_tail() {
     local out_var="${2}"
     printf -v "${out_var}" '%s' ""
