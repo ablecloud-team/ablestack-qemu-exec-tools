@@ -2,7 +2,7 @@
 
 [FT 개선 Epic #175](https://github.com/ablecloud-team/ablestack-qemu-exec-tools/issues/175) · [기준 커밋 045e8ae](https://github.com/ablecloud-team/ablestack-qemu-exec-tools/commit/045e8ae314805fccd714d1087c85a30b2fcd1360)
 
-이 문서는 구현 전 검토안이다. 새 보호를 시작할 때는 보조 VM이 입력을 받을 수 있는지 확인한다. 페일백을 시작할 때는 어느 VM이 현재 유일한 쓰기 주체인지 확인한다. 두 판단은 독립적이며, 채널 이상을 이유로 펜스를 해제하거나 승격을 허용하지 않는다.
+이 문서는 구현 전 검토안이다. 적용한 변경과 실측값은 [구현 및 검증 결과](epic-175-xcolo-mirror-failback-validation.md)에 기록했다. 새 보호를 시작할 때는 보조 VM이 입력을 받을 수 있는지 확인한다. 페일백을 시작할 때는 어느 VM이 현재 유일한 쓰기 주체인지 확인한다. 두 판단은 독립적이며, 채널 이상을 이유로 펜스를 해제하거나 승격을 허용하지 않는다.
 
 ## 작업 순서
 
