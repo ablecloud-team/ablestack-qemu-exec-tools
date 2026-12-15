@@ -681,6 +681,7 @@ v2k_cloud_target_deploy_params_json() {
   nic_params="$(v2k_cloud_target_nic_request_params_json "${cfg}")"
   jq -nc \
     --arg volumeid "${root_volume_id}" \
+    --arg osid "${V2K_CLOUD_GUEST_OS_ID:-}" \
     --argjson cfg "${cfg}" \
     --argjson owner "${owner_params}" \
     --argjson source_params "${source_params}" \
@@ -704,6 +705,7 @@ v2k_cloud_target_deploy_params_json() {
           end
         )
       + $owner
+      + (if $osid == "" then {} else {osid:$osid} end)
       + (
           if ($nic_params | length) > 0 then
             ($source_params | del(.macaddress))

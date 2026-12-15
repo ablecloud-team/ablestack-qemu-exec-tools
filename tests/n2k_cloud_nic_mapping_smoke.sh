@@ -107,6 +107,12 @@ source_params="$(n2k_cloud_target_source_deploy_params_json "${manifest}")"
 deploy_params="$(n2k_cloud_target_deploy_params_json \
   "${cfg}" "root-volume-1" "false" \
   "$(jq -c '. + {macaddress:"52:54:00:ff:ff:fe"}' <<<"${source_params}")")"
+jq -e 'has("osid") | not' <<<"${deploy_params}" >/dev/null
+guest_os_id="00000000-0000-4000-8000-000000000001"
+deploy_with_guest_os="$(N2K_CLOUD_GUEST_OS_ID="$guest_os_id" n2k_cloud_target_deploy_params_json \
+  "${cfg}" "root-volume-1" "false" \
+  "$(jq -c '. + {macaddress:"52:54:00:ff:ff:fe"}' <<<"${source_params}")")"
+jq -e --arg osid "${guest_os_id}" '.osid == $osid' <<<"${deploy_with_guest_os}" >/dev/null
 jq -e '
   (has("networkids") | not)
   and (has("macaddress") | not)
