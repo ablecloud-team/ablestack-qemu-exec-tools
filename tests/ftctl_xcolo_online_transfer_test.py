@@ -4,12 +4,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib' / 'ftctl'))
 
-from xcolo_cutback import QEMU, incoming_definition
+from xcolo_cutback import QEMU, incoming_definition, transfer
 from xcolo_live import bound_compare_wait, migrate
 from xcolo_mirror import LiveMirrors
 from xcolo_release import ReleaseError, frontend_drive
@@ -131,7 +131,45 @@ class ResumeCutoverTest(unittest.TestCase):
         self.assertFalse(monitor.connected or monitor.active)
 
 
+    @patch('xcolo_live.verify_roots')
+    @patch('xcolo_live.trusted_disks')
+    def test_disconnected_peer_cannot_release_barrier(self, trusted, verify):
+        disk = SimpleNamespace(target='sda', colo='quorum', nbd='replica')
+        trusted.return_value = [disk], {'definition': 'definition'}
+        monitor = ResumeMonitor()
+        real = monitor.qmp
+        def disconnected(command, **args):
+            if command == 'query-chardev':
+                return [dict(label='mirror0', filename='disconnected:tcp:left<->right')]
+            return real(command, **args)
+        monitor.qmp = disconnected
+        with self.assertRaisesRegex(ReleaseError, 'not connected'):
+            migrate(SimpleNamespace(migration_uri='tcp:peer:9200'), monitor)
+        self.assertEqual(monitor.migration, 'cancelled')
+        self.assertFalse(monitor.connected or monitor.active)
+        self.assertNotIn('migrate-continue', [name for name, _ in monitor.calls])
+
+
 class CutbackDefinitionTest(unittest.TestCase):
+    @patch('xcolo_cutback.storage_nodes', return_value={'sda': 'root'})
+    @patch('xcolo_cutback.LiveMirrors')
+    def test_reverse_copy_interruption_preserves_promoted_writer(self, mirrors, nodes):
+        promoted, receiver = Mock(), Mock()
+        receiver.name = 'passive-original'
+        receiver.active.side_effect = [True, False]
+        receiver.qmp.return_value = {'running': False}
+        promoted.qmp.return_value = {'running': True, 'status': 'running'}
+        mirrors.return_value.wait_ready.side_effect = ReleaseError('reverse copy interrupted')
+        with self.assertRaisesRegex(ReleaseError, 'reverse copy interrupted'):
+            transfer(promoted, receiver, [], '192.0.2.10', 11000, 11001, 5)
+        mirrors.return_value.abort.assert_called_once()
+        receiver.virsh.assert_called_once_with('destroy', receiver.name)
+        receiver.qmp.assert_any_call('nbd-server-stop')
+        promoted.qmp.assert_any_call('blockdev-del', **{'node-name': 'ftctl-cutback-sda-nbd'})
+        promoted.virsh.assert_not_called()
+        self.assertNotIn('migrate', [c.args[0] for c in promoted.qmp.call_args_list])
+        self.assertNotIn('cont', [c.args[0] for c in receiver.qmp.call_args_list])
+
     def test_cutback_reports_the_bound_port(self):
         from unittest.mock import Mock
         from xcolo_cutback import reserve_incoming_migration
@@ -158,6 +196,7 @@ class CutbackDefinitionTest(unittest.TestCase):
             '-blockdev', 'driver=quorum,node-name=ftctl-colo-sda,children.0=ftctl-primary-active-sda',
             '-device', 'scsi-hd,id=root,drive=ftctl-colo-sda,serial=123',
             '-chardev', 'socket,id=mirror0',
+            '-object', 'filter-buffer,id=ftctl-ingress,interval=600000000',
             '-object', 'filter-mirror,id=m0',
             '-S',
         ]

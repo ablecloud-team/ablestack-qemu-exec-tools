@@ -127,3 +127,45 @@ ftctl_xcolo_monitor_delivery test gen none 12
 """)
         self.assertEqual(out.count('xcolo.mirror_degraded warn'), 1)
         self.assertEqual(out.count('xcolo.mirror_recovered ok'), 1)
+
+    def test_delayed_peer_never_flushes_or_resumes(self):
+        out = self.shell("""
+ftctl_xcolo_using_live_reprotection() { return 1; }
+ftctl_xcolo_primary_channels_ready() { return 1; }
+ftctl_xcolo_qmp_require_ok() { echo unexpected-qmp; return 1; }
+echo 'filter-buffer,id=ftctl-ingress,netdev=hostnet0' >"$FTCTL_STATE_DIR/start.xml"
+ftctl_state_set test "primary_xml_generated=$FTCTL_STATE_DIR/start.xml"
+if ftctl_xcolo_open_ingress test; then exit 40; fi
+ftctl_state_get test last_error
+""")
+        self.assertIn('xcolo_ingress_not_ready', out)
+        self.assertNotIn('unexpected-qmp', out)
+
+    def test_monitor_defers_recovery_on_idle_or_role_mismatch(self):
+        out = self.shell("""
+FTCTL_PROFILE_PRIMARY_URI=local
+FTCTL_PROFILE_SECONDARY_URI=remote
+ftctl_xcolo_qom_get_property() { printf -v "$5" on; }
+ftctl_xcolo_secondary_domain_name() { echo peer; }
+ftctl_xcolo_query_colo_mode() { printf -v "$3" none; }
+ftctl_xcolo_primary_channels_ready() { return 0; }
+ftctl_xcolo_monitor_delivery test gen none 0
+ftctl_xcolo_monitor_delivery test gen none 0
+if ftctl_xcolo_monitor_delivery test gen errno_32 0; then exit 41; fi
+if ftctl_xcolo_monitor_delivery test gen none 0; then exit 42; fi
+if ftctl_xcolo_monitor_delivery test gen none 13; then exit 43; fi
+ftctl_state_get test xcolo_mirror_health
+""")
+        self.assertEqual(out.count('xcolo.mirror_degraded warn'), 1)
+        self.assertNotIn('xcolo.mirror_recovered', out)
+        self.assertTrue(out.rstrip().endswith('degraded'))
+
+    def test_timeout_never_authorizes_transfer(self):
+        out = self.shell("""
+timeout() { return 124; }
+if ftctl_xcolo_assert_no_premigrate_filter_mirror_send test transfer; then exit 44; fi
+ftctl_state_get test last_error
+""")
+        self.assertIn('log_check_unavailable', out)
+        self.assertIn('xcolo_mirror_check_unavailable', out)
+        self.assertNotIn('premigrate_filter_mirror_send ok', out)
