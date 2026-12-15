@@ -174,6 +174,10 @@ ftctl_load_libs() {
     xcolo_overlay_gc.py
     xcolo_live.py
     xcolo_capabilities.py
+    xcolo_monitor.py
+    xcolo_monitor.sh
+    xcolo_manual.py
+    xcolo_manual.sh
     xcolo_promotion.sh
     xcolo_incident.py
     xcolo_change.py

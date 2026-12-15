@@ -25,7 +25,7 @@ jobs:
         run: bash tests/hangctl_snapshot_protection_smoke.sh
 
       - name: FTCTL X-COLO capability negotiation and firewall lifecycle
-        run: python3 -m unittest tests.ftctl_xcolo_capabilities_test tests.ftctl_xcolo_firewall_test
+        run: python3 -m unittest tests.ftctl_xcolo_capabilities_test tests.ftctl_xcolo_firewall_test tests.ftctl_xcolo_manual_test tests.ftctl_xcolo_monitor_test tests.ftctl_xcolo_online_transfer_test
 
       - name: FTCTL X-COLO handshakes and live reprotection
         env:

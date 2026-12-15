@@ -15,6 +15,9 @@
 # limitations under the License.
 # ---------------------------------------------------------------------
 
+source "${BASH_SOURCE[0]%/*}/xcolo_monitor.sh"
+source "${BASH_SOURCE[0]%/*}/xcolo_manual.sh"
+
 ftctl_xcolo_state_path() {
   local vm="${1-}"
   echo "$(ftctl_state_path "${vm}").xcolo"
@@ -875,6 +878,8 @@ ftctl_xcolo_capture_primary_qemu_log_baseline() {
     "xcolo_primary_qemu_log_health_offset=${offset}" \
     "xcolo_primary_qemu_log_health_baseline_ts=${now}" \
     "xcolo_primary_qemu_log_health_window=baseline"
+  ftctl_state_set "$vm" "xcolo_mirror_health=healthy" "xcolo_mirror_acked=" "xcolo_mirror_input=" "xcolo_mirror_stalled=0"
+  ftctl_xcolo_mirror_scan "$vm" begin || return 1
   ftctl_log_event "colo" "xcolo.primary_qemu_log_baseline" "ok" "${vm}" "" \
     "path=${log_path} offset=${offset}"
   return 0
@@ -933,8 +938,6 @@ ftctl_xcolo_primary_protocol_notice_from_text() {
     detected_notice="colo_message_io_error"
   elif printf '%s\n' "${text}" | grep -Eiq 'Received invalid message'; then
     detected_notice="colo_invalid_message"
-  elif printf '%s\n' "${text}" | grep -Eiq 'filter mirror send failed'; then
-    detected_notice="filter_mirror_send_failed"
   fi
 
   printf -v "${notice_var}" '%s' "${detected_notice}"
@@ -995,6 +998,10 @@ ftctl_xcolo_validate_primary_storage_health() {
   fi
 
   ftctl_xcolo_primary_qemu_log_tail "${vm}" log_tail || true
+  if [[ -z "$reason" ]] && ! ftctl_xcolo_assert_no_premigrate_filter_mirror_send "$vm" health; then
+    reason="$(ftctl_state_get "$vm" last_error || true)"
+    reason="${reason:-xcolo_mirror_check_unavailable}"
+  fi
   ftctl_xcolo_write_debug_file "${vm}" "primary-health-qemu-log-tail.txt" "${log_tail}" || true
   if [[ -n "${log_tail}" ]]; then
     ftctl_xcolo_primary_protocol_notice_from_text "${log_tail}" protocol_notice || true
@@ -4884,89 +4891,7 @@ PY
 }
 
 ftctl_xcolo_primary_filter_mirror_send_errno() {
-  local vm="${1-}"
-  local out="" err="" rc=0
-
-  [[ -n "${vm}" ]] || return 1
-  # shellcheck disable=SC2016
-  ftctl_cmd_run "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC:-15}" out err rc -- \
-    bash -c '
-domain="$1"
-line="$(tail -n 720 "/var/log/libvirt/qemu/${domain}.log" 2>/dev/null |
-  grep -F "filter mirror send failed(" | tail -n 1 || true)"
-if [[ -z "${line}" ]]; then
-  exit 1
-fi
-reason="${line##*filter mirror send failed(}"
-reason="${reason%%)*}"
-case "${reason}" in
-  "Operation not permitted") printf "%s\n" "eperm" ;;
-  "Input/output error") printf "%s\n" "eio" ;;
-  "") printf "%s\n" "unknown" ;;
-  *) printf "%s\n" "${reason//[^A-Za-z0-9_.-]/_}" | tr "[:upper:]" "[:lower:]" ;;
-esac
-' _ "${vm}" || true
-  : "${err}"
-  [[ "${rc}" == "0" && -n "${out}" ]] || return 1
-  printf '%s\n' "${out%%$'\n'*}"
-}
-
-ftctl_xcolo_primary_filter_mirror_send_errno_since_baseline() {
-  local vm="${1-}"
-  local baseline out="" err="" rc=0
-
-  [[ -n "${vm}" ]] || return 1
-  baseline="$(ftctl_state_get "${vm}" "xcolo_primary_qemu_log_baseline_lines" 2>/dev/null || true)"
-  [[ "${baseline}" =~ ^[0-9]+$ ]] || baseline="0"
-  # shellcheck disable=SC2016
-  ftctl_cmd_run "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC:-15}" out err rc -- \
-    bash -c '
-domain="$1"
-baseline="$2"
-line="$(awk -v b="${baseline}" "NR>b && /filter mirror send failed\\(/ { last=\\$0 } END { if (last != \"\") print last }" \
-  "/var/log/libvirt/qemu/${domain}.log" 2>/dev/null || true)"
-if [[ -z "${line}" ]]; then
-  exit 1
-fi
-reason="${line##*filter mirror send failed(}"
-reason="${reason%%)*}"
-case "${reason}" in
-  "Operation not permitted") printf "%s\n" "eperm" ;;
-  "Input/output error") printf "%s\n" "eio" ;;
-  "") printf "%s\n" "unknown" ;;
-  *) printf "%s\n" "${reason//[^A-Za-z0-9_.-]/_}" | tr "[:upper:]" "[:lower:]" ;;
-esac
-' _ "${vm}" "${baseline}" || true
-  : "${err}"
-  [[ "${rc}" == "0" && -n "${out}" ]] || return 1
-  printf '%s\n' "${out%%$'\n'*}"
-}
-
-ftctl_xcolo_assert_no_premigrate_filter_mirror_send() {
-  local vm="${1-}"
-  local phase="${2:-pre_migrate}"
-  local errno
-
-  [[ -n "${vm}" ]] || return 1
-  if errno="$(ftctl_xcolo_primary_filter_mirror_send_errno_since_baseline "${vm}")"; then
-    ftctl_xcolo_capture_qemu_log_tails "${vm}" "$(ftctl_profile_secondary_vm_name_resolved "${vm}")" || true
-    ftctl_state_set "${vm}" \
-      "xcolo_premigrate_filter_mirror_send_failed=yes" \
-      "xcolo_premigrate_filter_mirror_send_errno=${errno}" \
-      "xcolo_premigrate_filter_mirror_send_phase=${phase}" \
-      "xcolo_protocol_failure_phase=premigrate_filter_mirror_send" \
-      "last_error=xcolo_filter_mirror_send_before_migrate"
-    ftctl_log_event "colo" "xcolo.premigrate_filter_mirror_send" "fail" "${vm}" "" \
-      "phase=${phase} errno=${errno} baseline=$(ftctl_state_get "${vm}" "xcolo_primary_qemu_log_baseline_lines" 2>/dev/null || true)"
-    return 1
-  fi
-
-  ftctl_state_set "${vm}" \
-    "xcolo_premigrate_filter_mirror_send_failed=no" \
-    "xcolo_premigrate_filter_mirror_send_phase=${phase}"
-  ftctl_log_event "colo" "xcolo.premigrate_filter_mirror_send" "ok" "${vm}" "" \
-    "phase=${phase} baseline=$(ftctl_state_get "${vm}" "xcolo_primary_qemu_log_baseline_lines" 2>/dev/null || true)"
-  return 0
+  ftctl_xcolo_mirror_scan "$1" inspect
 }
 
 ftctl_xcolo_chardev_label_state() {
@@ -5293,6 +5218,7 @@ ftctl_xcolo_gate_before_guest_traffic() {
     return 1
   fi
 
+  ftctl_xcolo_open_ingress "$vm" || return 1
   ftctl_state_set "${vm}" \
     "xcolo_pre_guest_traffic_gate=ready" \
     "xcolo_pre_guest_traffic_gate_reason=${contract_reason}" \
@@ -5877,15 +5803,7 @@ ftctl_xcolo_refine_primary_role_failure_reason() {
 }
 
 ftctl_xcolo_primary_log_has_filter_mirror_send_failure() {
-  local vm="${1-}"
-  local out="" err="" rc=0
-
-  [[ -n "${vm}" ]] || return 1
-  # shellcheck disable=SC2016
-  ftctl_cmd_run "${FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC:-15}" out err rc -- \
-    bash -c 'tail -n 240 "/var/log/libvirt/qemu/${1}.log" 2>/dev/null | grep -Fq "filter mirror send failed"' _ "${vm}" || true
-  : "${out}${err}"
-  [[ "${rc}" == "0" ]]
+  ftctl_xcolo_mirror_scan "$1" inspect >/dev/null
 }
 
 ftctl_xcolo_domain_xml_has_runtime_markers() {
@@ -7015,7 +6933,9 @@ ftctl_xcolo_prebuilt_primary_stage() {
   ftctl_xcolo_require_pre_migrate_receiver_ready "${vm}" "${secondary_vm}" "pre_migrate_receiver" || return 1
   ftctl_xcolo_require_pre_migrate_runtime_topology_gate "${vm}" "${secondary_vm}" "before_migrate" || return 1
   ftctl_xcolo_record_pre_migrate_materialization_result "${vm}"
+  ftctl_xcolo_assert_no_premigrate_filter_mirror_send "$vm" before_migrate || return 1
   ftctl_xcolo_gate_before_guest_traffic "${vm}" "${secondary_vm}" || return 1
+  ftctl_xcolo_assert_no_premigrate_filter_mirror_send "$vm" transfer || return 1
   ftctl_xcolo_pair_capabilities "${vm}" "${secondary_vm}" transfer || return 1
   ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" \
     "{\"execute\":\"migrate\",\"arguments\":{\"uri\":\"${FTCTL_PROFILE_XCOLO_MIGRATE_URI}\"}}" \
@@ -7245,8 +7165,9 @@ ftctl_xcolo_build_primary_qemu_args() {
   # Keep the primary COLO network topology in the generated QEMU startup
   # commandline. External listeners must not block QEMU command-line parsing;
   # FTCTL gates listener readiness and red0/red1 attachment explicitly before
-  # migration.
-  printf '%s\n' "-S;-chardev;socket,id=compare1,host=0.0.0.0,port=${compare_port},server=on,wait=${compare_wait};-chardev;socket,id=compare0,host=127.0.0.1,port=${compare_local_port},server=on,wait=off;-chardev;socket,id=compare0-0,host=127.0.0.1,port=${compare_local_port};-chardev;socket,id=compare_out,host=127.0.0.1,port=${compare_out_port},server=on,wait=off;-chardev;socket,id=compare_out0,host=127.0.0.1,port=${compare_out_port};-chardev;socket,id=mirror0,host=0.0.0.0,port=${mirror_port},server=on,wait=${mirror_wait};-object;filter-mirror,id=m0,netdev=${netdev_id},queue=tx,outdev=mirror0,insert=behind,position=tail${vnet_hdr_arg};-object;filter-redirector,id=redire0,netdev=${netdev_id},queue=rx,indev=compare_out,insert=behind,position=tail${vnet_hdr_arg};-object;filter-redirector,id=redire1,netdev=${netdev_id},queue=rx,outdev=compare0,insert=behind,position=tail${vnet_hdr_arg};-object;colo-compare,id=comp0,primary_in=compare0-0,secondary_in=compare1,outdev=compare_out0,iothread=iothread1${vnet_hdr_arg}"
+  # migration. The TX buffer uses the stopped virtual clock until the
+  # validated peer is attached. Drain it before allowing guest execution.
+  printf '%s\n' "-S;-chardev;socket,id=compare1,host=0.0.0.0,port=${compare_port},server=on,wait=${compare_wait};-chardev;socket,id=compare0,host=127.0.0.1,port=${compare_local_port},server=on,wait=off;-chardev;socket,id=compare0-0,host=127.0.0.1,port=${compare_local_port};-chardev;socket,id=compare_out,host=127.0.0.1,port=${compare_out_port},server=on,wait=off;-chardev;socket,id=compare_out0,host=127.0.0.1,port=${compare_out_port};-chardev;socket,id=mirror0,host=0.0.0.0,port=${mirror_port},server=on,wait=${mirror_wait};-object;filter-buffer,id=ftctl-ingress,netdev=${netdev_id},queue=tx,insert=behind,position=tail,interval=600000000;-object;filter-mirror,id=m0,netdev=${netdev_id},queue=tx,outdev=mirror0,insert=behind,position=tail${vnet_hdr_arg};-object;filter-redirector,id=redire0,netdev=${netdev_id},queue=rx,indev=compare_out,insert=behind,position=tail${vnet_hdr_arg};-object;filter-redirector,id=redire1,netdev=${netdev_id},queue=rx,outdev=compare0,insert=behind,position=tail${vnet_hdr_arg};-object;colo-compare,id=comp0,primary_in=compare0-0,secondary_in=compare1,outdev=compare_out0,iothread=iothread1${vnet_hdr_arg}"
 }
 
 ftctl_xcolo_build_secondary_qemu_args() {
@@ -11013,6 +10934,7 @@ ftctl_xcolo_execute_handshake_with_nodes() {
   ftctl_xcolo_gate_before_guest_traffic "${vm}" "${secondary_vm}" || return 1
   ftctl_xcolo_resume_primary_before_migrate "${vm}" || return 1
   ftctl_xcolo_wait_primary_premigrate_boot_ready "${vm}" "${secondary_vm}" "" || return 1
+  ftctl_xcolo_assert_no_premigrate_filter_mirror_send "$vm" transfer || return 1
   ftctl_xcolo_pair_capabilities "${vm}" "${secondary_vm}" transfer || return 1
   ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" \
     "{\"execute\":\"migrate\",\"arguments\":{\"uri\":\"${FTCTL_PROFILE_XCOLO_MIGRATE_URI}\"}}" \
@@ -11112,6 +11034,7 @@ ftctl_xcolo_execute_handshake_with_disk_plan() {
     ftctl_xcolo_resume_primary_before_migrate "${vm}" || return 1
   fi
   ftctl_xcolo_wait_primary_premigrate_boot_ready "${vm}" "${secondary_vm}" "${disk_plan}" || return 1
+  ftctl_xcolo_assert_no_premigrate_filter_mirror_send "$vm" transfer || return 1
   ftctl_xcolo_pair_capabilities "${vm}" "${secondary_vm}" transfer || return 1
   if [[ "${live}" == yes ]]; then
     ftctl_state_set "${vm}" "conversion_stage=live_disk_mirroring"
@@ -14912,7 +14835,7 @@ ftctl_xcolo_plan_protect_prebuilt() {
     "last_error="
 
   ftctl_xcolo_capture_primary_qga_baseline "${vm}" || true
-  ftctl_xcolo_capture_primary_qemu_log_baseline "${vm}" || true
+  ftctl_xcolo_capture_primary_qemu_log_baseline "${vm}" || return 1
 
   if [[ "${FTCTL_DRY_RUN}" != "1" ]] && ! ftctl_xcolo_validate_prebuilt_file_pair_sizes "${vm}"; then
     ftctl_state_set "${vm}" \
@@ -15178,7 +15101,7 @@ ftctl_xcolo_plan_protect_block_cold_conversion() {
     "last_error="
 
   ftctl_xcolo_capture_primary_qga_baseline "${vm}" || true
-  ftctl_xcolo_capture_primary_qemu_log_baseline "${vm}" || true
+  ftctl_xcolo_capture_primary_qemu_log_baseline "${vm}" || return 1
 
   if [[ "${FTCTL_DRY_RUN}" == "1" ]]; then
     ftctl_state_set "${vm}" "last_error=xcolo_block_cold_conversion_handshake_not_implemented"
@@ -15287,10 +15210,15 @@ ftctl_xcolo_failover() {
     return 0
   fi
 
-  ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
-    '{"execute":"nbd-server-stop"}' "failover" "secondary.nbd_server_stop" || true
-  ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
-    '{"execute":"x-colo-lost-heartbeat"}' "failover" "secondary.x_colo_lost_heartbeat" || return 1
+  if [[ "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == cloud-managed &&
+        "$(ftctl_state_get "$vm" fencing_state || true)" == manual-fenced ]]; then
+    ftctl_xcolo_manual_promote "$vm" "$secondary_vm" || return 1
+  else
+    ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
+      '{"execute":"nbd-server-stop"}' "failover" "secondary.nbd_server_stop" || true
+    ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
+      '{"execute":"x-colo-lost-heartbeat"}' "failover" "secondary.x_colo_lost_heartbeat" || return 1
+  fi
 
   ftctl_state_set "${vm}" \
     "protection_state=failed_over" \
@@ -16398,26 +16326,47 @@ ftctl_xcolo_recover_promoted_failback_authority() {
   uuid="$(python3 -c 'import sys,xml.etree.ElementTree as ET; print(ET.parse(sys.argv[1]).getroot().findtext("uuid") or "")' "${primary_xml}")" || return 1
   [[ "${uuid}" =~ ${uuid_pattern} ]] || return 1
   ftctl_virsh 6 promoted_uuid err rc -- -c "${FTCTL_PROFILE_SECONDARY_URI}" domuuid "${secondary}" || true
-  [[ "${rc}" == "0" && "${promoted_uuid}" == "${uuid}" ]] || return 1
+  if [[ "$rc" != 0 || "$promoted_uuid" != "$uuid" ]]; then
+    ftctl_xcolo_authority_error "$vm" promotion_identity_mismatch
+    return 1
+  fi
   ftctl_virsh 6 out err rc -- -c "${FTCTL_PROFILE_PRIMARY_URI}" list --name || true
   if [[ "${rc}" != "0" ]] || grep -Fxq "${vm}" <<< "${out}"; then
+    ftctl_xcolo_authority_error "$vm" source_stop_unconfirmed
     return 1
   fi
   ftctl_blockcopy_remote_target_host_user peer peer_user || return 1
   receipt="${FTCTL_XML_BACKUP_DIR}/target-promotions/${uuid}.json"
   ftctl_blockcopy_remote_exec "${peer}" "${peer_user}" out err rc "cat -- $(printf '%q' "${receipt}")" || true
-  [[ "${rc}" == "0" && -n "${out}" ]] || return 1
+  if [[ "$rc" != 0 || -z "$out" ]]; then
+    if [[ $rc == 255 || $rc == 124 ]]; then
+      ftctl_xcolo_authority_error "$vm" promotion_peer_unavailable
+    else
+      ftctl_xcolo_authority_error "$vm" promotion_receipt_missing
+    fi
+    return 1
+  fi
+  local manual_generation current
+  manual_generation="$(ftctl_state_get "$vm" xcolo_manual_generation 2>/dev/null || true)"
+  current="$(ftctl_state_get "$vm" xcolo_overlay_generation 2>/dev/null || true)"
+  if [[ -n "$manual_generation" ]] || jq -e '.fence.method=="manual_block"' <<< "$out" >/dev/null 2>&1; then
+    ftctl_xcolo_check_manual_receipt "$vm" "$secondary" "$current" "$uuid" "$out" "$peer" "$peer_user" || return 1
+  fi
   generation="$(jq -er --arg source "${vm}" --arg target "${secondary}" --arg uuid "${uuid}" '
     select(.source_vm==$source and .secondary_vm==$target and .secondary_uuid==$uuid and
            .source_host_uuid==.fence.source_host_uuid and
            ((.fence.state=="confirmed_off" and .fence.method=="out_of_band") or
-            (.fence.state=="vm_stopped_fenced" and .fence.method=="libvirt_hook" and
+            (((.fence.state=="vm_stopped_fenced" and .fence.method=="libvirt_hook") or
+              (.fence.state=="manual_stopped_fenced" and .fence.method=="manual_block")) and
              .fence.source_vm_uuid==$uuid and .fence.source_vm==$source and .fence.generation==.generation)))
     | .generation | select(startswith("protect-"+$source+"-") and test("^[A-Za-z0-9_.-]{1,170}$"))
-  ' <<< "${out}")" || return 1
+  ' <<< "${out}")" || { ftctl_xcolo_authority_error "$vm" invalid_promotion_receipt; return 1; }
   local fence_state=ipmi-fenced
   if jq -e '.fence.state=="vm_stopped_fenced"' <<< "${out}" >/dev/null; then
     fence_state=vm-fenced
+  elif jq -e '.fence.method=="manual_block"' <<< "$out" >/dev/null; then
+    fence_state=clear
+    ftctl_state_set "$vm" "xcolo_manual_generation=$generation"
   fi
 
   local operation cold_marker
@@ -16530,6 +16479,9 @@ ftctl_xcolo_failback_live() (
   fi
   ftctl_state_set "${vm}" "xcolo_failback_retention_operation=${retention_operation}" || return 1
   incident_status="$(ftctl_state_get "${vm}" fencing_state 2>/dev/null || true)"
+  if [[ "$(ftctl_state_get "$vm" xcolo_manual_generation 2>/dev/null || true)" == "$generation" ]]; then
+    incident_status=vm-fenced
+  fi
   if [[ "${incident_status}" == vm-fenced ]]; then
     python3 "${lib}/xcolo_incident.py" allow-cutback "${vm}" "${generation}" || return 1
   fi
@@ -16556,6 +16508,7 @@ ftctl_xcolo_failback_live() (
   ftctl_state_set "${vm}" "active_side=primary"
   if [[ "${incident_status}" == vm-fenced ]]; then
     python3 "${lib}/xcolo_incident.py" complete-cutback "${vm}" "${generation}" || return 1
+    ftctl_state_set "$vm" xcolo_manual_generation=
   fi
   ftctl_log_event failback xcolo.live_cutback ok "${vm}" "" "generation=${generation}"
   ftctl_xcolo_reprotect_after_cutback "${vm}" "${secondary}"

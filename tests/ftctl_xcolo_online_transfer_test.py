@@ -72,6 +72,8 @@ class ResumeMonitor(Source):
 
     def qmp(self, command, **args):
         result = super().qmp(command, **args)
+        if command == 'query-chardev':
+            return [dict(label=n, filename='tcp:left<->right') for n in ('mirror0', 'compare1')]
         if command == 'qom-list':
             return [{"name": name} for name in self.settings]
         if command == 'qom-get':

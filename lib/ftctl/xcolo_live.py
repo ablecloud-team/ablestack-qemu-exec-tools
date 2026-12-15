@@ -252,6 +252,14 @@ def bound_compare_wait(primary):
           "xcolo_live_compare_scan_ms={expired_scan_cycle}".format(**actual), flush=True)
 
 
+def require_live_channels(primary):
+    channels = {ch["label"]: ch.get("filename", "") for ch in primary.qmp("query-chardev")}
+    for name in ("mirror0", "compare1"):
+        endpoint = channels.get(name, "")
+        if endpoint.startswith("disconnected:") or "<->" not in endpoint:
+            raise ReleaseError(f"live COLO peer not connected: {name}")
+
+
 def migrate(args, primary):
     disks, receipt = trusted_disks(args, primary)
     verify_roots(primary, disks, receipt["definition"])
@@ -288,6 +296,7 @@ def migrate(args, primary):
         start = time.monotonic()
         if primary.qmp("query-status").get("running") is not False:
             raise ReleaseError("the guest is running at the COLO cutover barrier")
+        require_live_channels(primary)
         mirrors.finish()
         attach_replicas(primary, disks)
         network_started = time.monotonic()

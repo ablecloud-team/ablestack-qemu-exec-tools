@@ -594,6 +594,16 @@ ftctl_orchestrator_reconcile_one() {
     return 0
   fi
 
+  if [[ "$protection_state" == colo_running && "$active_side" == primary &&
+        "$transport" == mirroring && -f "$(ftctl_state_path "$vm").mirror" ]]; then
+    local monitor_rc=0
+    ftctl_xcolo_mirror_scan "$vm" active || monitor_rc=$?
+    if ((monitor_rc == 2)); then
+      ftctl_xcolo_mirror_transition "$vm" "$(ftctl_state_get "$vm" xcolo_overlay_generation || true)" check_unavailable || true
+    fi
+    # Keep the active writer unchanged. Do not feed a mirror notice into fencing.
+    ((monitor_rc == 0)) || return 0
+  fi
   case "${transport}" in
     broken|lost|disconnected|rearm-requested|colo_rearming|transient_loss|rearm_backoff)
       ftctl_orchestrator_handle_transport_issue "${vm}" "${mode}" "xcolo_transport_lost" "${peer_host_id}" "${peer_reach}"

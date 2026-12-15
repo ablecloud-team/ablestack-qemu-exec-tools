@@ -21,7 +21,7 @@ QEMU = "http://libvirt.org/schemas/domain/qemu/1.0"
 ET.register_namespace("qemu", QEMU)
 SCSI = re.compile(r"ftctl-colo-([a-z][a-z0-9]+)")
 CHARS = {"mirror0", "compare0", "compare0-0", "compare1", "compare_out", "compare_out0"}
-FILTERS = {"m0", "redire0", "redire1", "comp0"}
+FILTERS = {"ftctl-ingress", "m0", "redire0", "redire1", "comp0"}
 
 
 def argument(options, name):

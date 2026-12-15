@@ -41,6 +41,19 @@ ftctl_xcolo_promotion_trusted_request() {
   [[ "${ownership}" == "0:600" || "${ownership}" == "0:400" ]]
 }
 
+ftctl_xcolo_finalize_manual_receipt() {
+  local receipt="$1" operation="$2" tmp
+  if ! jq -e '.fence.method=="manual_block"' "$receipt" >/dev/null; then return 0; fi
+  tmp="$(mktemp -- "$receipt.XXXXXXXX")" || return 1
+  if jq -e --arg id "$operation" 'select(.operation_id==$id and .secondary_process!=null)
+      | .promotion_state="promoted"' "$receipt" >"$tmp" &&
+      sync -f "$tmp" && mv -fT -- "$tmp" "$receipt" && sync -f "${receipt%/*}"; then
+    return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
+}
+
 ftctl_xcolo_promote_secondary() (
   local standby="${1-}" request="${2-}" manifest source target uuid source_host generation operation fenced_at
   local now lock receipt_dir receipt existing qmp_reply="" rc=0 role="" migration="" temp path_uuid="" _lookup_error=""
@@ -55,7 +68,8 @@ ftctl_xcolo_promote_secondary() (
       | select(.fence.source_host_uuid == .source_host_uuid and (.fence.observed_at | type) == "number")
       | select(
           (.fence.state == "confirmed_off" and .fence.method == "out_of_band") or
-          (.fence.state == "vm_stopped_fenced" and .fence.method == "libvirt_hook" and
+          (((.fence.state=="vm_stopped_fenced" and .fence.method=="libvirt_hook") or
+            (.fence.state=="manual_stopped_fenced" and .fence.method=="manual_block")) and
            .fence.source_vm == .source_vm and .fence.source_vm_uuid == .secondary_uuid and
            .fence.generation == .generation and (.fence.boot_id | uuid) and (.fence.fence_id | uuid) and
            (.fence.stopped_at | type) == "number" and .fence.stopped_at <= .fence.observed_at))
@@ -110,6 +124,7 @@ ftctl_xcolo_promote_secondary() (
         return 1
       fi
       if ftctl_xcolo_promotion_completed "${standby}"; then
+        ftctl_xcolo_finalize_manual_receipt "$receipt" "$operation" || return 1
         ftctl_xcolo_promotion_reply ok already_promoted "${standby}" "${operation}" promoted-secondary
         return 0
       fi
@@ -148,6 +163,10 @@ PYTHON
 )" && [[ -n "${process}" ]]; then
     manifest="$(jq -c --argjson process "${process}" '.secondary_process=$process' <<< "${manifest}")" || return 1
   fi
+  if jq -e '.fence.method=="manual_block"' <<<"$manifest" >/dev/null && [[ -z "$process" ]]; then
+    ftctl_xcolo_promotion_reply fail secondary_process_unconfirmed "$standby" "$operation"
+    return 1
+  fi
   if ! install -d -m 0700 -- "${receipt_dir}" ||
       ! temp="$(mktemp -- "${receipt}.XXXXXXXX")" ||
       ! printf '%s\n' "${manifest}" > "${temp}" ||
@@ -164,6 +183,10 @@ PYTHON
   local attempt
   for ((attempt=0; attempt<8; attempt++)); do
     if ftctl_xcolo_promotion_completed "${standby}"; then
+      ftctl_xcolo_finalize_manual_receipt "$receipt" "$operation" || {
+        ftctl_xcolo_promotion_reply pending promotion_commit_unconfirmed "$standby" "$operation"
+        return 1
+      }
       ftctl_log_event "failover" "xcolo.target_promotion" "ok" "${standby}" "" "generation=${generation} operation=${operation}"
       ftctl_xcolo_promotion_reply ok promoted "${standby}" "${operation}" promoted-secondary
       return 0
