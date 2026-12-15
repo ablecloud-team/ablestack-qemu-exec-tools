@@ -2,7 +2,9 @@
 
 [이슈 #171](https://github.com/ablecloud-team/ablestack-qemu-exec-tools/issues/171) · 분석 기준 [main 3e43f95](https://github.com/ablecloud-team/ablestack-qemu-exec-tools/tree/3e43f95401bd78fef4a9fbfa23ae70849e6fe0cd) · 2026-12-15
 
-원본과 보조 QEMU에 같은 COLO 설정을 적용하고 양쪽에서 확인한 뒤에 초기 상태 전송을 시작한다. 이번 문서는 원인 분석과 구현·검증 계획을 다룬다. 런타임 변경과 실환경 검증은 후속 작업이다.
+원본과 보조 QEMU에 같은 COLO 설정을 적용하고 양쪽에서 확인한 뒤에 초기 상태 전송을 시작한다. 이 문서는 구현 전의 분석과 계획이다. 실제 변경과 버전별 시험 결과는 [검증 기록](issue-171-xcolo-return-path-validation.md)에 정리했다.
+
+> 검증 중 확정한 제품 FT 판정 기준은 10.1.5와 11.1.4다. 10.1.5 미만은 미지원이다. 아래 계획의 9.2.4 항목은 참고 시험으로 분리했다.
 
 ## 확인한 원인
 
