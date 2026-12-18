@@ -1036,8 +1036,41 @@ jobs:
     with:
       source_ref: ${{ inputs.source_ref || github.sha }}
 
+  build-guest-isos:
+    needs: [build-process-tools, build-process-launchers]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.WORKFLOW_SOURCE_REF }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-process-payload
+          path: build/windows-process-payload
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-process-launchers
+          path: build/launchers
+      - name: Build Mold guest installation media
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          test "$(tr -d '\r\n' < build/launchers/SOURCE_COMMIT)" = "$commit"
+          install -m 0755 build/launchers/process-{read,action}-launcher build/
+          sudo apt-get update -qq
+          sudo apt-get install -y genisoimage
+          python3 -m unittest discover -s tests -p process_guest_iso_manifest_test.py -v
+          bash scripts/build-guest-packages.sh build/guest-packages
+          version="process-$GITHUB_RUN_NUMBER-${commit::7}"
+          bash scripts/build-process-guest-isos.sh build/guest-packages build/windows-process-payload build/guest-isos "$version"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mold-guest-isos
+          path: build/guest-isos/*.iso
+          if-no-files-found: error
+
   release:
-    needs: [build-rpm, build-hangctl-rpm, build-ftctl-rpm, build-deb, build-windows, build-v2k-rpm, build-n2k-rpm, build-process-tools, build-process-launchers]
+    needs: [build-rpm, build-hangctl-rpm, build-ftctl-rpm, build-deb, build-windows, build-v2k-rpm, build-n2k-rpm, build-process-tools, build-process-launchers, build-guest-isos]
     runs-on: ubuntu-latest
     # The official path deliberately skips this reusable workflow's build-winpe
     # job because the caller already produced it. Use always() to prevent that
@@ -1051,6 +1084,7 @@ jobs:
         needs['build-ftctl-rpm'].result == 'success' &&
         needs['build-process-tools'].result == 'success' &&
         needs['build-process-launchers'].result == 'success' &&
+        needs['build-guest-isos'].result == 'success' &&
         needs['build-deb'].result == 'success' &&
         needs['build-windows'].result == 'success' &&
         needs['build-v2k-rpm'].result == 'success' &&
@@ -2109,10 +2143,10 @@ jobs:
           echo "${DESC}" >> release_notes.md
           echo >> release_notes.md
 
-          # Build three OS-specific ISOs from staged release content
-          # Each ISO contains only the payload relevant to that operating system.
+          echo '## Mold ISO registration' >> release_notes.md
+          echo 'Select the matching ABLESTACK-Tools-<family>-process-*.iso listed in manifest.json. Upload manifest.json and SHA256SUMS together in Mold.' >> release_notes.md
+          echo >> release_notes.md
 
-          # Each ISO contains only the payload relevant to that operating system.
           PREV_TAG="$(git describe --tags --abbrev=0 "${CURRENT_REF}^" 2>/dev/null || true)"
 
           if [ -z "$PREV_TAG" ]; then
@@ -2324,13 +2358,25 @@ jobs:
           for iso in build/iso/rocky/*.iso build/iso/ubuntu/*.iso build/iso/windows/*.iso; do
             link_plain "${iso}"
           done
-          for winpe_asset in release/winpe/*.iso release/winpe/SHA256SUMS; do
-            if [[ ! -f "${winpe_asset}" ]]; then
-              echo "[ERR] Required WinPE release asset is missing: ${winpe_asset}" >&2
-              exit 2
-            fi
-            link_plain "${winpe_asset}"
+          # Mold requires exactly one guest ISO per family and flat release filenames.
+          guest_dir=dist/mold-guest-isos
+          commit=$(git rev-parse HEAD)
+          python3 scripts/process_guest_iso_manifest.py --root "$guest_dir" \
+            --source-commit "$commit" --workflow-run-id "$GITHUB_RUN_ID" \
+            --version "process-$GITHUB_RUN_NUMBER-${commit::7}"
+          link_plain "$guest_dir/manifest.json"
+          for iso in "$guest_dir"/*.iso release/winpe/*.iso; do
+            link_plain "$iso"
           done
+
+          # Keep WinPE and the standard Tools media verifiable alongside the catalog.
+          {
+            cat "$guest_dir/SHA256SUMS" release/winpe/SHA256SUMS
+            sed -E 's|  [^/]+/|  |' build/iso/SHA256SUMS
+          } > "$OUT_DIR/SHA256SUMS"
+          (cd "$OUT_DIR" && sha256sum -c SHA256SUMS)
+          test "$(wc -c < "$OUT_DIR/manifest.json")" -le 65536
+          test "$(wc -c < "$OUT_DIR/SHA256SUMS")" -le 65536
 
           for ver in 9.6 9.7 9.8 9.9; do
             for rpm in "release/rpm/rpm-rocky${ver}"/ablestack-qemu-exec-tools-*.rpm; do
@@ -2363,8 +2409,8 @@ jobs:
           fi
 
           asset_count="$(find "${OUT_DIR}" -maxdepth 1 -type f | wc -l)"
-          if [[ "${asset_count}" -ne 29 ]]; then
-            echo "[ERR] Expected exactly 29 GitHub Release assets, found ${asset_count}." >&2
+          if [[ "${asset_count}" -ne 34 ]]; then
+            echo "[ERR] Expected exactly 34 GitHub Release assets, found ${asset_count}." >&2
             find "${OUT_DIR}" -maxdepth 1 -type f -printf '%f\n' | sort >&2
             exit 2
           fi
@@ -2386,6 +2432,9 @@ jobs:
           name: release-validation-${{ github.run_number }}
           path: |
             build/iso/**
+            dist/mold-guest-isos/*.iso
+            release/upload-assets/manifest.json
+            release/upload-assets/SHA256SUMS
             release/rpm/rpm-rocky9.*/ablestack-qemu-exec-tools-*.rpm
             release/rpm/hangctl-rpm-rocky9.*/ablestack_vm_hangctl-*.rpm
             release/rpm/ftctl-rpm-rocky9.*/ablestack_vm_ftctl-*.rpm

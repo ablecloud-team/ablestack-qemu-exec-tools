@@ -103,7 +103,11 @@ for required in (
     "sha256sum -c SHA256SUMS",
     "Required WinPE artifact directory was not found",
     "RPM-installed WinPE ISO metadata/link/checksum validation failed.",
-    "Expected exactly 29 GitHub Release assets",
+    "Expected exactly 34 GitHub Release assets",
+    'link_plain "$guest_dir/manifest.json"',
+    'cat "$guest_dir/SHA256SUMS" release/winpe/SHA256SUMS',
+    'cd "$OUT_DIR" && sha256sum -c SHA256SUMS',
+    "python3 scripts/process_guest_iso_manifest.py",
     'ABLESTACK-Tools-rocky${ver}-${VERSION}.iso',
     "GitHub Release asset must be smaller than 2 GiB",
     "-size +2147483647c",
@@ -155,6 +159,7 @@ for dependency in (
     "build-windows",
     "build-v2k-rpm",
     "build-n2k-rpm",
+    "build-guest-isos",
 ):
     result_guard = f"needs['{dependency}'].result == 'success'"
     if result_guard not in release_job:
