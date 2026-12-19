@@ -16019,8 +16019,30 @@ ftctl_xcolo_seal_failback_retention() {
   fi
 }
 
+# A COLO role pair can exist while QGA or storage checks are still pending.
+# Recheck under the per-VM lock; never repeat cutback or attach an old disk.
+ftctl_xcolo_verify_cutback_generation() {
+  local vm="$1" secondary="$2" generation="$3" previous rc=0
+  previous="$(ftctl_state_get "$vm" xcolo_failback_from_generation 2>/dev/null || true)"
+  [[ -n "$secondary" && "$generation" == "protect-$vm-"* &&
+     "$previous" == "protect-$vm-"* && "$generation" != "$previous" &&
+     "$(ftctl_state_get "$vm" xcolo_overlay_generation)" == "$generation" &&
+     "$(ftctl_state_get "$vm" secondary_vm_name)" == "$secondary" ]] || return 1
+  ftctl_xcolo_failback_pair_is_mirroring "$vm" "$secondary" || return 1
+  ftctl_xcolo_validate_pair_runtime "$vm" "$secondary" || rc=$?
+  [[ "$(ftctl_state_get "$vm" xcolo_overlay_generation)" == "$generation" ]] || return 1
+  if (( rc != 0 )); then
+    ftctl_log_event failback reprotect.validation pending "$vm" "$rc" "generation=$generation"
+    return "$rc"
+  fi
+  ftctl_xcolo_mark_runtime_steady_ok "$vm" cutback_recheck || return 1
+  ftctl_log_event failback reprotect.validation ok "$vm" "" "generation=$generation"
+}
+
 ftctl_xcolo_complete_cutback_reprotection() {
   local vm="$1" generation="$2"
+  [[ "$(ftctl_state_get "$vm" xcolo_overlay_generation)" == "$generation" &&
+     "$(ftctl_state_get "$vm" xcolo_steady_state_gate)" == ok ]] || return 1
   ftctl_state_set "${vm}" \
     "active_side=primary" "protection_state=colo_running" "transport_state=mirroring" "fencing_state=clear" \
     "last_error=" "xcolo_failback_stage=complete" "xcolo_failback_retry=" || return 1
@@ -16059,6 +16081,9 @@ ftctl_xcolo_reprotect_after_cutback() {
       released=yes
     fi
     if [[ "${released}" == yes ]] && ftctl_xcolo_failback_pair_is_mirroring "${vm}" "${secondary}"; then
+      if [[ "$(ftctl_state_get "$vm" xcolo_steady_state_gate 2>/dev/null || true)" != ok ]]; then
+        ftctl_xcolo_verify_cutback_generation "$vm" "$secondary" "$generation" || return $?
+      fi
       ftctl_xcolo_complete_cutback_reprotection "${vm}" "${generation}"
       return $?
     fi
@@ -16434,6 +16459,7 @@ ftctl_xcolo_failback_live() (
   secondary="$(ftctl_state_get "${vm}" secondary_vm_name 2>/dev/null || true)"
   if [[ "$(ftctl_state_get "${vm}" active_side 2>/dev/null || true)" == primary ]]; then
     if [[ "$(ftctl_state_get "${vm}" xcolo_failback_stage 2>/dev/null || true)" == complete ]]; then
+      [[ "$(ftctl_state_get "$vm" xcolo_steady_state_gate 2>/dev/null || true)" == ok ]] || return 1
       ftctl_xcolo_failback_pair_is_mirroring "${vm}" "${secondary}" || return $?
       ftctl_xcolo_seal_failback_retention "${vm}"
       return 0
@@ -16531,6 +16557,7 @@ ftctl_xcolo_failback() {
   retry="$(ftctl_state_get "${vm}" xcolo_failback_retry 2>/dev/null || true)"
   secondary="$(ftctl_state_get "${vm}" secondary_vm_name 2>/dev/null || true)"
   if [[ "${side}" == "primary" && "${stage}" == "complete" ]]; then
+    [[ "$(ftctl_state_get "$vm" xcolo_steady_state_gate 2>/dev/null || true)" == ok ]] || return 1
     ftctl_xcolo_failback_pair_is_mirroring "${vm}" "${secondary}" || return $?
     ftctl_xcolo_seal_failback_retention "${vm}"
     return 0
