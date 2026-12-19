@@ -7143,6 +7143,15 @@ PY
   printf -v "${out_var}" '%s' "${netdev}"
 }
 
+# COLO stops and resumes vCPUs on each checkpoint. Avoid repeated KVM
+# ioeventfd registration (and SRCU waits) on both sides of this FT pair.
+ftctl_xcolo_virtio_globals() {
+  local device
+  for device in net scsi serial balloon; do
+    printf -- '-global;virtio-%s-pci.ioeventfd=off;' "$device"
+  done
+}
+
 ftctl_xcolo_build_primary_qemu_args() {
   local netdev_id="${1:-hostnet0}"
   local vm="${2:-${FTCTL_CURRENT_VM:-}}"
@@ -7167,7 +7176,7 @@ ftctl_xcolo_build_primary_qemu_args() {
   # FTCTL gates listener readiness and red0/red1 attachment explicitly before
   # migration. The TX buffer uses the stopped virtual clock until the
   # validated peer is attached. Drain it before allowing guest execution.
-  printf '%s\n' "-S;-chardev;socket,id=compare1,host=0.0.0.0,port=${compare_port},server=on,wait=${compare_wait};-chardev;socket,id=compare0,host=127.0.0.1,port=${compare_local_port},server=on,wait=off;-chardev;socket,id=compare0-0,host=127.0.0.1,port=${compare_local_port};-chardev;socket,id=compare_out,host=127.0.0.1,port=${compare_out_port},server=on,wait=off;-chardev;socket,id=compare_out0,host=127.0.0.1,port=${compare_out_port};-chardev;socket,id=mirror0,host=0.0.0.0,port=${mirror_port},server=on,wait=${mirror_wait};-object;filter-buffer,id=ftctl-ingress,netdev=${netdev_id},queue=tx,insert=behind,position=tail,interval=600000000;-object;filter-mirror,id=m0,netdev=${netdev_id},queue=tx,outdev=mirror0,insert=behind,position=tail${vnet_hdr_arg};-object;filter-redirector,id=redire0,netdev=${netdev_id},queue=rx,indev=compare_out,insert=behind,position=tail${vnet_hdr_arg};-object;filter-redirector,id=redire1,netdev=${netdev_id},queue=rx,outdev=compare0,insert=behind,position=tail${vnet_hdr_arg};-object;colo-compare,id=comp0,primary_in=compare0-0,secondary_in=compare1,outdev=compare_out0,iothread=iothread1${vnet_hdr_arg}"
+  printf '%s\n' "-S;$(ftctl_xcolo_virtio_globals)-chardev;socket,id=compare1,host=0.0.0.0,port=${compare_port},server=on,wait=${compare_wait};-chardev;socket,id=compare0,host=127.0.0.1,port=${compare_local_port},server=on,wait=off;-chardev;socket,id=compare0-0,host=127.0.0.1,port=${compare_local_port};-chardev;socket,id=compare_out,host=127.0.0.1,port=${compare_out_port},server=on,wait=off;-chardev;socket,id=compare_out0,host=127.0.0.1,port=${compare_out_port};-chardev;socket,id=mirror0,host=0.0.0.0,port=${mirror_port},server=on,wait=${mirror_wait};-object;filter-buffer,id=ftctl-ingress,netdev=${netdev_id},queue=tx,insert=behind,position=tail,interval=600000000;-object;filter-mirror,id=m0,netdev=${netdev_id},queue=tx,outdev=mirror0,insert=behind,position=tail${vnet_hdr_arg};-object;filter-redirector,id=redire0,netdev=${netdev_id},queue=rx,indev=compare_out,insert=behind,position=tail${vnet_hdr_arg};-object;filter-redirector,id=redire1,netdev=${netdev_id},queue=rx,outdev=compare0,insert=behind,position=tail${vnet_hdr_arg};-object;colo-compare,id=comp0,primary_in=compare0-0,secondary_in=compare1,outdev=compare_out0,iothread=iothread1${vnet_hdr_arg}"
 }
 
 ftctl_xcolo_build_secondary_qemu_args() {
@@ -7197,7 +7206,7 @@ ftctl_xcolo_build_secondary_qemu_args() {
   # Match the QEMU COLO startup procedure but keep incoming migration deferred.
   # All devices are created at startup; QMP migrate-incoming starts the listener
   # only after FTCTL verifies that secondary PCI/mtree materialization is safe.
-  printf '%s\n' "-chardev;socket,id=red0,host=${connect_ctrl},port=${mirror_port},reconnect-ms=1000;-chardev;socket,id=red1,host=${connect_data},port=${compare_port},reconnect-ms=1000;-object;filter-redirector,id=f1,netdev=${netdev_id},queue=tx,indev=red0${vnet_hdr_arg};-object;filter-redirector,id=f2,netdev=${netdev_id},queue=rx,outdev=red1${vnet_hdr_arg};-object;filter-rewriter,id=rew0,netdev=${netdev_id},queue=all${vnet_hdr_arg};-incoming;${incoming_mode}"
+  printf '%s\n' "$(ftctl_xcolo_virtio_globals)-chardev;socket,id=red0,host=${connect_ctrl},port=${mirror_port},reconnect-ms=1000;-chardev;socket,id=red1,host=${connect_data},port=${compare_port},reconnect-ms=1000;-object;filter-redirector,id=f1,netdev=${netdev_id},queue=tx,indev=red0${vnet_hdr_arg};-object;filter-redirector,id=f2,netdev=${netdev_id},queue=rx,outdev=red1${vnet_hdr_arg};-object;filter-rewriter,id=rew0,netdev=${netdev_id},queue=all${vnet_hdr_arg};-incoming;${incoming_mode}"
 }
 
 ftctl_xcolo_qemu_args_append() {
