@@ -78,9 +78,9 @@ install -m 0644 completions/%{name} %{buildroot}%{_datadir}/bash-completion/comp
 %systemd_post ablestack-vm-ftctl.service
 %systemd_post ablestack-vm-ftctl.timer
 %systemd_post ablestack-vm-ftctl-overlay-gc.timer
-if [ -x /usr/local/bin/ablestack_vm_ftctl_firewalld ]; then
-  /usr/local/bin/ablestack_vm_ftctl_firewalld apply >/dev/null 2>&1 || true
-fi
+# Do not skip the rest of the host post-install checks on registration errors.
+ftctl_firewall_rc=0
+/usr/local/bin/ablestack_vm_ftctl_firewalld apply || ftctl_firewall_rc=$?
 if command -v udevadm >/dev/null 2>&1; then
   udevadm control --reload-rules >/dev/null 2>&1 || true
 fi
@@ -114,7 +114,15 @@ if [ -n "${missing_tools}" ]; then
   echo "WARNING: FTCTL features that rely on those tools may fail until the host stack provides them." >&2
 fi
 
+if [ "$ftctl_firewall_rc" -ne 0 ]; then
+  echo "ERROR: FTCTL firewall registration failed. Check backup and rerun apply." >&2
+  exit "$ftctl_firewall_rc"
+fi
+
 %preun
+if [ "$1" -eq 0 ] && [ -x /usr/local/bin/ablestack_vm_ftctl_firewalld ]; then
+  /usr/local/bin/ablestack_vm_ftctl_firewalld remove || exit 1
+fi
 %systemd_preun ablestack-vm-ftctl.service
 %systemd_preun ablestack-vm-ftctl.timer
 %systemd_preun ablestack-vm-ftctl-overlay-gc.timer
@@ -123,9 +131,6 @@ fi
 %systemd_postun_with_restart ablestack-vm-ftctl.service
 %systemd_postun_with_restart ablestack-vm-ftctl.timer
 %systemd_postun_with_restart ablestack-vm-ftctl-overlay-gc.timer
-if [ "$1" -eq 0 ] && [ -x /usr/local/bin/ablestack_vm_ftctl_firewalld ]; then
-  /usr/local/bin/ablestack_vm_ftctl_firewalld remove >/dev/null 2>&1 || true
-fi
 if command -v udevadm >/dev/null 2>&1; then
   udevadm control --reload-rules >/dev/null 2>&1 || true
 fi

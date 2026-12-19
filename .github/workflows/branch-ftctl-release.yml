@@ -133,6 +133,7 @@ jobs:
           bash tests/ftctl_dr_qcow2_cutover_quiesce_smoke.sh
           bash tests/ftctl_dr_guestprep_preflight_smoke.sh
           bash tests/ftctl_firewalld_no_reload_smoke.sh
+          bash tests/ftctl_firewalld_policy_smoke.sh
           python3 -m unittest \
             tests.ftctl_qcow2_checkpoint_test \
             tests.ftctl_qcow2_bitmap_baseline_test \
