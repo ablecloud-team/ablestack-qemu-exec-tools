@@ -47,6 +47,7 @@ jobs:
           bash tests/hangctl_snapshot_protection_smoke.sh
           bash tests/ftctl_dr_release_tombstone_smoke.sh
           bash tests/ftctl_firewalld_no_reload_smoke.sh
+          bash tests/ftctl_firewalld_policy_smoke.sh
           bash tests/iso_pkg_manager_selection_smoke.sh
       - uses: actions/upload-artifact@v4
         with:

@@ -218,7 +218,7 @@ fi
 
 if [[ -x "${BIN_DIR}/ablestack_vm_ftctl_firewalld" ]]; then
   echo "Applying firewalld service for FTCTL remote NBD range"
-  sudo "${BIN_DIR}/ablestack_vm_ftctl_firewalld" apply || true
+  sudo "${BIN_DIR}/ablestack_vm_ftctl_firewalld" apply
 fi
 
 echo "Installing payloads into ${LIB_TARGET}/payload"

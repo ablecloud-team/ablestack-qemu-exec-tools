@@ -50,6 +50,7 @@ jobs:
       - name: FTCTL firewalld no-reload regression gate
         run: |
           bash tests/ftctl_firewalld_no_reload_smoke.sh
+          bash tests/ftctl_firewalld_policy_smoke.sh
 
       - name: FTCTL scheduler NBD recovery smoke
         run: |
