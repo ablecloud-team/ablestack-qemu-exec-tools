@@ -1814,6 +1814,7 @@ selftest_case_xcolo_failback_reprotects_with_fresh_overlays() (
        ! -f "${standby_active}" && ! -f "${standby_hidden}" ]] ||
       selftest_fail "reprotect would mount an old overlay"
     selftest_assert_file_contains "${old_overlay}" "old blocks"
+    ftctl_state_set source xcolo_steady_state_gate=ok
   }
 
   ftctl_xcolo_failback_block source

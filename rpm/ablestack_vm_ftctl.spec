@@ -119,6 +119,13 @@ if [ "$ftctl_firewall_rc" -ne 0 ]; then
   exit "$ftctl_firewall_rc"
 fi
 
+%posttrans
+# Run after preset and upgrade scriptlets, once the new units are in place.
+/usr/local/lib/ablestack-qemu-exec-tools/ftctl/enable-reconcile.sh || {
+  echo "ERROR: FTCTL automatic reconciliation setup failed" >&2
+  exit 1
+}
+
 %preun
 if [ "$1" -eq 0 ] && [ -x /usr/local/bin/ablestack_vm_ftctl_firewalld ]; then
   /usr/local/bin/ablestack_vm_ftctl_firewalld remove || exit 1

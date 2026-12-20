@@ -157,14 +157,16 @@ install_units_and_config() {
   if [[ -d "${unit_src_dir}" ]]; then
     echo "Installing ${label} systemd units into ${SYSTEMD_UNIT_DIR}"
     sudo mkdir -p "${SYSTEMD_UNIT_DIR}"
-    if ls "${unit_src_dir}"/*.service >/dev/null 2>&1; then
-      sudo cp -a "${unit_src_dir}"/*.service "${SYSTEMD_UNIT_DIR}/"
-      sudo chmod 644 "${SYSTEMD_UNIT_DIR}"/*.service 2>/dev/null || true
-    fi
-    if ls "${unit_src_dir}"/*.timer >/dev/null 2>&1; then
-      sudo cp -a "${unit_src_dir}"/*.timer "${SYSTEMD_UNIT_DIR}/"
-      sudo chmod 644 "${SYSTEMD_UNIT_DIR}"/*.timer 2>/dev/null || true
-    fi
+    local unit target
+    for unit in "${unit_src_dir}"/*.service "${unit_src_dir}"/*.timer; do
+      [[ -f "$unit" ]] || continue
+      target="${SYSTEMD_UNIT_DIR}/${unit##*/}"
+      if [[ -L "$target" && "$(readlink -f "$target")" == /dev/null ]]; then
+        echo "  keeping masked unit: $target"
+        continue
+      fi
+      sudo install -m 0644 "$unit" "$target"
+    done
     sudo systemctl daemon-reload 2>/dev/null || true
   else
     echo "Skipping ${label} systemd units: ${unit_src_dir}"
@@ -221,6 +223,10 @@ if [[ -x "${BIN_DIR}/ablestack_vm_ftctl_firewalld" ]]; then
   sudo "${BIN_DIR}/ablestack_vm_ftctl_firewalld" apply
 fi
 
+if [[ -f "${LIB_TARGET}/ftctl/enable-reconcile.sh" ]]; then
+  sudo bash "${LIB_TARGET}/ftctl/enable-reconcile.sh" || exit 1
+fi
+
 echo "Installing payloads into ${LIB_TARGET}/payload"
 mkdir -p "${LIB_TARGET}/payload"
 if [[ -d "${PAYLOAD_SRC}" ]]; then
@@ -261,7 +267,7 @@ echo "  ablestack_vm_ftctl_selftest"
 echo
 echo "Optional systemd enablement:"
 echo "  systemctl enable --now ablestack-vm-hangctl.timer"
-echo "  systemctl enable --now ablestack-vm-ftctl.timer"
+
 echo
 echo "Notes:"
 echo "  - Payload files are installed under ${LIB_TARGET}/payload"

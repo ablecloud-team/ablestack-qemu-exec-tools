@@ -479,6 +479,26 @@ ftctl_orchestrator_reconcile_one() {
   active_side="$(ftctl_state_get "${vm}" "active_side" 2>/dev/null || echo "${active_side}")"
   fencing_state="$(ftctl_state_get "${vm}" "fencing_state" 2>/dev/null || echo "${fencing_state}")"
 
+  # Older builds recorded complete as soon as both roles appeared.
+  # Never run the generic recovery/teardown path for a serving cutback.
+  if [[ "$mode" == ft && "$active_side" == primary &&
+        "$(ftctl_state_get "$vm" xcolo_steady_state_gate 2>/dev/null || true)" == pending ]]; then
+    local cutback_stage cutback_gen cutback_peer
+    cutback_stage="$(ftctl_state_get "$vm" xcolo_failback_stage 2>/dev/null || true)"
+    if [[ ( "$cutback_stage" == complete && "$protection_state" == colo_running &&
+            "$transport" == mirroring && "$fencing_state" == clear ) ||
+          ( "$cutback_stage" == reprotect && "$protection_state" == pairing &&
+            "$transport" == establishing ) ]]; then
+      cutback_gen="$(ftctl_state_get "$vm" xcolo_overlay_generation 2>/dev/null || true)"
+      cutback_peer="$(ftctl_state_get "$vm" secondary_vm_name 2>/dev/null || true)"
+      ftctl_xcolo_verify_cutback_generation "$vm" "$cutback_peer" "$cutback_gen" || return $?
+      if [[ "$cutback_stage" == reprotect ]]; then
+        ftctl_xcolo_complete_cutback_reprotection "$vm" "$cutback_gen" || return 1
+      fi
+      return 0
+    fi
+  fi
+
   if [[ "${mode}" == "ft" && "${protection_state}" == "pairing" && "${transport}" == "establishing" ]]; then
     ftctl_xcolo_reconcile_pending_runtime "${vm}"
     return 0
