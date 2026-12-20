@@ -20,3 +20,19 @@ FTCTL의 VM 잠금이 잡힌 경우, 실제 원본과 UUID가 다른 경우, 보
 저장 확인을 위해 WAS에서 쓰기 이후 같은 ID를 조회한다.
 전 계층을 계속 보호한 상태에서 주기만 변경한다. 한 계층의 주기를 바꾼 결과로 그 계층만 보호한 성능을 추론할 수 없다.
 응답은 클라이언트가 받은 시각 기준이며 짧은 주기는 CPU 사용량이나 정지 빈도를 늘릴 수 있다.
+
+## 장애 전후 장기 연결 검증
+
+검토용 VM에는 Python 3.9와 websockets 13.1, 관측 장치에는 websocket-client 1.8.0을 사용했다.
+서버의 TCP 18190~18193은 관측 장치에서만 접근할 수 있도록 제한한다.
+실제 사용자 인증 정보는 사용하지 않는다. 격리된 시험 데이터만 사용한다.
+
+```sh
+python3 session_probe.py serve "$GUEST_IP" "$OBSERVER_IP"
+# 별도 관측 장치에서 실행
+python3 session_probe.py probe "$GUEST_IP" 480 >session.log
+python3 check_sessions.py session.log "$FAULT_EPOCH" "$RECOVERED_EPOCH"
+```
+
+서버는 검토용 로그인 쿠키와 HTTP 연결 ID, WebSocket 연결 ID, 일반 TCP 연결 ID, SQLite 연결에 종속된 임시 테이블을 각각 확인한다. DB 연결 확인은 동일 VM의 TCP 처리기가 보유한 SQLite 연결을 대상으로 한다. 외부 DB 제품의 세션이나 실제 사용자 인증을 검증하지 않는다.
+클라이언트는 자동 재접속하지 않는다. 검사에 실패하거나 관측 구간이 짧으면 연결 유지로 판정하지 않는다. 최대 응답 시간과 관측 간격도 기록해 일시 정지와 연결 단절을 구분한다.
