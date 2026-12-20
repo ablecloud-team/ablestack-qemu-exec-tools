@@ -16039,6 +16039,30 @@ ftctl_xcolo_verify_cutback_generation() {
   ftctl_log_event failback reprotect.validation ok "$vm" "" "generation=$generation"
 }
 
+# Only the synchronous live cutback may wait for QGA. Do not replay any
+# transfer or poll inside the periodic reconciler. Keep the VM lock held.
+ftctl_xcolo_wait_live_cutback_validation() {
+  local vm="$1" secondary="$2" generation="$3" rc reason attempt
+  local until_second=$((SECONDS + 120))
+  for ((attempt=0; attempt<=24; attempt++)); do
+    rc=0
+    ftctl_xcolo_verify_cutback_generation "$vm" "$secondary" "$generation" || rc=$?
+    (( rc == 10 )) || return "$rc"
+    reason="$(ftctl_state_get "$vm" xcolo_pending_reason 2>/dev/null || true)"
+    case "${reason#xcolo_}" in
+      primary_guest_health_pending:qga_stabilizing|primary_guest_health_pending:qga_transient_wait) ;;
+      *) return "$rc" ;;
+    esac
+    (( attempt < 24 && SECONDS + 5 < until_second )) || return "$rc"
+    sleep 5 || return 1
+    [[ "$(ftctl_state_get "$vm" xcolo_failback_stage)" == reprotect &&
+       "$(ftctl_state_get "$vm" xcolo_failback_policy)" == block-ft-live-cutback &&
+       "$(ftctl_state_get "$vm" xcolo_handshake_command_state)" == accepted ]] || return 1
+    (( SECONDS < until_second )) || return "$rc"
+  done
+  return 10
+}
+
 ftctl_xcolo_complete_cutback_reprotection() {
   local vm="$1" generation="$2"
   [[ "$(ftctl_state_get "$vm" xcolo_overlay_generation)" == "$generation" &&
@@ -16082,7 +16106,11 @@ ftctl_xcolo_reprotect_after_cutback() {
     fi
     if [[ "${released}" == yes ]] && ftctl_xcolo_failback_pair_is_mirroring "${vm}" "${secondary}"; then
       if [[ "$(ftctl_state_get "$vm" xcolo_steady_state_gate 2>/dev/null || true)" != ok ]]; then
-        ftctl_xcolo_verify_cutback_generation "$vm" "$secondary" "$generation" || return $?
+        if [[ "$policy" == block-ft-live-cutback ]]; then
+          ftctl_xcolo_wait_live_cutback_validation "$vm" "$secondary" "$generation" || return $?
+        else
+          ftctl_xcolo_verify_cutback_generation "$vm" "$secondary" "$generation" || return $?
+        fi
       fi
       ftctl_xcolo_complete_cutback_reprotection "${vm}" "${generation}"
       return $?
@@ -16445,8 +16473,7 @@ ftctl_xcolo_failback_live() (
           "${prior_generation}" == protect-"${vm}"-* &&
           "${generation}" != "${prior_generation}" && -n "${secondary}" ]] &&
         ftctl_xcolo_failback_pair_is_mirroring "${vm}" "${secondary}"; then
-      ftctl_xcolo_validate_pair_runtime "${vm}" "${secondary}" || return $?
-      ftctl_xcolo_mark_runtime_steady_ok "${vm}" runtime_reconcile || return $?
+      ftctl_xcolo_wait_live_cutback_validation "$vm" "$secondary" "$generation" || return $?
       ftctl_xcolo_complete_cutback_reprotection "${vm}" "${generation}"
       return $?
     fi
