@@ -168,13 +168,17 @@ ftctl_cmd_run() {
 
   if command -v timeout >/dev/null 2>&1; then
     (
-      exec 201>&- 2>/dev/null || true
+      # Collect diagnostics only for callers that explicitly sanitize them.
+      { exec 201>&-; } 2>/dev/null || true
+      [[ "${FTCTL_CAPTURE_QGA_ERRORS:-0}" == 1 ]] || exec 2>/dev/null
       timeout --preserve-status "${timeout_sec}" "$@"
     ) >"${tmp_out}" 2>"${tmp_err}" || _rc=$?
     : "${_rc:=0}"
   else
     (
-      exec 201>&- 2>/dev/null || true
+      # Collect diagnostics only for callers that explicitly sanitize them.
+      { exec 201>&-; } 2>/dev/null || true
+      [[ "${FTCTL_CAPTURE_QGA_ERRORS:-0}" == 1 ]] || exec 2>/dev/null
       "$@"
     ) >"${tmp_out}" 2>"${tmp_err}" || _rc=$?
     : "${_rc:=0}"

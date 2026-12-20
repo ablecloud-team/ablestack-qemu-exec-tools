@@ -808,20 +808,85 @@ ftctl_xcolo_colo_role_pending_reason() {
   printf -v "${reason_var}" '%s' "${reason}"
 }
 
+# Include the live domain id as a restart can reuse the same UUID.
+ftctl_xcolo_sample_identity() {
+  local out="" err="" rc=0 gen boot
+  gen="$(ftctl_state_get "$1" xcolo_overlay_generation)" || return 1
+  boot="$(ftctl_state_get "$1" xcolo_bootstrap_generation || true)"
+  [[ -n "$gen" ]] || return 1
+  ftctl_virsh 3 out err rc -- -c "$2" dominfo "$3" || return 1
+  [[ "$rc" == 0 ]] || return 1
+  awk -v gen="$gen/$boot" '/^Id:/ {id=$2} /^UUID:/ {uuid=$2}
+    END {if (id !~ /^[0-9]+$/ || length(uuid)!=36) exit 1; print gen "/" uuid "/" id}' <<<"$out"
+}
+
+ftctl_xcolo_sample_live() {
+  local status_now="" mode_now="" migration_now=""
+  ftctl_xcolo_query_colo_mode "$1" "$2" mode_now || return 1
+  ftctl_xcolo_query_migrate_status "$1" "$2" migration_now || return 1
+  ftctl_xcolo_query_status_name "$1" "$2" status_now || return 1
+  [[ "$mode_now" == "$3" && "$migration_now" == colo && ( "$status_now" == running || "$status_now" == colo ) ]]
+}
+
+ftctl_xcolo_sample_ms() {
+  awk '{printf "%.0f\n", $1*1000}' /proc/uptime
+}
+
+# Only the primary readiness gate uses this policy. Never retry an agent timeout.
+ftctl_xcolo_probe_primary() {
+  local uri="$1" vm="$2" result="" token start interval kind="" probe_rc=""
+  token="$(ftctl_xcolo_sample_identity "$vm" "$uri" "$vm" || true)"
+  start="$(ftctl_xcolo_sample_ms)"
+  for interval in 0 0.047 0.113 0.179 0.241; do
+    if [[ "$interval" != 0 ]]; then
+      (( $(ftctl_xcolo_sample_ms) - start < 3000 )) || break
+      sleep "$interval"
+    fi
+    ftctl_xcolo_query_guest_ping "$uri" "$vm" result kind probe_rc || true
+    if [[ "$result" != yes || "$interval" != 0 ]]; then
+      ftctl_log_event colo xcolo.primary_probe "$kind" "$vm" "$probe_rc" \
+        "identity=$token delay=$interval elapsed_ms=$(( $(ftctl_xcolo_sample_ms) - start ))"
+    fi
+    [[ "$kind" == rejected ]] || break
+    result=no
+    [[ -n "$token" ]] && ftctl_xcolo_sample_live "$uri" "$vm" primary &&
+      [[ "$(ftctl_xcolo_sample_identity "$vm" "$uri" "$vm")" == "$token" ]] || break
+    result=unobserved
+  done
+  if [[ "$result" == yes ]]; then
+    if [[ -z "$token" || "$(ftctl_xcolo_sample_identity "$vm" "$uri" "$vm")" != "$token" ]] ||
+       ! ftctl_xcolo_sample_live "$uri" "$vm" primary; then
+      result=no
+    fi
+  fi
+  printf -v "$3" '%s' "$result"
+  printf -v "$4" '%s' "$token"
+}
+
 ftctl_xcolo_query_guest_ping() {
   local uri="${1-}"
   local vm="${2-}"
   local qga_var="${3}"
   local out="" err="" rc=0
 
+  local FTCTL_CAPTURE_QGA_ERRORS=1
   ftctl_virsh "${FTCTL_XCOLO_QGA_TIMEOUT_SEC:-5}" out err rc -- \
     -c "${uri}" qemu-agent-command "${vm}" '{"execute":"guest-ping"}' || true
-  : "${out}${err}"
-  if [[ "${rc}" == "0" ]]; then
-    printf -v "${qga_var}" '%s' "yes"
+  local category=error
+  case "$rc:$err" in
+    0:*) category=ok ;;
+    124:*|143:*|*:*"timed out"*|*:*timeout*) category=timeout ;;
+    *:*'domain is not running'*) category=rejected ;;
+    *:*'not connected'*|*:*'not configured'*) category=channel_unavailable ;;
+    *:*'failed to get domain'*|*:*'Domain not found'*) category=domain_missing ;;
+  esac
+  [[ -z "${4-}" ]] || printf -v "$4" '%s' "$category"
+  [[ -z "${5-}" ]] || printf -v "$5" '%s' "$rc"
+  if [[ "$category" == ok ]]; then
+    printf -v "$qga_var" '%s' yes
     return 0
   fi
-  printf -v "${qga_var}" '%s' "no"
+  printf -v "$qga_var" '%s' no
   return 1
 }
 
@@ -1118,9 +1183,23 @@ ftctl_xcolo_validate_primary_guest_health() {
     return 0
   fi
 
-  if [[ "${primary_qga}" == "yes" ]]; then
-    success_count="$(ftctl_state_get "${vm}" "xcolo_primary_guest_health_qga_success_count" 2>/dev/null || true)"
-    [[ "${success_count}" =~ ^[0-9]+$ ]] || success_count="0"
+  local sample_key="${4-}" last_key last_ok age
+  pending_since="$(ftctl_state_get "$vm" xcolo_primary_guest_health_pending_since || true)"
+  now="$(ftctl_now_iso8601)"
+  [[ -n "$pending_since" ]] || pending_since="$now"
+  pending_elapsed="$(ftctl_elapsed_since_iso "$pending_since" || echo 0)"
+  [[ "$pending_elapsed" =~ ^[0-9]+$ ]] || pending_elapsed=0
+  success_count="$(ftctl_state_get "$vm" xcolo_primary_guest_health_qga_success_count || true)"
+  [[ "$success_count" =~ ^[0-9]+$ ]] || success_count=0
+  last_key="$(ftctl_state_get "$vm" xcolo_guest_sample_identity || true)"
+  last_ok="$(ftctl_state_get "$vm" xcolo_guest_sample_success || true)"
+  age="$(ftctl_elapsed_since_iso "$last_ok" 2>/dev/null || true)"
+  if [[ "$last_key" != "$sample_key" || ! "$age" =~ ^[0-9]+$ ]] || (( age > 90 )); then
+    success_count=0
+  fi
+  if [[ "$primary_qga" == yes ]] && (( pending_elapsed < pending_timeout )); then
+    ftctl_state_set "$vm" "xcolo_guest_sample_identity=$sample_key" "xcolo_guest_sample_success=$now" \
+      "xcolo_primary_guest_health_pending_since=$pending_since"
     success_count=$((success_count + 1))
     if (( success_count < stable_required )); then
       ftctl_state_set "${vm}" \
@@ -1153,12 +1232,7 @@ ftctl_xcolo_validate_primary_guest_health() {
   fi
 
   if [[ "${policy}" == "required" ]]; then
-    pending_since="$(ftctl_state_get "${vm}" "xcolo_primary_guest_health_pending_since" 2>/dev/null || true)"
-    now="$(ftctl_now_iso8601)"
-    [[ -n "${pending_since}" ]] || pending_since="${now}"
-    pending_elapsed="$(ftctl_elapsed_since_iso "${pending_since}" 2>/dev/null || echo "0")"
-    [[ "${pending_elapsed}" =~ ^[0-9]+$ ]] || pending_elapsed="0"
-
+    [[ "$primary_qga" == unobserved ]] || success_count=0
     if (( pending_elapsed < pending_timeout )); then
       ftctl_state_set "${vm}" \
         "xcolo_primary_guest_health_gate=pending" \
@@ -1168,7 +1242,7 @@ ftctl_xcolo_validate_primary_guest_health() {
         "xcolo_primary_guest_health_elapsed=${pending_elapsed}" \
         "xcolo_primary_guest_health_timeout=${pending_timeout}" \
         "xcolo_primary_guest_health_stable_required=${stable_required}" \
-        "xcolo_primary_guest_health_qga_success_count=0" \
+        "xcolo_primary_guest_health_qga_success_count=$success_count" \
         "xcolo_pending_reason=primary_guest_health_pending:qga_transient_wait"
       ftctl_log_event "colo" "xcolo.primary_guest_health" "pending" "${vm}" "" \
         "policy=${policy} qga=${primary_qga} baseline=${baseline} reason=qga_transient_wait elapsed=${pending_elapsed} timeout=${pending_timeout}"
@@ -4744,6 +4818,53 @@ ftctl_xcolo_require_secondary_startup_materialization_gate() {
   return 1
 }
 
+ftctl_xcolo_same_pair() {
+  local port connected
+  [[ -n "$3" && -n "$4" ]] &&
+    [[ "$(ftctl_xcolo_sample_identity "$1" "$FTCTL_PROFILE_PRIMARY_URI" "$1")" == "$3" ]] &&
+    [[ "$(ftctl_xcolo_sample_identity "$1" "$FTCTL_PROFILE_SECONDARY_URI" "$2")" == "$4" ]] &&
+    ftctl_xcolo_sample_live "$FTCTL_PROFILE_PRIMARY_URI" "$1" primary &&
+    ftctl_xcolo_sample_live "$FTCTL_PROFILE_SECONDARY_URI" "$2" secondary || return 1
+  for port in "${FTCTL_XCOLO_MIRROR_PORT:-9003}" "${FTCTL_XCOLO_COMPARE_PORT:-9004}" \
+              "${FTCTL_XCOLO_COMPARE_LOCAL_PORT:-9001}" "${FTCTL_XCOLO_COMPARE_OUT_PORT:-9005}"; do
+    ftctl_xcolo_local_tcp_state_bool established "$port" connected || return 1
+    [[ "$connected" == yes ]] || return 1
+  done
+}
+
+# Never overwrite the failing sample. Reject mixed failures and changed device sets.
+ftctl_xcolo_pci_sample_valid() {
+  python3 - "$1" "$2" "$3" "$4" <<'PY'
+import json
+import pathlib
+import sys
+
+root, initial, phase, expected = sys.argv[1:]
+
+def devices(label):
+    for side in ("primary", "secondary"):
+        for kind in ("info-qtree", "info-mtree", "info-pci", "live-qemu-argv"):
+            if not (pathlib.Path(root) / f"{side}-{kind}-{label}.txt").read_text().strip():
+                raise SystemExit(1)
+    with (pathlib.Path(root) / f"materialization-pipeline-{label}.json").open() as stream:
+        report = json.load(stream)
+    if report["phase"] != label or report["state"] != ("failed" if label == initial else expected):
+        raise SystemExit(1)
+    rows = report["records"]
+    if not rows or any(not all(row["checks"].values()) or
+                       row["failure_layer"] not in ("", "pci_unassigned") for row in rows):
+        raise SystemExit(1)
+    if report["state"] == "failed" and report["failure_layer"] != "pci_unassigned":
+        raise SystemExit(1)
+    return sorted((row["id"], row["driver"]) for row in rows)
+
+try:
+    sys.exit(int(devices(initial) != devices(phase)))
+except (OSError, KeyError, ValueError, TypeError):
+    sys.exit(1)
+PY
+}
+
 ftctl_xcolo_require_post_migrate_materialization_gate() {
   local vm="${1-}"
   local secondary_vm="${2:-$vm}"
@@ -4754,14 +4875,44 @@ ftctl_xcolo_require_post_migrate_materialization_gate() {
   [[ -n "${vm}" && -n "${secondary_vm}" ]] || return 1
   [[ "${FTCTL_DRY_RUN}" != "1" ]] || return 0
 
-  ftctl_xcolo_capture_live_runtime_topology_one "${vm}" "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" "primary" "${phase}" || true
-  ftctl_xcolo_capture_live_runtime_topology_one "${vm}" "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" "secondary" "${phase}" || true
-  ftctl_xcolo_capture_qemu_proc_args_pair "${vm}" "${secondary_vm}" "${phase}" _ftctl_xcolo_post_primary_argv _ftctl_xcolo_post_secondary_argv || true
-  ftctl_xcolo_analyze_materialization_pipeline "${vm}" "${phase}" "post_migrate_materialization" || true
-  materialization_state="$(ftctl_state_get "${vm}" "xcolo_materialization_pipeline" 2>/dev/null || true)"
-  materialization_layer="$(ftctl_state_get "${vm}" "xcolo_materialization_failure_layer" 2>/dev/null || true)"
-  materialization_path="$(ftctl_state_get "${vm}" "xcolo_materialization_first_missing_path" 2>/dev/null || true)"
-  materialization_reason="$(ftctl_state_get "${vm}" "xcolo_materialization_first_reason" 2>/dev/null || true)"
+  local first="$phase" first_primary first_peer start elapsed attempt=0 delay root
+  first_primary="$(ftctl_xcolo_sample_identity "$vm" "$FTCTL_PROFILE_PRIMARY_URI" "$vm" || true)"
+  first_peer="$(ftctl_xcolo_sample_identity "$vm" "$FTCTL_PROFILE_SECONDARY_URI" "$secondary_vm" || true)"
+  root="$(ftctl_xcolo_debug_dir "$vm")"
+  start="$(ftctl_xcolo_sample_ms)"
+  for delay in 0 0.157 0.283 0.419; do
+    if (( attempt )); then
+      ftctl_xcolo_same_pair "$vm" "$secondary_vm" "$first_primary" "$first_peer" || break
+      (( $(ftctl_xcolo_sample_ms) - start < 20000 )) || break
+      sleep "$delay"
+      phase="${first}_retry${attempt}"
+    fi
+    ftctl_xcolo_capture_live_runtime_topology_one "${vm}" "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" "primary" "${phase}" || true
+    ftctl_xcolo_capture_live_runtime_topology_one "${vm}" "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" "secondary" "${phase}" || true
+    ftctl_xcolo_capture_qemu_proc_args_pair "${vm}" "${secondary_vm}" "${phase}" _ftctl_xcolo_post_primary_argv _ftctl_xcolo_post_secondary_argv || true
+    ftctl_xcolo_analyze_materialization_pipeline "${vm}" "${phase}" "post_migrate_materialization" || true
+    materialization_state="$(ftctl_state_get "${vm}" "xcolo_materialization_pipeline" 2>/dev/null || true)"
+    materialization_layer="$(ftctl_state_get "${vm}" "xcolo_materialization_failure_layer" 2>/dev/null || true)"
+    materialization_path="$(ftctl_state_get "${vm}" "xcolo_materialization_first_missing_path" 2>/dev/null || true)"
+    materialization_reason="$(ftctl_state_get "${vm}" "xcolo_materialization_first_reason" 2>/dev/null || true)"
+    elapsed=$(( $(ftctl_xcolo_sample_ms) - start ))
+    ftctl_log_event colo xcolo.pci_sample "$materialization_state" "$vm" "" \
+      "attempt=$attempt phase=$phase elapsed_ms=$elapsed identity=$first_peer layer=$materialization_layer"
+    if (( attempt )); then
+      if (( elapsed >= 20000 )) || [[ "$materialization_state" != ok && "$materialization_layer" != pci_unassigned ]] ||
+         ! ftctl_xcolo_pci_sample_valid "$root" "$first" "$phase" "$materialization_state" ||
+         ! ftctl_xcolo_same_pair "$vm" "$secondary_vm" "$first_primary" "$first_peer" ||
+         (( $(ftctl_xcolo_sample_ms) - start >= 20000 )); then
+        materialization_state=failed
+        materialization_layer=pci_unassigned
+        materialization_reason=retry_invalid_or_expired
+        break
+      fi
+    fi
+    [[ "$materialization_layer" == pci_unassigned ]] || break
+    ftctl_xcolo_pci_sample_valid "$root" "$first" "$phase" failed || break
+    attempt=$((attempt + 1))
+  done
   if [[ "${materialization_state}" == "failed" \
     && ( "${materialization_layer}" == "qtree_parent_missing" \
       || "${materialization_layer}" == "pci_missing" \
@@ -6075,7 +6226,8 @@ ftctl_xcolo_validate_pair_runtime() {
       primary_qga="off"
       secondary_qga="off"
     else
-      ftctl_xcolo_query_guest_ping "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" primary_qga || true
+      local sample_identity=""
+      ftctl_xcolo_probe_primary "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" primary_qga sample_identity
       ftctl_xcolo_query_guest_ping "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" secondary_qga || true
     fi
 
@@ -6188,7 +6340,7 @@ ftctl_xcolo_validate_pair_runtime() {
       fi
       health_reason=""
       health_rc=0
-      ftctl_xcolo_validate_primary_guest_health "${vm}" "${primary_qga}" health_reason || health_rc=$?
+      ftctl_xcolo_validate_primary_guest_health "${vm}" "${primary_qga}" health_reason "${sample_identity:-}" || health_rc=$?
       case "${health_rc}" in
         0)
           ;;
