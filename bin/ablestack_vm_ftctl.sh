@@ -84,6 +84,7 @@ CLI_XCOLO_COMPARE_PORT=""
 CLI_XCOLO_COMPARE_LOCAL_PORT=""
 CLI_XCOLO_COMPARE_OUT_PORT=""
 CLI_XCOLO_CONTROL_PORT=""
+CLI_CHECKPOINT_MS=""
 CLI_LIMIT=""
 CLI_PUBLIC_KEY=""
 CLI_KEY_COMMENT=""
@@ -443,7 +444,7 @@ Config actions:
     [--xcolo-proxy-endpoint <endpoint>] [--xcolo-nbd-endpoint <endpoint>] \
     [--xcolo-migrate-uri <uri>] [--xcolo-mirror-port <port>] \
     [--xcolo-compare-port <port>] [--xcolo-compare-local-port <port>] \
-    [--xcolo-compare-out-port <port>] [--xcolo-control-port <port>]
+    [--xcolo-compare-out-port <port>] [--xcolo-control-port <port>] [--xcolo-checkpoint-delay-ms <1..60000>]
   ablestack_vm_ftctl config profile-remove --vm <name>
   ablestack_vm_ftctl config profile-show --vm <name> [--json]
 EOF
@@ -671,6 +672,11 @@ parse_args() {
         ;;
       --xcolo-compare-out-port)
         CLI_XCOLO_COMPARE_OUT_PORT="${2-}"
+        shift 2
+        ;;
+      --xcolo-checkpoint-delay-ms)
+        [[ -n "${2-}" ]] || exit "${EXIT_USAGE}"
+        CLI_CHECKPOINT_MS="$2"
         shift 2
         ;;
       --xcolo-control-port)
@@ -1136,7 +1142,7 @@ dispatch() {
             "${CLI_FENCING_IPMI_PRIMARY_USER}" "${CLI_FENCING_IPMI_PRIMARY_PASSWORD}" "${CLI_FENCING_IPMI_PRIMARY_INTERFACE}" \
             "${CLI_FENCING_IPMI_SECONDARY_HOST}" "${CLI_FENCING_IPMI_SECONDARY_PORT}" \
             "${CLI_FENCING_IPMI_SECONDARY_USER}" "${CLI_FENCING_IPMI_SECONDARY_PASSWORD}" "${CLI_FENCING_IPMI_SECONDARY_INTERFACE}" \
-            "${CLI_SECONDARY_SSH_KEY_FILE}"
+            "${CLI_SECONDARY_SSH_KEY_FILE}" "$CLI_CHECKPOINT_MS" || return 2
           ftctl_profile_show_vm "${CLI_VM}" "${CLI_JSON}"
           ;;
         profile-remove)

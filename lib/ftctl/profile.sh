@@ -121,6 +121,23 @@ ftctl_profile_reset() {
   FTCTL_PROFILE_XCOLO_QEMU_ARGS_SECONDARY=""
 }
 
+# A host policy survives profile-remove. Read only a decimal value, never shell code.
+ftctl_profile_checkpoint_ms() {
+  local vm="$1" value="${2-}" policy
+  policy="${FTCTL_CHECKPOINT_DIR:-/etc/ablestack/ftctl-checkpoint.d}/${vm}.ms"
+  if [[ -z "$value" && "$vm" != */* && -e "$policy" ]]; then
+    [[ -f "$policy" && ! -L "$policy" ]] || return 2
+    value="$(cat -- "$policy")" || return 2
+    [[ -n "$value" ]] || return 2
+  fi
+  value="${value:-2000}"
+  if [[ ! "$value" =~ ^[1-9][0-9]{0,4}$ ]] || (( value > 60000 )); then
+    echo "ERROR: FT checkpoint delay must be 1..60000 ms" >&2
+    return 2
+  fi
+  printf '%s\n' "$value"
+}
+
 ftctl_profile_load_vm() {
   local vm="${1-}"
   local path
@@ -129,6 +146,7 @@ ftctl_profile_load_vm() {
   if [[ -f "${path}" ]]; then
     set -a
     # shellcheck source=/dev/null
+    FTCTL_PROFILE_XCOLO_CHECKPOINT_DELAY=""
     source "${path}"
     set +a
     FTCTL_PROFILE_NAME="${FTCTL_PROFILE_NAME:-default}"
@@ -178,7 +196,9 @@ ftctl_profile_load_vm() {
     FTCTL_PROFILE_XCOLO_PRIMARY_DISK_NODE="${FTCTL_PROFILE_XCOLO_PRIMARY_DISK_NODE:-parent0}"
     FTCTL_PROFILE_XCOLO_PARENT_BLOCK_NODE="${FTCTL_PROFILE_XCOLO_PARENT_BLOCK_NODE:-colo-disk0}"
     FTCTL_PROFILE_XCOLO_NBD_NODE="${FTCTL_PROFILE_XCOLO_NBD_NODE:-nbd0}"
-    FTCTL_PROFILE_XCOLO_CHECKPOINT_DELAY="${FTCTL_PROFILE_XCOLO_CHECKPOINT_DELAY:-2000}"
+    if [[ "${FTCTL_PROFILE_MODE}" == ft ]]; then
+      FTCTL_PROFILE_XCOLO_CHECKPOINT_DELAY="$(ftctl_profile_checkpoint_ms "$vm" "$FTCTL_PROFILE_XCOLO_CHECKPOINT_DELAY")" || return 2
+    fi
     FTCTL_PROFILE_XCOLO_QEMU_ARGS_PRIMARY="${FTCTL_PROFILE_XCOLO_QEMU_ARGS_PRIMARY:-}"
     FTCTL_PROFILE_XCOLO_QEMU_ARGS_SECONDARY="${FTCTL_PROFILE_XCOLO_QEMU_ARGS_SECONDARY:-}"
   fi
@@ -260,6 +280,7 @@ ftctl_profile_write_vm() {
   local fencing_ipmi_secondary_password="${30-}"
   local fencing_ipmi_secondary_interface="${31-}"
   local secondary_ssh_key_file="${32-}"
+  local checkpoint_ms="${33-}"
   local path tmp
 
   [[ -n "${vm}" ]] || {
@@ -277,6 +298,17 @@ ftctl_profile_write_vm() {
 
   ftctl_profile_reset
   FTCTL_PROFILE_MODE="${mode}"
+  if [[ "$mode" == ft ]]; then
+    path="$(ftctl_profile_path "$vm")"
+    if [[ -z "$checkpoint_ms" && -f "$path" ]]; then
+      # Do not source the previous profile into the new registration.
+      checkpoint_ms="$(awk -F= '/^FTCTL_PROFILE_XCOLO_CHECKPOINT_DELAY=/{v=substr($0,index($0,"=")+1)} END{sub(/^"/,"",v);sub(/"$/,"",v);print v}' "$path")" || return 2
+    fi
+    FTCTL_PROFILE_XCOLO_CHECKPOINT_DELAY="$(ftctl_profile_checkpoint_ms "$vm" "$checkpoint_ms")" || return 2
+  elif [[ -n "$checkpoint_ms" ]]; then
+    echo "ERROR: checkpoint delay requires ft mode" >&2
+    return 2
+  fi
   FTCTL_PROFILE_SECONDARY_URI="${peer_uri}"
   [[ -n "${profile_name}" ]] && FTCTL_PROFILE_NAME="${profile_name}"
   [[ -n "${disk_map}" ]] && FTCTL_PROFILE_DISK_MAP="${disk_map}"
@@ -317,6 +349,9 @@ ftctl_profile_write_vm() {
   {
     printf 'FTCTL_PROFILE_NAME="%s"\n' "${FTCTL_PROFILE_NAME}"
     printf 'FTCTL_PROFILE_MODE="%s"\n' "${FTCTL_PROFILE_MODE}"
+    if [[ "$mode" == ft ]]; then
+      printf 'FTCTL_PROFILE_XCOLO_CHECKPOINT_DELAY="%s"\n' "$FTCTL_PROFILE_XCOLO_CHECKPOINT_DELAY"
+    fi
     printf 'FTCTL_PROFILE_SECONDARY_URI="%s"\n' "${FTCTL_PROFILE_SECONDARY_URI}"
     if [[ -n "${disk_map}" ]]; then
       printf 'FTCTL_PROFILE_DISK_MAP="%s"\n' "${FTCTL_PROFILE_DISK_MAP}"
@@ -440,9 +475,17 @@ ftctl_profile_show_vm() {
     return 1
   }
 
-  ftctl_profile_load_vm "${vm}"
+  ftctl_profile_load_vm "${vm}" || return 2
+  local requested="" observed=""
+  if [[ "$FTCTL_PROFILE_MODE" == ft ]]; then
+    requested="$FTCTL_PROFILE_XCOLO_CHECKPOINT_DELAY"
+    observed=unknown
+    if [[ "${CLI_COMMAND:-}" == config && "${CLI_ACTION:-}" == profile-show ]] && declare -F ftctl_xcolo_query_primary_checkpoint_delay_value >/dev/null; then
+      observed="$(ftctl_xcolo_query_primary_checkpoint_delay_value "$vm")" || observed=unknown
+    fi
+  fi
   if [[ "${json}" == "1" ]]; then
-    printf '{"command":"config.profile-show","result":"ok","vm":"%s","path":"%s","profile":"%s","mode":"%s","peer_uri":"%s","disk_map":"%s","backend_mode":"%s","provisioning_backend":"%s","provisioning_state":"%s","target_storage_scope":"%s","secondary_vm_name":"%s","fencing_policy":"%s","secondary_target_dir":"%s","secondary_ssh_key_file":"%s","remote_nbd_export_addr":"%s","xcolo_proxy_endpoint":"%s","xcolo_nbd_endpoint":"%s","xcolo_migrate_uri":"%s"}\n' \
+    printf '{"command":"config.profile-show","result":"ok","vm":"%s","path":"%s","profile":"%s","mode":"%s","peer_uri":"%s","disk_map":"%s","backend_mode":"%s","provisioning_backend":"%s","provisioning_state":"%s","target_storage_scope":"%s","secondary_vm_name":"%s","fencing_policy":"%s","secondary_target_dir":"%s","secondary_ssh_key_file":"%s","remote_nbd_export_addr":"%s","xcolo_proxy_endpoint":"%s","xcolo_nbd_endpoint":"%s","xcolo_migrate_uri":"%s","checkpoint_delay_ms":"%s","runtime_checkpoint_delay_ms":"%s"}\n' \
       "${vm}" \
       "$(ftctl__json_escape "${path}")" \
       "$(ftctl__json_escape "${FTCTL_PROFILE_NAME}")" \
@@ -460,9 +503,9 @@ ftctl_profile_show_vm() {
       "$(ftctl__json_escape "${FTCTL_PROFILE_REMOTE_NBD_EXPORT_ADDR}")" \
       "$(ftctl__json_escape "${FTCTL_PROFILE_XCOLO_PROXY_ENDPOINT}")" \
       "$(ftctl__json_escape "${FTCTL_PROFILE_XCOLO_NBD_ENDPOINT}")" \
-      "$(ftctl__json_escape "${FTCTL_PROFILE_XCOLO_MIGRATE_URI}")"
+      "$(ftctl__json_escape "${FTCTL_PROFILE_XCOLO_MIGRATE_URI}")" "$requested" "$observed"
   else
-    printf '%s profile=%s mode=%s peer_uri=%s disk_map=%s backend_mode=%s provisioning_backend=%s provisioning_state=%s target_storage_scope=%s secondary_vm_name=%s fencing_policy=%s secondary_target_dir=%s secondary_ssh_key_file=%s remote_nbd_export_addr=%s xcolo_proxy_endpoint=%s xcolo_nbd_endpoint=%s xcolo_migrate_uri=%s\n' \
+    printf '%s profile=%s mode=%s peer_uri=%s disk_map=%s backend_mode=%s provisioning_backend=%s provisioning_state=%s target_storage_scope=%s secondary_vm_name=%s fencing_policy=%s secondary_target_dir=%s secondary_ssh_key_file=%s remote_nbd_export_addr=%s xcolo_proxy_endpoint=%s xcolo_nbd_endpoint=%s xcolo_migrate_uri=%s checkpoint_delay_ms=%s runtime_checkpoint_delay_ms=%s\n' \
       "${vm}" \
       "${FTCTL_PROFILE_NAME}" \
       "${FTCTL_PROFILE_MODE}" \
@@ -479,7 +522,7 @@ ftctl_profile_show_vm() {
       "${FTCTL_PROFILE_REMOTE_NBD_EXPORT_ADDR}" \
       "${FTCTL_PROFILE_XCOLO_PROXY_ENDPOINT}" \
       "${FTCTL_PROFILE_XCOLO_NBD_ENDPOINT}" \
-      "${FTCTL_PROFILE_XCOLO_MIGRATE_URI}"
+      "${FTCTL_PROFILE_XCOLO_MIGRATE_URI}" "$requested" "$observed"
   fi
 }
 
