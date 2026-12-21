@@ -3554,7 +3554,7 @@ selftest_case_xcolo_baseline_seed_uses_primary_nbd_before_runtime_graph() (
     printf 'REMOTE:%s\n' "${remote_cmd}" >> "${call_log}"
     if [[ "${compare_failed}" == "yes" ]]; then
       printf -v "${out_var}" '%s' ""
-      printf -v "${err_var}" '%s' "baseline_content_compare_failed:sda:Images differ"
+      printf -v "${err_var}" '%0600d\nbaseline_content_compare_failed:sda:rc=1 offset=512' 0
       printf -v "${rc_var}" '%s' "100"
       return 0
     fi
@@ -3571,14 +3571,14 @@ selftest_case_xcolo_baseline_seed_uses_primary_nbd_before_runtime_graph() (
   selftest_assert_file_contains "${call_log}" "MAP:/dev/rbd/rbd/root"
   selftest_assert_file_contains "${call_log}" "qemu-img info --force-share --output=json /dev/rbd/rbd/root"
   selftest_assert_file_contains "${call_log}" "--export-name ftctl-xcolo-seed-primary-vm-sda"
-  selftest_assert_file_contains "${call_log}" "qemu-img convert -p"
+  selftest_assert_file_contains "${call_log}" "qemu-img convert -f"
   selftest_assert_file_contains "${call_log}" "verify_content=yes"
-  selftest_assert_file_contains "${call_log}" "qemu-img compare -q"
-  selftest_assert_file_contains "${call_log}" 'verify_seed "${tmp}"'
+  selftest_assert_file_contains "${call_log}" "qemu-img compare -f"
+  selftest_assert_file_contains "${call_log}" 'extended_l2=on'
 
   selftest_assert_file_contains "${call_log}" "nbd://10.0.0.1:"
   selftest_assert_file_contains "${call_log}" "ftctl-xcolo-seed-primary-vm-sda"
-  selftest_assert_file_contains "${call_log}" "mv -f --"
+  selftest_assert_file_contains "${call_log}" "mv -fT --"
   selftest_assert_eq "$(ftctl_state_get "primary-vm" "xcolo_disk_sda_baseline_seeded")" "true" \
     "baseline seed state"
 
@@ -3774,7 +3774,7 @@ selftest_case_xcolo_baseline_seed_maps_cloud_managed_rbd() (
   selftest_assert_file_contains "${call_log}" "baseline_rbd_map_failed"
   selftest_assert_file_contains "${call_log}" "baseline_rbd_device_missing"
   selftest_assert_file_contains "${call_log}" "rbd unmap"
-  selftest_assert_file_contains "${call_log}" 'qemu-img convert -p -f "${source_format}" -O "${target_format}" "${src_uri}" "${seed_dest}"'
+  selftest_assert_file_contains "${call_log}" 'qemu-img convert -f "${source_format}" -O "${target_format}" "${src_uri}" "${seed_dest}"'
   selftest_assert_eq "$(ftctl_state_get "primary-vm" "xcolo_disk_sda_baseline_seeded")" "true" \
     "cloud-managed RBD baseline seed state"
 )
@@ -3998,7 +3998,7 @@ selftest_case_xcolo_baseline_seed_retries_ssh_transport_failure() (
   # shellcheck disable=SC2317
   ftctl_blockcopy_remote_exec() {
     local out_var="$3" err_var="$4" rc_var="$5" remote_cmd="$6"
-    if ! grep -Fq 'qemu-img convert -p' <<<"${remote_cmd}"; then
+    if ! grep -Fq 'qemu-img convert -f' <<<"${remote_cmd}"; then
       printf 'REMOTE:CLEANUP\n' >> "${call_log}"
       printf -v "${out_var}" '%s' ""
       printf -v "${err_var}" '%s' ""
@@ -4022,7 +4022,7 @@ selftest_case_xcolo_baseline_seed_retries_ssh_transport_failure() (
     "primary-vm" "sda" "/dev/rbd/rbd/root" "raw" "/var/lib/libvirt/images/root.qcow2" "12345"
 
   selftest_assert_file_contains "${call_log}" "REMOTE:COPY:1"
-  selftest_assert_file_contains "${call_log}" "REMOTE:CLEANUP"
+  ! grep -q REMOTE:CLEANUP "${call_log}" || selftest_fail "unscoped seed cleanup"
   selftest_assert_file_contains "${call_log}" "REMOTE:COPY:2"
   selftest_assert_eq "$(ftctl_state_get "primary-vm" "xcolo_disk_sda_baseline_seeded")" "true" \
     "baseline seed retry state"

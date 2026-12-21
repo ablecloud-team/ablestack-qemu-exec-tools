@@ -9691,23 +9691,77 @@ ftctl_xcolo_baseline_seed_is_ssh_failure() {
     'ssh_transport|MaxStartups|Connection (closed|reset|refused|timed out)|kex_exchange_identification|Broken pipe|No route to host|Could not resolve hostname|Permission denied|Host key verification failed'
 }
 
-ftctl_xcolo_baseline_seed_cleanup_remote_tmp() {
-  local host="${1-}"
-  local user="${2-}"
-  local dest="${3-}"
-  local q_dest="" out="" err="" rc=0 remote_cmd=""
+# Sent to the peer via declare -f. Never log payload bytes or NBD URIs.
+ftctl_seed_sector_state() {
+  local result
+  if result=$(qemu-io -r -f "$1" -c "read -P 0 $3 512" "$2" 2>&1); then
+    [[ "$result" == *"read 512/512 bytes"* ]] && { echo zero; return; }
+  elif [[ "$result" == *"Pattern verification failed"* && "$result" == *"read 512/512 bytes"* ]]; then
+    echo nonzero
+    return
+  fi
+  echo unknown
+}
 
-  [[ -n "${host}" && -n "${dest}" ]] || return 0
-  [[ "${dest}" != /dev/* ]] || return 0
-  printf -v q_dest '%q' "${dest}"
-  remote_cmd="$(cat <<EOF
-set -euo pipefail
-dest=${q_dest}
-rm -f -- "\${dest}".ftctl-seed.* >/dev/null 2>&1 || true
-EOF
-)"
-  ftctl_blockcopy_remote_exec "${host}" "${user}" out err rc "${remote_cmd}" || true
-  : "${out}${err}${rc}"
+ftctl_seed_verify() {
+  local message rc offset=unknown src=unknown dst=unknown
+  [[ "$verify_content" == yes ]] || return 0
+  message=$(qemu-img compare -f "$source_format" -F "$target_format" "$src_uri" "$1" 2>&1) && return 0
+  rc=$?
+  if [[ $rc == 1 && $message =~ offset[[:space:]]+([0-9]+) ]]; then
+    offset=${BASH_REMATCH[1]}
+    src=$(ftctl_seed_sector_state "$source_format" "$src_uri" "$offset")
+    dst=$(ftctl_seed_sector_state "$target_format" "$1" "$offset")
+  fi
+  mismatch="baseline_content_compare_failed:$target:rc=$rc offset=$offset source=$src target_sector=$dst mode=$mode"
+  if [[ $src == zero && $dst == nonzero ]]; then zero_failure=yes; fi
+  return 100
+}
+
+ftctl_seed_file() {
+  local tmp size available needed info
+  local -a options=()
+  tmp=$(mktemp -- "$dest.ftctl-seed.XXXXXXXX")
+  # The exit trap runs after local variables go out of scope.
+  owned_seed=$tmp
+  trap 'rm -f -- "$owned_seed"' EXIT
+  if [[ $mode == extended ]]; then
+    options=(-o compat=1.1,cluster_size=65536,extended_l2=on)
+  elif [[ $mode == full ]]; then
+    available=$(df -B1 --output=avail -- "$tmp" | tail -1)
+    needed=$((expected_size + expected_size / 50 + 67108864))
+    if (( available < needed )); then echo "baseline_insufficient_space:$target" >&2; exit 101; fi
+    options=(-S 0 -o preallocation=full,cluster_size=65536)
+  fi
+  qemu-img convert -f "$source_format" -O "$target_format" "${options[@]}" "$src_uri" "$tmp" || {
+    echo "baseline_convert_failed:$target:rc=$? mode=$mode" >&2
+    exit 102
+  }
+  if [[ "$target_format" == qcow2 ]]; then
+    qemu-img check -q -f qcow2 "$tmp" || { echo "baseline_check_failed:$target:rc=$?" >&2; exit 103; }
+  fi
+  info=$(qemu-img info --output=json "$tmp" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("format=%s virtual=%s actual=%s" % (d["format"], d["virtual-size"], d.get("actual-size",0)))')
+  [[ "$info" == "format=$target_format "* ]] || exit 104
+  size=${info#*virtual=}
+  size=${size%% *}
+  if [[ -n "$expected_size" && "$size" != "$expected_size" ]]; then
+    echo "baseline_size_mismatch:$size:$expected_size" >&2
+    exit 96
+  fi
+  if ! ftctl_seed_verify "$tmp"; then
+    if [[ $mode == extended && $zero_failure == yes && $allow_full == 1 && $expected_size =~ ^[1-9][0-9]+$ ]]; then
+      echo "fallback=$mismatch"
+      rm -f -- "$tmp"
+      mode=full
+      ftctl_seed_file
+      return
+    fi
+    echo "$mismatch" >&2
+    exit 100
+  fi
+  mv -fT -- "$tmp" "$dest"
+  trap - EXIT
+  echo "$info mode=$mode"
 }
 
 ftctl_xcolo_seed_secondary_baseline_disk() {
@@ -9810,6 +9864,12 @@ ftctl_xcolo_seed_secondary_baseline_disk() {
   printf -v q_expected_size '%q' "${expected_size}"
   printf -v q_target '%q' "${target}"
   printf -v q_cloud_managed '%q' "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}"
+  local allow_full=0 use_extended=0 started=$SECONDS
+  [[ "${FTCTL_XCOLO_SEED_ALLOW_FULL:-0}" == 1 ]] && allow_full=1
+  if [[ "$source_format" == raw && "$target_format" == qcow2 ]]; then
+    use_extended=1
+    verify_content=yes
+  fi
   remote_cmd="$(cat <<EOF
 set -euo pipefail
 src_uri=${q_src_uri}
@@ -9820,14 +9880,12 @@ source_format=${q_source_format}
 expected_size=${q_expected_size}
 provisioning_backend=${q_cloud_managed}
 verify_content=${verify_content}
-verify_seed() {
-  local compare_error
-  [[ "\${verify_content}" == "yes" ]] || return 0
-  compare_error="\$(qemu-img compare -q -f "\${source_format}" -F "\${target_format}" "\${src_uri}" "\$1" 2>&1)" || {
-    printf 'baseline_content_compare_failed:%s:%s\n' "\${target}" "\${compare_error}" >&2
-    return 100
-  }
-}
+export LC_ALL=C
+allow_full=$allow_full
+mode=default
+zero_failure=no
+mismatch=""
+$(declare -f ftctl_seed_sector_state ftctl_seed_verify ftctl_seed_file)
 seed_dest="\${dest}"
 mapped_device=""
 mapped_by_ftctl=0
@@ -9875,8 +9933,8 @@ elif [[ ! -e "\${dest}" ]]; then
   exit 95
 fi
 if [[ "\${dest}" == /dev/* ]]; then
-  qemu-img convert -p -f "\${source_format}" -O "\${target_format}" "\${src_uri}" "\${seed_dest}"
-  verify_seed "\${seed_dest}"
+  qemu-img convert -f "\${source_format}" -O "\${target_format}" "\${src_uri}" "\${seed_dest}"
+  ftctl_seed_verify "\${seed_dest}" || { echo "\$mismatch" >&2; exit 100; }
   info="\$(qemu-img info --force-share --output=json "\${seed_dest}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("format=%s virtual=%s actual=%s" % (d.get("format",""), d.get("virtual-size",""), d.get("actual-size","")))' )"
   if [[ "\${mapped_by_ftctl}" == "1" && -n "\${mapped_device}" ]]; then
     trap - EXIT
@@ -9889,23 +9947,12 @@ if [[ "\${dest}" == /dev/* ]]; then
   echo "\${info}"
 else
   mkdir -p "\$(dirname "\${dest}")"
-  tmp="\${dest}.ftctl-seed.\$\$"
-  rm -f -- "\${tmp}" >/dev/null 2>&1 || true
-  qemu-img convert -p -f "\${source_format}" -O "\${target_format}" "\${src_uri}" "\${tmp}"
-  if [[ -n "\${expected_size}" ]]; then
-    tmp_size="\$(qemu-img info --force-share --output=json "\${tmp}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("virtual-size",""))')"
-    if [[ "\${tmp_size}" != "\${expected_size}" ]]; then
-      echo "baseline_size_mismatch:\${tmp_size}:\${expected_size}" >&2
-      rm -f -- "\${tmp}" >/dev/null 2>&1 || true
-      exit 96
-    fi
+  if [[ $use_extended == 1 ]]; then
+    # GFS2_SUPER_MAGIC. Coreutils may print "gfs/gfs2" for %T.
+    fs_magic=\$(stat -f -c %t -- "\$(dirname "\$dest")")
+    if [[ "\$fs_magic" == 1161970 ]]; then mode=extended; fi
   fi
-  verify_seed "\${tmp}" || {
-    rm -f -- "\${tmp}"
-    exit 100
-  }
-  mv -f -- "\${tmp}" "\${dest}"
-  qemu-img info --force-share --output=json "\${dest}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("format=%s virtual=%s actual=%s" % (d.get("format",""), d.get("virtual-size",""), d.get("actual-size","")))'
+  ftctl_seed_file
 fi
 EOF
 )"
@@ -9929,6 +9976,11 @@ EOF
     detail="$(ftctl_xcolo_compact_log_value "${err:-${out}}")"
     if [[ "${rc}" == "0" ]]; then
       last_failure_class=""
+      break
+    fi
+    if [[ "$rc" == 100 ]]; then
+      last_failure_class=content_compare
+      detail="$(ftctl_xcolo_compact_log_value "$(grep '^baseline_content_compare_failed:' <<<"$err" | tail -1 || true)")"
       break
     fi
     if [[ "${detail}" == baseline_size_mismatch:* ]]; then
@@ -9958,7 +10010,6 @@ EOF
       ftctl_log_event "colo" "block_conversion.baseline_seed.copy.ssh_fail" "fail" "${vm}" "${rc}" \
         "target=${target} secondary_dest=${secondary_dest} attempt=${attempt}/${attempts} remote_host=${remote_host} error=${detail}"
       if (( attempt < attempts )); then
-        ftctl_xcolo_baseline_seed_cleanup_remote_tmp "${remote_host}" "${remote_user}" "${secondary_dest}"
         retry_delay="$(ftctl_xcolo_baseline_seed_retry_delay "${attempt}")"
         ftctl_log_event "colo" "block_conversion.baseline_seed.copy.retry" "ok" "${vm}" "" \
           "target=${target} secondary_dest=${secondary_dest} attempt=${attempt}/${attempts} next_attempt=$((attempt + 1)) sleep=${retry_delay}"
@@ -9985,9 +10036,8 @@ EOF
     return 1
   fi
   if [[ "${rc}" != "0" ]]; then
-    detail="$(ftctl_xcolo_compact_log_value "${err:-${out}}")"
     ftctl_log_event "colo" "block_conversion.baseline_seed.copy.final_fail" "fail" "${vm}" "${rc}" \
-      "target=${target} secondary_dest=${secondary_dest} attempts=${attempts} failure_class=${last_failure_class:-copy} error=${detail}"
+      "target=${target} secondary_dest=${secondary_dest} attempts=${attempt} elapsed=$((SECONDS-started)) failure_class=${last_failure_class:-copy} error=${detail}"
     ftctl_log_event "colo" "block_conversion.baseline_seed.copy" "fail" "${vm}" "${rc}" \
       "target=${target} secondary_dest=${secondary_dest} error=${detail}"
     case "${last_failure_class}" in
@@ -10016,6 +10066,9 @@ EOF
     return 1
   fi
 
+  if [[ "$out" == fallback=* ]]; then
+    ftctl_log_event colo block_conversion.baseline_seed.fallback ok "$vm" "" "${out%%$'\n'*}"
+  fi
   seed_info="$(printf '%s\n' "${out}" | tail -n1 | tr -d '\r')"
   seed_format="$(printf '%s\n' "${seed_info}" | sed -n 's/.*format=\([^[:space:]]*\).*/\1/p')"
   seed_virtual="$(printf '%s\n' "${seed_info}" | sed -n 's/.*virtual=\([^[:space:]]*\).*/\1/p')"
@@ -10047,7 +10100,7 @@ EOF
     "xcolo_disk_${suffix}_secondary_baseline_actual_size=${seed_actual}" \
     "xcolo_disk_${suffix}_secondary_baseline_target_format=${target_format}"
   ftctl_log_event "colo" "block_conversion.baseline_seed.copy" "ok" "${vm}" "" \
-    "target=${target} secondary_dest=${secondary_dest} attempt=${attempt}/${attempts} format=${seed_format} graph_format=${seed_graph_format} virtual=${seed_virtual} actual=${seed_actual} content_verified=${verify_content}"
+    "target=${target} secondary_dest=${secondary_dest} attempt=${attempt}/${attempts} format=${seed_format} graph_format=${seed_graph_format} virtual=${seed_virtual} actual=${seed_actual} content_verified=${verify_content} elapsed=$((SECONDS-started)) mode=${seed_info##*mode=}"
 }
 
 ftctl_xcolo_collect_disk_binding_on_uri() {
