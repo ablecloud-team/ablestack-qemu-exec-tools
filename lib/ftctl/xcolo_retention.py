@@ -206,7 +206,17 @@ def save_live_member(disk):
         fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         os.close(fd)
         try:
-            command("cp", "--reflink=auto", "--sparse=always", "--", str(source), str(stage), timeout=1200)
+            # A thick file can contain very little guest data. Use QCOW2's
+            # allocation map instead of scanning every byte for zero runs.
+            image = json.loads(command("qemu-img", "info", "--output=json", str(source), timeout=60))
+            if (image.get("format") != "qcow2" or image.get("virtual-size") != disk["size"]
+                    or image.get("snapshots") or image.get("encrypted") or image.get("dirty-flag")
+                    or any(key in image.get("format-specific", {}).get("data", {})
+                           for key in ("bitmaps", "data-file", "encrypt"))):
+                raise ReleaseError("unsupported live recovery image metadata")
+            command("qemu-img", "convert", "-f", "qcow2", "-O", "qcow2", "-o",
+                    "compat=1.1,extended_l2=on", str(source), str(stage), timeout=1200)
+            command("qemu-img", "check", "-q", "-f", "qcow2", str(stage), timeout=120)
             sync_path(stage)
             os.link(stage, backup, follow_symlinks=False)
         finally:
@@ -214,7 +224,7 @@ def save_live_member(disk):
         sync_path(backup.parent)
     if fingerprint(source) != disk["source_fingerprint"] or not identity_matches(backup, identity(backup)):
         raise ReleaseError("original or retained live failback disk changed during capture")
-    command("qemu-img", "compare", "-q", str(source), str(backup), timeout=1200)
+    command(sys.executable, str(Path(__file__).with_name("xcolo_verify.py")), "--pair", "qcow2", "qcow2", str(source), str(backup), timeout=75)
     disk["identity"] = identity(backup)
 
 
@@ -415,7 +425,7 @@ def move(record, root, pool, peers):
                 identity(destination)
                 destination.unlink()
             command("qemu-img", "convert", "-f", "qcow2", "-O", "qcow2", str(source), str(destination), timeout=3600)
-            command("qemu-img", "compare", "-q", str(source), str(destination), timeout=1200)
+            command(sys.executable, str(Path(__file__).with_name("xcolo_verify.py")), "--pair", "qcow2", "qcow2", str(source), str(destination), timeout=75)
             command("qemu-img", "check", "-q", str(destination), timeout=120)
             copied = json.loads(command("qemu-img", "info", "--output=json", str(destination)))
             if copied.get("backing-filename") or copied.get("virtual-size") != record["disks"][target]["size"]:

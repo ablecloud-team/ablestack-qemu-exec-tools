@@ -37,6 +37,23 @@ class Source:
 
 
 class LiveMirrorTest(unittest.TestCase):
+    def test_per_disk_stall(self):
+        source = Source()
+        mirrors = LiveMirrors(source)
+        mirrors.start('a', 'a1', 'a2')
+        mirrors.start('b', 'b1', 'b2')
+        source.active['a'].update(ready=False, offset=1)
+        source.active['b'].update(ready=False, offset=1)
+        def poll(probe, message, timeout):
+            self.assertEqual(timeout, 7200)
+            self.assertFalse(probe())
+            clock.return_value = 101
+            source.active['b']['offset'] = 2
+            with self.assertRaisesRegex(ReleaseError, 'a: online disk mirror stalled'):
+                probe()
+        with patch('xcolo_mirror.time.monotonic', return_value=0) as clock, patch('xcolo_mirror.wait_for', poll):
+            mirrors.wait_ready(100)
+
     def test_cutover_flushes_every_background_mirror_before_dismissing(self):
         qmp = Source()
         mirrors = LiveMirrors(qmp)
@@ -216,3 +233,36 @@ class CutbackDefinitionTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CutbackProbeTest(unittest.TestCase):
+    @patch("xcolo_live.verify_roots")
+    @patch("xcolo_live.trusted_disks")
+    def test_lost_ack_requires_complete_unattached_graph(self, trusted, verify):
+        from xcolo_live import verify_cutback_attach
+        guest = Mock()
+        receipt = {"live_cutback": True, "definition": "xml"}
+        trusted.return_value = ([SimpleNamespace(colo=name) for name in ("sda", "sdb")], receipt)
+        answers = {"query-status": {"status": "paused"}, "query-colo-status": {"mode": "none"},
+                   "query-block-jobs": [], "query-jobs": [], "query-block-exports": []}
+        guest.qmp.side_effect = answers.__getitem__
+        graph = guest.graph.return_value
+        graph.children.return_value = set()
+        graph.roots = {"sda", "sdb"}
+        verify_cutback_attach(None, guest)
+        verify.assert_called_once()
+        graph.roots.remove("sdb")
+        with self.assertRaises(ReleaseError):
+            verify_cutback_attach(None, guest)
+        graph.roots.add("sdb")
+        graph.children.return_value = {"nbd"}
+        with self.assertRaises(ReleaseError):
+            verify_cutback_attach(None, guest)
+        graph.children.return_value = set()
+        answers["query-block-exports"] = [{}]
+        with self.assertRaises(ReleaseError):
+            verify_cutback_attach(None, guest)
+        answers["query-block-exports"] = []
+        receipt["live_cutback"] = False
+        with self.assertRaises(ReleaseError):
+            verify_cutback_attach(None, guest)

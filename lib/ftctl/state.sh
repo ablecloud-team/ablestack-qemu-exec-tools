@@ -476,7 +476,13 @@ ftctl_state_cloud_ft_unprotect_blocker() (
   shopt -s nullglob
   overlays=( "$(ftctl_xcolo_block_runtime_dir "${vm}")"/primary-active*.qcow2 )
   if (( ${#overlays[@]} > 0 )); then
-    printf '%s\n' primary_ft_overlay_unsettled
+    # Legacy cold recovery: only accept a separately reconciled, independently
+    # preserved disk set bound to this exact process and generation.
+    if ! python3 "${FTCTL_LIB_BASE}/ftctl/xcolo_settlement.py" verify "$vm" \
+        "$(ftctl_state_get "$vm" xcolo_overlay_generation)" "${FTCTL_BLOCKCOPY_TARGET_BASE_DIR}" \
+        "${FTCTL_XML_BACKUP_DIR}" >/dev/null 2>&1; then
+      printf '%s\n' primary_ft_overlay_unsettled
+    fi
   fi
 )
 

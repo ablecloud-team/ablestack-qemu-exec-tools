@@ -1,5 +1,7 @@
 """Mirror writable QEMU block backends while their guest is running."""
 
+import time
+
 from xcolo_release import ReleaseError, wait_for
 
 
@@ -23,8 +25,9 @@ class LiveMirrors:
         )
         self.running.add(job_id)
 
-    def ready(self):
-        jobs = self.jobs()
+    def ready(self, jobs=None):
+        if jobs is None:
+            jobs = self.jobs()
         for name in self.running:
             job = jobs.get(name)
             if job is None or job.get("io-status") != "ok" or job.get("paused"):
@@ -32,7 +35,24 @@ class LiveMirrors:
         return all(jobs[name]["ready"] for name in self.running)
 
     def wait_ready(self, timeout):
-        wait_for(self.ready, "online disk mirrors did not converge", timeout)
+        # Fail a stalled member even when another disk continues to progress.
+        progress = {name: (-1, time.monotonic()) for name in self.running}
+
+        def converged():
+            jobs = self.jobs()
+            if self.ready(jobs):
+                return True
+            now = time.monotonic()
+            for name, (highest, changed) in progress.items():
+                job = jobs[name]
+                offset = job.get("offset", 0)
+                if job["ready"] or offset > highest:
+                    progress[name] = max(highest, offset), now
+                elif now - changed >= timeout:
+                    raise ReleaseError(f"{name}: online disk mirror stalled")
+            return False
+
+        wait_for(converged, "online disk mirrors did not converge", 7200)
 
     def finish(self):
         # Non-forced cancellation after READY performs a final flush without

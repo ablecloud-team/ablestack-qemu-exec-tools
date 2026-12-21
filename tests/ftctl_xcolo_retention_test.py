@@ -91,7 +91,10 @@ class FailbackRetentionTest(unittest.TestCase):
             generation = f"protect-{vm}-original"
 
             def tool(name, *args, timeout):
-                if name == "cp":
+                self.assertNotEqual(name, "cp")
+                if args[0] == "info":
+                    return '{"format":"qcow2","virtual-size":1073741824}'
+                if args[0] == "convert":
                     Path(args[-1]).write_bytes(Path(args[-2]).read_bytes())
                 return ""
 
@@ -100,7 +103,7 @@ class FailbackRetentionTest(unittest.TestCase):
                 source.write_bytes(b"partial live transfer data")
                 retry = retention.capture_live(root, vm, "ftctl-before-failback-LIVE0002", generation, xml, plan)
             self.assertEqual(operation, retry)
-            self.assertEqual(2, command.call_count)
+            self.assertEqual(4, command.call_count)
             row = retention.records(root, vm_uuid)[0]
             self.assertEqual("pending", row["state"])
             self.assertEqual(b"before live transfer", Path(row["disks"]["sda"]["path"]).read_bytes())

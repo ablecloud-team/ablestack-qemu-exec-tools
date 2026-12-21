@@ -177,7 +177,7 @@ def cutback_firewall(peer, ports):
                 pass
 
 
-def transfer(source, destination, records, host, nbd, migration_port, timeout):
+def transfer(source, destination, records, host, nbd, migration_port, timeout, allow_migration=None):
     mirrors = LiveMirrors(source)
     exports = False
     clients = []
@@ -198,6 +198,8 @@ def transfer(source, destination, records, host, nbd, migration_port, timeout):
             clients.append(node)
             mirrors.start(export, sources[target], node)
         mirrors.wait_ready(timeout)
+        if allow_migration is not None:
+            allow_migration()
         if not running(source):
             raise ReleaseError("unexpected loss of the promoted guest during the live disk copy")
         print("live_cutback_disk_mirrors_ready", flush=True)
@@ -309,14 +311,19 @@ def main():
     with ExitStack() as resources:
         try:
             migration_port = reserve_incoming_migration(destination, args.host)
-            resources.enter_context(cutback_firewall(args.peer_host, (args.nbd, migration_port)))
+            resources.enter_context(cutback_firewall(args.peer_host, (args.nbd,)))
         except BaseException:
             # No migration command has reached the promoted VM at this point.
             if destination.active() and destination.qmp("query-status").get("status") == "inmigrate":
                 destination.virsh("destroy", destination.name)
             raise
         print(f"live_cutback_migration_listener_port={migration_port}", flush=True)
-        transfer(source, destination, records, args.host, args.nbd, migration_port, args.timeout)
+        # Start the temporary migration rule's lifetime only after disk precopy.
+        def allow_migration():
+            resources.enter_context(cutback_firewall(args.peer_host, (migration_port,)))
+
+        transfer(source, destination, records, args.host, args.nbd, migration_port,
+                 args.timeout, allow_migration)
     replace_file(args.receipt, json.dumps({
         "identity": process_identity(destination), "definition": backup, "live_cutback": True,
     }))
