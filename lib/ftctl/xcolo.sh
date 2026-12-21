@@ -121,6 +121,12 @@ ftctl_xcolo_primary_qemu_log_path() {
   printf '/var/log/libvirt/qemu/%s.log\n' "${vm}"
 }
 
+ftctl_xcolo_is_i440fx() {
+  local name="${1-}"
+  name="${name,,}"
+  [[ "$name" =~ ^[a-z0-9][a-z0-9_.+-]*$ && "$name" == *i440fx* && "$name" != *q35* ]]
+}
+
 ftctl_xcolo_resolve_primary_machine_type() {
   local vm="${1-}"
   local machine_var="${2}"
@@ -153,35 +159,20 @@ ftctl_xcolo_resolve_primary_machine_type() {
     proc_machine="$(ftctl_xcolo_machine_value_normalize "${proc_machine}")"
   fi
 
-  if [[ "${proc_machine}" == pc-i440fx-* ]]; then
-    printf -v "${machine_var}" '%s' "${proc_machine}"
-    printf -v "${source_var}" '%s' "process-argv"
-    return 0
-  fi
-  if [[ "${log_machine}" == pc-i440fx-* ]]; then
-    printf -v "${machine_var}" '%s' "${log_machine}"
-    printf -v "${source_var}" '%s' "qemu-log"
-    return 0
-  fi
-  if [[ "${xml_machine}" == pc-i440fx-* ]]; then
-    printf -v "${machine_var}" '%s' "${xml_machine}"
-    printf -v "${source_var}" '%s' "libvirt-xml"
-    return 0
-  fi
-
+  # Current process and XML outrank any previous boot in the log.
   if [[ -n "${proc_machine}" ]]; then
     printf -v "${machine_var}" '%s' "${proc_machine}"
     printf -v "${source_var}" '%s' "process-argv"
     return 0
   fi
-  if [[ -n "${log_machine}" ]]; then
-    printf -v "${machine_var}" '%s' "${log_machine}"
-    printf -v "${source_var}" '%s' "qemu-log"
-    return 0
-  fi
   if [[ -n "${xml_machine}" ]]; then
     printf -v "${machine_var}" '%s' "${xml_machine}"
     printf -v "${source_var}" '%s' "libvirt-xml"
+    return 0
+  fi
+  if [[ -n "${log_machine}" ]]; then
+    printf -v "${machine_var}" '%s' "${log_machine}"
+    printf -v "${source_var}" '%s' "qemu-log"
     return 0
   fi
 
@@ -196,7 +187,7 @@ ftctl_xcolo_require_supported_machine_contract() {
   machine="$(ftctl_xcolo_machine_value_normalize "${machine}")"
   [[ -n "${source}" ]] || source="unknown"
 
-  if [[ "${machine}" == pc-i440fx-* ]]; then
+  if ftctl_xcolo_is_i440fx "${machine}"; then
     ftctl_state_set "${vm}" \
       "ft_machine_type_supported=yes" \
       "ft_machine_type_effective=${machine}" \
@@ -225,7 +216,7 @@ ftctl_xcolo_require_supported_machine_contract() {
     "xcolo_protocol_failure_phase=machine_contract" \
     "last_error=ft_unsupported_machine_type"
   ftctl_log_event "colo" "xcolo.machine_contract" "fail" "${vm}" "" \
-    "machine=${machine} source=${source} reason=${reason} supported=pc-i440fx-*"
+    "machine=${machine} source=${source} reason=${reason} supported=*i440fx*"
   return 1
 }
 
