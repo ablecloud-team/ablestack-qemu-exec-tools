@@ -6786,6 +6786,20 @@ ftctl_xcolo_recover_block_handshake_failure() {
   local rc=0 current_error
 
   local FTCTL_HANDSHAKE_RECOVERY=1
+  # Legacy capability negotiation can fail before a generation exists.
+  # Keep that cleanup only if there is no writable FT overlay.
+  if [[ "$reason" == xcolo_*_capabilities_* &&
+        -z "$(ftctl_state_get "$vm" xcolo_overlay_generation 2>/dev/null || true)" ]]; then
+    local legacy_dir found=""
+    legacy_dir="$(ftctl_xcolo_block_runtime_dir "$vm")" || return 1
+    [[ ! -L "$legacy_dir" ]] || return 1
+    if [[ -e "$legacy_dir" ]]; then
+      found="$(find "$legacy_dir" -name 'primary-active*.qcow2' -print -quit)" || return 1
+    fi
+    if [[ -z "$found" ]]; then
+      FTCTL_HANDSHAKE_RECOVERY=0
+    fi
+  fi
   ftctl_xcolo_recover_runtime_convergence_failure "${vm}" "${reason}" || rc=$?
   if [[ "${rc}" != "0" ]]; then
     current_error="$(ftctl_state_get "${vm}" "last_error" 2>/dev/null || true)"
