@@ -67,3 +67,21 @@ with tempfile.TemporaryDirectory() as d:
         proc.terminate()
         proc.wait(timeout=10)
 print('bounded comparison OK')
+
+# Check that retention preserves the original inode and creates an
+# independent recovery image even after the destination has been written.
+import xcolo_retention as retention
+with tempfile.TemporaryDirectory() as d:
+    image = Path(d) / "old"
+    backup = Path(d) / "saved"
+    sp.run(["qemu-img", "create", "-q", "-f", "qcow2", str(image), "1T"], check=True)
+    sp.run(["qemu-io", "-f", "qcow2", "-c", "write -P 35 512 512", str(image)], check=True)
+    disk = dict(source=str(image), path=str(backup), size=1<<40,
+                source_fingerprint=retention.fingerprint(image))
+    retention.save_live_member(disk)
+    assert retention.fingerprint(image) == disk["source_fingerprint"]
+    assert retention.identity_matches(backup, disk["identity"])
+    assert backup.stat().st_blocks * 512 < 32 * M
+    sp.run(["qemu-io", "-f", "qcow2", "-c", "write -P 22 512 512", str(image)], check=True)
+    sp.run(["qemu-io", "-r", "-f", "qcow2", "-c", "read -P 35 512 512", str(backup)], check=True)
+    print("independent retention OK")
