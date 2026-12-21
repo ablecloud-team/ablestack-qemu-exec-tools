@@ -9706,8 +9706,14 @@ ftctl_seed_sector_state() {
 ftctl_seed_verify() {
   local message rc offset=unknown src=unknown dst=unknown
   [[ "$verify_content" == yes ]] || return 0
-  message=$(qemu-img compare -f "$source_format" -F "$target_format" "$src_uri" "$1" 2>&1) && return 0
-  rc=$?
+  if [[ ${bounded:-0} == 1 && $mode != full ]]; then
+    message=$(python3 /usr/local/lib/ablestack-qemu-exec-tools/ftctl/xcolo_verify.py \
+      "$src_uri" "$1" "$target_format" "$expected_size" "$sample_key" 2>&1) && return 0
+    rc=$?
+  else
+    message=$(qemu-img compare -f "$source_format" -F "$target_format" "$src_uri" "$1" 2>&1) && return 0
+    rc=$?
+  fi
   if [[ $rc == 1 && $message =~ offset[[:space:]]+([0-9]+) ]]; then
     offset=${BASH_REMATCH[1]}
     src=$(ftctl_seed_sector_state "$source_format" "$src_uri" "$offset")
@@ -9761,7 +9767,7 @@ ftctl_seed_file() {
   fi
   mv -fT -- "$tmp" "$dest"
   trap - EXIT
-  echo "$info mode=$mode"
+  echo "$info bounded=${bounded:-0} mode=$mode"
 }
 
 ftctl_xcolo_seed_secondary_baseline_disk() {
@@ -9795,6 +9801,15 @@ ftctl_xcolo_seed_secondary_baseline_disk() {
     verify_content=yes
   fi
   ftctl_blockcopy_remote_target_host_user remote_host remote_user || return 1
+
+  local generation="" q_sample_key="" bounded=0
+  if [[ "${FTCTL_XCOLO_VERIFY_MODE:-full}" == sample && "$expected_size" =~ ^[1-9][0-9]*$ ]] &&
+     (( expected_size > 33554432 && expected_size % 512 == 0 )); then
+    generation="$(ftctl_state_get "$vm" xcolo_overlay_generation)" || return 1
+    [[ -n "$generation" ]] || return 1
+    printf -v q_sample_key '%q' "$generation:$vm:$target:$secondary_dest"
+    bounded=1
+  fi
 
   ftctl_log_event "colo" "block_conversion.baseline_seed.start" "ok" "${vm}" "" \
     "target=${target} source=${source} secondary_dest=${secondary_dest} source_format=${source_format} target_format=${target_format} primary_host=${primary_host} port=${port}"
@@ -9882,6 +9897,8 @@ provisioning_backend=${q_cloud_managed}
 verify_content=${verify_content}
 export LC_ALL=C
 allow_full=$allow_full
+bounded=$bounded
+sample_key=$q_sample_key
 mode=default
 zero_failure=no
 mismatch=""
@@ -9933,6 +9950,7 @@ elif [[ ! -e "\${dest}" ]]; then
   exit 95
 fi
 if [[ "\${dest}" == /dev/* ]]; then
+  [[ "\${dest}" == /dev/rbd/* && "\${target_format}" == raw ]] || bounded=0
   qemu-img convert -f "\${source_format}" -O "\${target_format}" "\${src_uri}" "\${seed_dest}"
   ftctl_seed_verify "\${seed_dest}" || { echo "\$mismatch" >&2; exit 100; }
   info="\$(qemu-img info --force-share --output=json "\${seed_dest}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("format=%s virtual=%s actual=%s" % (d.get("format",""), d.get("virtual-size",""), d.get("actual-size","")))' )"
@@ -9944,7 +9962,7 @@ if [[ "\${dest}" == /dev/* ]]; then
       exit 99
     }
   fi
-  echo "\${info}"
+  echo "\${info} bounded=\$bounded mode=default"
 else
   mkdir -p "\$(dirname "\${dest}")"
   if [[ $use_extended == 1 ]]; then
@@ -9952,6 +9970,7 @@ else
     fs_magic=\$(stat -f -c %t -- "\$(dirname "\$dest")")
     if [[ "\$fs_magic" == 1161970 ]]; then mode=extended; fi
   fi
+  [[ "\$mode" == extended ]] || bounded=0
   ftctl_seed_file
 fi
 EOF
@@ -10070,6 +10089,11 @@ EOF
     ftctl_log_event colo block_conversion.baseline_seed.fallback ok "$vm" "" "${out%%$'\n'*}"
   fi
   seed_info="$(printf '%s\n' "${out}" | tail -n1 | tr -d '\r')"
+  if [[ "$seed_info" == *" bounded=1 "* && "$seed_info" != *" mode=full" ]]; then
+    [[ "$generation" == "$(ftctl_state_get "$vm" xcolo_overlay_generation)" ]] || return 1
+    # Only a full comparison can assert content_verified=yes.
+    verify_content=no
+  fi
   seed_format="$(printf '%s\n' "${seed_info}" | sed -n 's/.*format=\([^[:space:]]*\).*/\1/p')"
   seed_virtual="$(printf '%s\n' "${seed_info}" | sed -n 's/.*virtual=\([^[:space:]]*\).*/\1/p')"
   seed_actual="$(printf '%s\n' "${seed_info}" | sed -n 's/.*actual=\([^[:space:]]*\).*/\1/p')"
@@ -15925,6 +15949,35 @@ ftctl_xcolo_failback_resume_secondary() {
   }
 }
 
+# A peer that sees the very same GFS2 staging inode can write the final
+# candidate directly. Compare it once against the paused authoritative VM.
+ftctl_xcolo_shared_stage() {
+  local replica=$1 fmt=$2 candidate=$3 host user out err rc cmd spec token inode
+  local FTCTL_BLOCKCOPY_WAIT_TIMEOUT_SEC="${FTCTL_XCOLO_FAILBACK_COPY_TIMEOUT_SEC:-300}"
+  ftctl_blockcopy_remote_target_host_user host user || return 1
+  if ftctl_blockcopy_krbd_spec_from_path "$replica" spec; then
+    replica="rbd:$spec"
+  fi
+  token=$(cat /proc/sys/kernel/random/uuid) || return 1
+  inode=$(stat -c %i "$candidate") || return 1
+  printf '%s' "$token" > "$candidate" || return 1
+  cmd="$(cat <<EOF
+set -euo pipefail
+dst=$(printf '%q' "$candidate")
+src=$(printf '%q' "$replica")
+fmt=$(printf '%q' "$fmt")
+[[ -f "\$dst" && ! -L "\$dst" && \$(stat -f -c %t "\$dst") == 1161970 &&
+   \$(stat -c %i "\$dst") == "$inode" && \$(head -c 37 "\$dst") == "$token" ]] || exit 78
+qemu-img convert -U -f "\$fmt" -O qcow2 -o compat=1.1,cluster_size=65536,extended_l2=on "\$src" "\$dst"
+qemu-img check -q -f qcow2 "\$dst"
+qemu-img compare -q -U -f "\$fmt" -F qcow2 "\$src" "\$dst"
+EOF
+)"
+  ftctl_blockcopy_remote_exec "$host" "$user" out err rc "$cmd" || true
+  [[ "$rc" != 78 ]] || return 78
+  [[ "$rc" == 0 && ! -L "$candidate" && "$(stat -c %i "$candidate")" == "$inode" ]]
+}
+
 ftctl_xcolo_stage_promoted_disk() {
   local vm="${1-}"
   local secondary_disk="${2-}"
@@ -15984,6 +16037,14 @@ ftctl_xcolo_commit_failback_disk() {
   fi
 
   [[ "${format}" == "qcow2" && "${primary_disk}" != /dev/* && -f "${primary_disk}" ]] || return 1
+  if [[ ${5:-} == shared ]]; then
+    [[ "$staged_disk" == "$primary_disk".ftctl-failback.???????? && ! -L "$staged_disk" ]] &&
+      chmod --reference="$primary_disk" "$staged_disk" &&
+      chown --reference="$primary_disk" "$staged_disk" &&
+      ln -- "$primary_disk" "$primary_disk.$recovery_id" &&
+      mv -fT -- "$staged_disk" "$primary_disk"
+    return $?
+  fi
   temp_disk="$(mktemp "${primary_disk}.ftctl-failback.XXXXXXXX")" || return 1
   if qemu-img convert -f qcow2 -O qcow2 "${staged_disk}" "${temp_disk}" &&
      qemu-img compare -q -f qcow2 -F qcow2 "${staged_disk}" "${temp_disk}" &&
@@ -16401,7 +16462,12 @@ ftctl_xcolo_failback_block() (
     [[ -s "${incident_lib}" && -n "${incident_generation}" ]] || return 1
   fi
   workdir="$(mktemp -d /var/tmp/ablestack-ftctl-failback-work.XXXXXXXX)" || return 1
+  local -A candidates=() shared=()
+  local candidate shared_rc
   finish_cutback_attempt() {
+    for candidate in "${candidates[@]}"; do
+      rm -f -- "$candidate"
+    done
     if [[ "${resume_secondary}" == "yes" ]]; then
       if [[ -n "${incident_lib}" ]] &&
           ! python3 "${incident_lib}" revoke-cutback "${vm}" "${incident_generation}"; then
@@ -16479,8 +16545,26 @@ ftctl_xcolo_failback_block() (
   local entry copy_ready=yes
   for entry in "${disk_records[@]}"; do
     IFS='|' read -r disk primary primary_format replica replica_format virtual_size <<< "${entry}"
-    if ! ftctl_xcolo_stage_promoted_disk "${vm}" "${replica}" "${replica_format}" "${workdir}/${disk}.qcow2" ||
-       [[ "$(ftctl_xcolo_disk_virtual_size_bytes "${workdir}/${disk}.qcow2")" != "${virtual_size}" ]]; then
+    candidate="$workdir/$disk.qcow2"
+    if [[ ${FTCTL_XCOLO_VERIFY_MODE:-full} == sample && $primary_format == qcow2 &&
+          -f $primary && ! -L $primary && $(stat -f -c %t "$primary") == 1161970 ]]; then
+      candidate=$(mktemp "$primary.ftctl-failback.XXXXXXXX") || return 1
+      candidates[$disk]=$candidate
+      shared_rc=0
+      ftctl_xcolo_shared_stage "$replica" "$replica_format" "$candidate" || shared_rc=$?
+      case "$shared_rc" in
+        0) shared[$disk]=shared ;;
+        78) rm -f -- "$candidate"; candidate="$workdir/$disk.qcow2" ;;
+        *) copy_ready=no; break ;;
+      esac
+    fi
+    candidates[$disk]=$candidate
+    if [[ -z ${shared[$disk]:-} ]] &&
+       ! ftctl_xcolo_stage_promoted_disk "$vm" "$replica" "$replica_format" "$candidate"; then
+      copy_ready=no
+      break
+    fi
+    if [[ "$(ftctl_xcolo_disk_virtual_size_bytes "$candidate")" != "$virtual_size" ]]; then
       copy_ready=no
       break
     fi
@@ -16488,7 +16572,7 @@ ftctl_xcolo_failback_block() (
   if [[ "${copy_ready}" == "yes" ]]; then
     for entry in "${disk_records[@]}"; do
       IFS='|' read -r disk primary primary_format replica replica_format virtual_size <<< "${entry}"
-      if ! ftctl_xcolo_commit_failback_disk "${workdir}/${disk}.qcow2" "${primary}" "${primary_format}" "${recovery_id}"; then
+      if ! ftctl_xcolo_commit_failback_disk "${candidates[$disk]}" "$primary" "$primary_format" "$recovery_id" "${shared[$disk]:-}"; then
         copy_ready=no
         break
       fi

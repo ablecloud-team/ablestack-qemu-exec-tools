@@ -1867,6 +1867,11 @@ selftest_case_xcolo_failback_retries_reprotection_only() (
   ftctl_state_set source "active_side=primary" "secondary_vm_name=standby" \
     "xcolo_failback_stage=reprotect-failed" "xcolo_failback_retry=reprotect" \
     "xcolo_overlay_generation=protect-source-prior" "fencing_state=ipmi-fenced"
+  ftctl_state_set source "xcolo_failback_from_generation=protect-source-before"
+  ftctl_xcolo_verify_cutback_generation() {
+    [[ "$3" == protect-source-* && "$3" != protect-source-before && "$converged" == yes ]] || return 1
+    ftctl_state_set source "xcolo_steady_state_gate=ok"
+  }
   ftctl_xcolo_cutback_primary_can_reprotect() { return 0; }
   ftctl_xcolo_plan_protect_block_cold_conversion() { printf 'protect\n' >>"${trace}"; }
   ftctl_xcolo_failback_pair_is_mirroring() { [[ "${converged}" == yes ]]; }

@@ -37,6 +37,24 @@ class Source:
 
 
 class LiveMirrorTest(unittest.TestCase):
+    @patch.dict('os.environ', FTCTL_XCOLO_VERIFY_MODE='sample')
+    def test_per_disk_stall(self):
+        source = Source()
+        mirrors = LiveMirrors(source)
+        mirrors.start('a', 'a1', 'a2')
+        mirrors.start('b', 'b1', 'b2')
+        source.active['a'].update(ready=False, offset=1)
+        source.active['b'].update(ready=False, offset=1)
+        def poll(probe, message, timeout):
+            self.assertEqual(timeout, 7200)
+            self.assertFalse(probe())
+            clock.return_value = 101
+            source.active['b']['offset'] = 2
+            with self.assertRaisesRegex(ReleaseError, 'a: online disk mirror stalled'):
+                probe()
+        with patch('xcolo_mirror.time.monotonic', return_value=0) as clock, patch('xcolo_mirror.wait_for', poll):
+            mirrors.wait_ready(100)
+
     def test_cutover_flushes_every_background_mirror_before_dismissing(self):
         qmp = Source()
         mirrors = LiveMirrors(qmp)
