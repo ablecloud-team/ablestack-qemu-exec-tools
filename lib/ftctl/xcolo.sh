@@ -14390,7 +14390,11 @@ ftctl_xcolo_execute_block_cold_conversion() {
   if ftctl_xcolo_using_live_reprotection "${vm}"; then
     live=yes
     ftctl_xcolo_overlay_gc_generation_event "${vm}" exposed || return 1
-    if ! ftctl_xcolo_live_primary_graph "${vm}" attach "${disk_plan}"; then
+    # Do not let a closed agent stdout turn a successful paused pivot into a failed attach.
+    if ! ftctl_xcolo_live_primary_graph "${vm}" attach "${disk_plan}" >/dev/null; then
+      if ftctl_xcolo_live_primary_graph "$vm" verify-cutback-attach "$disk_plan" 2>/dev/null; then
+        ftctl_state_set "$vm" "xcolo_live_primary_attached=yes" || return 1
+      fi
       ftctl_state_set "${vm}" "last_error=xcolo_live_primary_graph_attach_failed"
       return 1
     fi
@@ -16337,6 +16341,19 @@ ftctl_xcolo_reprotect_after_cutback() {
   policy="$(ftctl_state_get "${vm}" xcolo_failback_policy 2>/dev/null || true)"
   policy="${policy:-block-ft-cold-cutback}"
   previous="$(ftctl_state_get "${vm}" xcolo_overlay_generation 2>/dev/null || true)"
+  # A timeout may lose the attach acknowledgement after both pivots.
+  # Confirm this exact process, disk set and generation before normal cleanup.
+  if [[ "$policy" == block-ft-live-cutback &&
+        "$(ftctl_state_get "$vm" xcolo_failback_stage 2>/dev/null || true)" == reprotect-failed &&
+        "$(ftctl_state_get "$vm" xcolo_live_primary_attached 2>/dev/null || true)" == no ]]; then
+    local prior_plan
+    prior_plan="$(ftctl_state_get "$vm" xcolo_disk_plan)" || return 1
+    if ftctl_xcolo_live_primary_graph "$vm" verify-cutback-attach "$prior_plan" 2>/dev/null; then
+      ftctl_state_set "$vm" "xcolo_live_primary_attached=yes" || return 1
+    elif ! ftctl_xcolo_live_primary_graph "$vm" verify-released "$prior_plan"; then
+      return 1
+    fi
+  fi
   if [[ "${policy}" == "block-ft-live-cutback" &&
         "$(ftctl_state_get "${vm}" xcolo_live_primary_attached 2>/dev/null || true)" == yes ]]; then
     ftctl_xcolo_recover_live_reprotection "${vm}" "xcolo_live_cutback_reprotect_retry" || return 1

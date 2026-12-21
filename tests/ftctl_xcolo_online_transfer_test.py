@@ -233,3 +233,36 @@ class CutbackDefinitionTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CutbackProbeTest(unittest.TestCase):
+    @patch("xcolo_live.verify_roots")
+    @patch("xcolo_live.trusted_disks")
+    def test_lost_ack_requires_complete_unattached_graph(self, trusted, verify):
+        from xcolo_live import verify_cutback_attach
+        guest = Mock()
+        receipt = {"live_cutback": True, "definition": "xml"}
+        trusted.return_value = ([SimpleNamespace(colo=name) for name in ("sda", "sdb")], receipt)
+        answers = {"query-status": {"status": "paused"}, "query-colo-status": {"mode": "none"},
+                   "query-block-jobs": [], "query-jobs": [], "query-block-exports": []}
+        guest.qmp.side_effect = answers.__getitem__
+        graph = guest.graph.return_value
+        graph.children.return_value = set()
+        graph.roots = {"sda", "sdb"}
+        verify_cutback_attach(None, guest)
+        verify.assert_called_once()
+        graph.roots.remove("sdb")
+        with self.assertRaises(ReleaseError):
+            verify_cutback_attach(None, guest)
+        graph.roots.add("sdb")
+        graph.children.return_value = {"nbd"}
+        with self.assertRaises(ReleaseError):
+            verify_cutback_attach(None, guest)
+        graph.children.return_value = set()
+        answers["query-block-exports"] = [{}]
+        with self.assertRaises(ReleaseError):
+            verify_cutback_attach(None, guest)
+        answers["query-block-exports"] = []
+        receipt["live_cutback"] = False
+        with self.assertRaises(ReleaseError):
+            verify_cutback_attach(None, guest)

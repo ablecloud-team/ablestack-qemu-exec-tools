@@ -208,6 +208,20 @@ def attach(args, primary):
     print("xcolo_live_primary_pivot_verified")
 
 
+def verify_cutback_attach(args, primary):
+    """Read-only recovery probe after a lost attach completion."""
+    disks, receipt = trusted_disks(args, primary)
+    if receipt.get("live_cutback") is not True or primary.qmp("query-colo-status").get("mode") != "none":
+        raise ReleaseError("not an independent live cutback")
+    if (primary.qmp("query-status").get("status") not in {"running", "paused"}
+            or primary.qmp("query-jobs") or primary.qmp("query-block-jobs") or primary.qmp("query-block-exports")):
+        raise ReleaseError("cutback guest or disks are busy")
+    verify_roots(primary, disks, receipt["definition"])
+    graph = primary.graph()
+    if any(d.colo not in graph.roots or graph.children(d.colo, "children.1") for d in disks):
+        raise ReleaseError("cutback overlays are partial or already replicating")
+
+
 def resume(args, primary):
     disks, receipt = trusted_disks(args, primary)
     verify_roots(primary, disks, receipt["definition"])
@@ -351,7 +365,7 @@ def retire_unstarted_peer(args, primary):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("capture", "recover", "attach", "resume", "migrate", "retire-peer", "verify-released"))
+    parser.add_argument("action", choices=("capture", "recover", "attach", "resume", "migrate", "retire-peer", "verify-released", "verify-cutback-attach"))
     parser.add_argument("primary")
     parser.add_argument("receipt", type=Path)
     parser.add_argument("definition", type=Path)
@@ -366,7 +380,8 @@ def main():
         raise ReleaseError("invalid FT VM name")
     primary = LiveDomain("qemu:///system", args.primary)
     operations = {"capture": capture, "recover": recover, "attach": attach, "resume": resume,
-                  "migrate": migrate, "retire-peer": retire_unstarted_peer, "verify-released": verify_released}
+                  "migrate": migrate, "retire-peer": retire_unstarted_peer, "verify-released": verify_released,
+                  "verify-cutback-attach": verify_cutback_attach}
     operations[args.action](args, primary)
 
 
