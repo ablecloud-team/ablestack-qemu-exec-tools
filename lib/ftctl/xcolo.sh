@@ -6703,6 +6703,27 @@ ftctl_xcolo_recover_runtime_convergence_failure() {
     return 0
   fi
 
+  # After the primary is exposed, booting the saved XML can discard
+  # acknowledged writes. Only a verified live consolidation may detach it.
+  if [[ ${FTCTL_PROFILE_PROVISIONING_BACKEND:-} == cloud-managed &&
+        ${FTCTL_PROFILE_MODE:-} == ft && ${FTCTL_HANDSHAKE_RECOVERY:-0} == 1 ]]; then
+    local generation role=""
+    generation="$(ftctl_state_get "$vm" xcolo_overlay_generation)" || return 1
+    # During initial pairing the stored active_side can still name the
+    # receiver. Never infer authority from it or from a timeout.
+    if [[ "$generation" != "protect-$vm-"* ||
+          "$(ftctl_state_get "$vm" fencing_state)" != clear ]] ||
+       ! ftctl_xcolo_query_colo_mode "$FTCTL_PROFILE_PRIMARY_URI" "$vm" role ||
+       [[ "$role" != primary ]] ||
+       ! ftctl_state_release_cloud_ft_runtime "$vm"; then
+      ftctl_state_set "$vm" "last_error=${reason}:overlay_settlement_required" || true
+      return 1
+    fi
+    ftctl_state_set "$vm" "standby_state=stopped" "active_side=primary" \
+      "xcolo_primary_safe_fail_recovery=live_consolidated" "xcolo_primary_safe_fail_recovery_cause=$reason" || return 1
+    return 0
+  fi
+
   local standby_state=stopped
   if [[ "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == cloud-managed &&
         "${FTCTL_PROFILE_MODE:-}" == ft && "${reason}" == xcolo_*_capabilities_* ]]; then
@@ -6764,6 +6785,7 @@ ftctl_xcolo_recover_block_handshake_failure() {
   local reason="${2:-xcolo_block_handshake_failed}"
   local rc=0 current_error
 
+  local FTCTL_HANDSHAKE_RECOVERY=1
   ftctl_xcolo_recover_runtime_convergence_failure "${vm}" "${reason}" || rc=$?
   if [[ "${rc}" != "0" ]]; then
     current_error="$(ftctl_state_get "${vm}" "last_error" 2>/dev/null || true)"
