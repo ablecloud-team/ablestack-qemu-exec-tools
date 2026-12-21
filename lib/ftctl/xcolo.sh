@@ -2141,6 +2141,19 @@ ftctl_xcolo_collect_primary_filter_vnet_hdr_qom_state() {
   [[ "${ready}" != "no" ]]
 }
 
+# During the COLO transition a read may lose the libvirt connection.
+# Never replay a mutation or retry a successfully read but unexpected value.
+ftctl_xcolo_filter_read() {
+  local read_try
+  for read_try in 1 2 3; do
+    if ftctl_xcolo_qom_get_property "$@"; then
+      return 0
+    fi
+    if (( read_try < 3 )); then sleep 0.2; fi
+  done
+  return 1
+}
+
 ftctl_xcolo_collect_primary_filter_qom_state() {
   local vm="${1-}"
   local expected_status="${2:-on}"
@@ -2164,7 +2177,7 @@ ftctl_xcolo_collect_primary_filter_qom_state() {
     local key="${4-}"
 
     value=""
-    if ! ftctl_xcolo_qom_get_property "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" "${path}" "${prop}" value; then
+    if ! ftctl_xcolo_filter_read "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" "${path}" "${prop}" value; then
       inconclusive="yes"
       reasons+=("${key}:unknown")
     elif [[ -n "${expected}" && -z "${value}" ]]; then
@@ -2233,7 +2246,7 @@ ftctl_xcolo_collect_primary_filter_qom_state() {
   _ftctl_xcolo_expect_qom "${comp0_path}" "secondary_in" "compare1" "comp0_secondary_in"
   _ftctl_xcolo_expect_qom "${comp0_path}" "outdev" "compare_out0" "comp0_outdev"
 
-  ftctl_xcolo_qom_get_property "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" "${comp0_path}" "iothread" value || value="unknown"
+  ftctl_xcolo_filter_read "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" "${comp0_path}" "iothread" value || value="unknown"
   if [[ -z "${value}" || "${value}" == "unknown" ]]; then
     inconclusive="yes"
     reasons+=("comp0_iothread:${value:-empty}")
