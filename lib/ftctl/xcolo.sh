@@ -9801,6 +9801,32 @@ ftctl_seed_file() {
   echo "$info bounded=1 mode=$mode"
 }
 
+# Cold seeds only. KRBD exposes a block device without RBD allocation metadata.
+# Open the same RBD head read-only via librbd, never a live overlay's backing file.
+ftctl_xcolo_native_seed_uri() {
+  local path=$1 size=$2 dev sys pool image fsid id info
+  dev=$(readlink -e -- "$path") || return 1
+  [[ "$dev" =~ ^/dev/rbd([0-9]+)$ && -b "$dev" ]] || return 1
+  sys="/sys/bus/rbd/devices/${BASH_REMATCH[1]}"
+  pool=$(cat "$sys/pool") && image=$(cat "$sys/name") && id=$(cat "$sys/image_id") || return 1
+  [[ "$pool" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ && "$image" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ && -n "$id" ]] || return 1
+  [[ "$(cat "$sys/current_snap")" == "-" && -r "$sys/pool_ns" ]] || return 1
+  local ns
+  ns=$(cat "$sys/pool_ns") && [[ -z "$ns" ]] || return 1
+  fsid=$(timeout 10 ceph fsid) || return 1
+  [[ -n "$fsid" && "$fsid" == "$(cat "$sys/cluster_fsid")" ]] || return 1
+  info=$(timeout 10 rbd info --format json "$pool/$image") || return 1
+  python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+if d.get("id")!=sys.argv[1] or d.get("size")!=int(sys.argv[2]):
+    sys.exit(1)
+if d.get("parent") or d.get("flags") or not {"object-map","fast-diff"} <= set(d.get("features",[])):
+    sys.exit(2)
+' "$id" "$size" <<<"$info" || return "$?"
+  printf 'rbd:%s/%s' "$pool" "$image"
+}
+
 ftctl_xcolo_seed_secondary_baseline_disk() {
   local vm="${1-}"
   local target="${2-}"
@@ -9853,6 +9879,16 @@ ftctl_xcolo_seed_secondary_baseline_disk() {
     }
   fi
 
+  local export_source="$source" native_rc=0
+  if [[ "$live_seed" != yes && "$source_format" == raw && "$target_format" == qcow2 ]] && ftctl_blockcopy_is_krbd_path "$source"; then
+    export_source=$(ftctl_xcolo_native_seed_uri "$source" "$expected_size") || native_rc=$?
+    case "$native_rc" in
+      0) ;;
+      2) export_source="$source" ;; # Untrusted allocation map or layered image.
+      *) ftctl_state_set "$vm" "last_error=xcolo_baseline_source_not_ready:$target"; return 1 ;;
+    esac
+  fi
+
   if [[ -n "${fw_primary[3]:-}" ]]; then
     if ! ftctl_xcolo_firewall_call ensure "${vm}" seed "${fw_primary[3]}" "${bind_host}" "${port}" >/dev/null; then
       ftctl_xcolo_firewall_error "${vm}" seed "${port}"
@@ -9886,7 +9922,7 @@ ftctl_xcolo_seed_secondary_baseline_disk() {
         --export-name "${export_name}" \
         --format "${source_format}" \
         --pid-file "${pid_file}" \
-        "${source}" || true
+        "${export_source}" || true
   fi
   if [[ "${rc}" != "0" ]]; then
     if [[ "${firewall_added}" == "1" ]]; then
