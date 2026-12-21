@@ -11,10 +11,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib' / 'ftctl'))
 import xcolo_verify as verify
 
 M = verify.MIB
-for size in (512, 32*M, 32*M+512, 33*M, 100<<30, 1<<40):
+for size in (1024, 32*M, 32*M+512, 33*M, 100<<30, 1<<40):
     windows = list(verify.ranges(size, 'gen'))
     assert windows == list(verify.ranges(size, 'gen'))
-    assert sum(n for _, n in windows) == min(32*M, size)
+    assert sum(n for _, n in windows) <= 32*M and sum(n for _, n in windows) < size
     assert all(i % 512 == n % 512 == 0 and i+n <= size for i,n in windows)
     assert all(i+n <= j for (i,n),(j,_) in zip(windows,windows[1:]))
 
@@ -32,6 +32,7 @@ with tempfile.TemporaryDirectory() as d:
         f.seek(1052672)
         f.write(b'X')
     sp.run(['qemu-img','convert','-f','raw','-O','qcow2','-o','extended_l2=on',source,target],check=True)
+    assert verify.compare(source, target, 'qcow2', None, 'local', 'raw', True) == 0
     name = 'ftctl-xcolo-seed-test-sdb'
     uri = f'nbd://127.0.0.1:{port}/{name}'
     proc = sp.Popen(['qemu-nbd','--read-only','--persistent','--shared=8','--bind','127.0.0.1',

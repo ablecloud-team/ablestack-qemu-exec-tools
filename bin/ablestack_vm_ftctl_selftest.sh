@@ -3512,6 +3512,7 @@ selftest_case_xcolo_primary_netdev_vhost_guard() (
 
 selftest_case_xcolo_baseline_seed_uses_primary_nbd_before_runtime_graph() (
   selftest_reset_env
+  for fixture_vm in primary-vm mismatched-vm source; do ftctl_state_set "$fixture_vm" xcolo_overlay_generation=protect-fixture; done
   selftest_info "x-colo block cold conversion seeds secondary baseline over primary read-only NBD"
 
   local call_log="${SELFTEST_ROOT}/xcolo-baseline-seed.log" compare_failed=no
@@ -3563,13 +3564,13 @@ selftest_case_xcolo_baseline_seed_uses_primary_nbd_before_runtime_graph() (
       printf -v "${rc_var}" '%s' "100"
       return 0
     fi
-    printf -v "${out_var}" '%s' "format=qcow2 virtual=12345 actual=4096"
+    printf -v "${out_var}" '%s' "format=qcow2 virtual=12288 actual=4096"
     printf -v "${err_var}" '%s' ""
     printf -v "${rc_var}" '%s' "0"
   }
 
   ftctl_xcolo_seed_secondary_baseline_disk \
-    "primary-vm" "sda" "/dev/rbd/rbd/root" "raw" "/var/lib/libvirt/images/root.qcow2" "12345"
+    "primary-vm" "sda" "/dev/rbd/rbd/root" "raw" "/var/lib/libvirt/images/root.qcow2" "12288"
 
   selftest_assert_file_contains "${call_log}" "qemu-nbd"
   selftest_assert_file_contains "${call_log}" "--read-only"
@@ -3578,7 +3579,7 @@ selftest_case_xcolo_baseline_seed_uses_primary_nbd_before_runtime_graph() (
   selftest_assert_file_contains "${call_log}" "--export-name ftctl-xcolo-seed-primary-vm-sda"
   selftest_assert_file_contains "${call_log}" "qemu-img convert -f"
   selftest_assert_file_contains "${call_log}" "verify_content=yes"
-  selftest_assert_file_contains "${call_log}" "qemu-img compare -f"
+  selftest_assert_file_contains "${call_log}" "xcolo_verify.py"
   selftest_assert_file_contains "${call_log}" 'extended_l2=on'
 
   selftest_assert_file_contains "${call_log}" "nbd://10.0.0.1:"
@@ -3589,7 +3590,7 @@ selftest_case_xcolo_baseline_seed_uses_primary_nbd_before_runtime_graph() (
 
   compare_failed=yes
   if ftctl_xcolo_seed_secondary_baseline_disk \
-    "mismatched-vm" "sda" "/dev/rbd/rbd/root" "raw" "/var/lib/libvirt/images/bad.qcow2" "12345"; then
+    "mismatched-vm" "sda" "/dev/rbd/rbd/root" "raw" "/var/lib/libvirt/images/bad.qcow2" "12288"; then
     selftest_fail "a mismatched seed was accepted"
   fi
   selftest_assert_eq "$(ftctl_state_get "mismatched-vm" "last_error")" "xcolo_baseline_seed_content_compare_failed:sda" \
@@ -3598,6 +3599,7 @@ selftest_case_xcolo_baseline_seed_uses_primary_nbd_before_runtime_graph() (
 
 selftest_case_xcolo_live_baseline_seeds_from_open_read_only_node() (
   selftest_reset_env
+  for fixture_vm in primary-vm mismatched-vm source; do ftctl_state_set "$fixture_vm" xcolo_overlay_generation=protect-fixture; done
   selftest_info "live FT baseline exports the existing backing node read-only and closes its NBD listener"
   local trace="${SELFTEST_ROOT}/live-seed-qmp.log"
   FTCTL_PROFILE_PRIMARY_URI='qemu:///system'
@@ -3722,6 +3724,7 @@ selftest_case_xcolo_primary_parent_nbd_qemu_user_probe() (
 
 selftest_case_xcolo_baseline_seed_maps_cloud_managed_rbd() (
   selftest_reset_env
+  for fixture_vm in primary-vm mismatched-vm source; do ftctl_state_set "$fixture_vm" xcolo_overlay_generation=protect-fixture; done
   selftest_info "x-colo baseline seed maps cloud-managed secondary RBD targets"
 
   local call_log="${SELFTEST_ROOT}/xcolo-baseline-seed-cloud-rbd.log"
@@ -3765,13 +3768,13 @@ selftest_case_xcolo_baseline_seed_maps_cloud_managed_rbd() (
   ftctl_blockcopy_remote_exec() {
     local out_var="$3" err_var="$4" rc_var="$5" remote_cmd="$6"
     printf 'REMOTE:%s\n' "${remote_cmd}" >> "${call_log}"
-    printf -v "${out_var}" '%s' "format=raw virtual=12345 actual=4096"
+    printf -v "${out_var}" '%s' "format=raw virtual=12288 actual=4096"
     printf -v "${err_var}" '%s' ""
     printf -v "${rc_var}" '%s' "0"
   }
 
   ftctl_xcolo_seed_secondary_baseline_disk \
-    "primary-vm" "sda" "/dev/rbd/rbd/root" "raw" "/dev/rbd/rbd/secondary-root" "12345"
+    "primary-vm" "sda" "/dev/rbd/rbd/root" "raw" "/dev/rbd/rbd/secondary-root" "12288"
 
   selftest_assert_file_contains "${call_log}" "provisioning_backend=cloud-managed"
   selftest_assert_file_contains "${call_log}" "rbd map"
@@ -3959,6 +3962,7 @@ selftest_case_xcolo_librbd_contract_does_not_map_primary_krbd() (
 
 selftest_case_xcolo_baseline_seed_retries_ssh_transport_failure() (
   selftest_reset_env
+  for fixture_vm in primary-vm mismatched-vm source; do ftctl_state_set "$fixture_vm" xcolo_overlay_generation=protect-fixture; done
   selftest_info "x-colo baseline seed retries transient ssh transport failures"
 
   local call_log="${SELFTEST_ROOT}/xcolo-baseline-seed-retry.log"
@@ -4018,13 +4022,13 @@ selftest_case_xcolo_baseline_seed_retries_ssh_transport_failure() (
       printf -v "${rc_var}" '%s' "255"
       return 0
     fi
-    printf -v "${out_var}" '%s' "format=qcow2 virtual=12345 actual=4096"
+    printf -v "${out_var}" '%s' "format=qcow2 virtual=12288 actual=4096"
     printf -v "${err_var}" '%s' ""
     printf -v "${rc_var}" '%s' "0"
   }
 
   ftctl_xcolo_seed_secondary_baseline_disk \
-    "primary-vm" "sda" "/dev/rbd/rbd/root" "raw" "/var/lib/libvirt/images/root.qcow2" "12345"
+    "primary-vm" "sda" "/dev/rbd/rbd/root" "raw" "/var/lib/libvirt/images/root.qcow2" "12288"
 
   selftest_assert_file_contains "${call_log}" "REMOTE:COPY:1"
   ! grep -q REMOTE:CLEANUP "${call_log}" || selftest_fail "unscoped seed cleanup"

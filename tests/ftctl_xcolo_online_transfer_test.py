@@ -37,7 +37,6 @@ class Source:
 
 
 class LiveMirrorTest(unittest.TestCase):
-    @patch.dict('os.environ', FTCTL_XCOLO_VERIFY_MODE='sample')
     def test_per_disk_stall(self):
         source = Source()
         mirrors = LiveMirrors(source)

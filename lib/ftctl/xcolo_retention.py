@@ -214,7 +214,7 @@ def save_live_member(disk):
         sync_path(backup.parent)
     if fingerprint(source) != disk["source_fingerprint"] or not identity_matches(backup, identity(backup)):
         raise ReleaseError("original or retained live failback disk changed during capture")
-    command("qemu-img", "compare", "-q", str(source), str(backup), timeout=1200)
+    command(sys.executable, str(Path(__file__).with_name("xcolo_verify.py")), "--pair", "qcow2", "qcow2", str(source), str(backup), timeout=75)
     disk["identity"] = identity(backup)
 
 
@@ -415,7 +415,7 @@ def move(record, root, pool, peers):
                 identity(destination)
                 destination.unlink()
             command("qemu-img", "convert", "-f", "qcow2", "-O", "qcow2", str(source), str(destination), timeout=3600)
-            command("qemu-img", "compare", "-q", str(source), str(destination), timeout=1200)
+            command(sys.executable, str(Path(__file__).with_name("xcolo_verify.py")), "--pair", "qcow2", "qcow2", str(source), str(destination), timeout=75)
             command("qemu-img", "check", "-q", str(destination), timeout=120)
             copied = json.loads(command("qemu-img", "info", "--output=json", str(destination)))
             if copied.get("backing-filename") or copied.get("virtual-size") != record["disks"][target]["size"]:

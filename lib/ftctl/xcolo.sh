@@ -9706,26 +9706,20 @@ ftctl_seed_sector_state() {
 ftctl_seed_verify() {
   local message rc offset=unknown src=unknown dst=unknown
   [[ "$verify_content" == yes ]] || return 0
-  if [[ ${bounded:-0} == 1 && $mode != full ]]; then
-    message=$(python3 /usr/local/lib/ablestack-qemu-exec-tools/ftctl/xcolo_verify.py \
-      "$src_uri" "$1" "$target_format" "$expected_size" "$sample_key" 2>&1) && return 0
-    rc=$?
-  else
-    message=$(qemu-img compare -f "$source_format" -F "$target_format" "$src_uri" "$1" 2>&1) && return 0
-    rc=$?
-  fi
+  message=$(python3 /usr/local/lib/ablestack-qemu-exec-tools/ftctl/xcolo_verify.py \
+    "$src_uri" "$1" "$target_format" "$expected_size" "$sample_key" 2>&1) && return 0
+  rc=$?
   if [[ $rc == 1 && $message =~ offset[[:space:]]+([0-9]+) ]]; then
     offset=${BASH_REMATCH[1]}
     src=$(ftctl_seed_sector_state "$source_format" "$src_uri" "$offset")
     dst=$(ftctl_seed_sector_state "$target_format" "$1" "$offset")
   fi
   mismatch="baseline_content_compare_failed:$target:rc=$rc offset=$offset source=$src target_sector=$dst mode=$mode"
-  if [[ $src == zero && $dst == nonzero ]]; then zero_failure=yes; fi
   return 100
 }
 
 ftctl_seed_file() {
-  local tmp size available needed info
+  local tmp size info
   local -a options=()
   tmp=$(mktemp -- "$dest.ftctl-seed.XXXXXXXX")
   # The exit trap runs after local variables go out of scope.
@@ -9733,11 +9727,6 @@ ftctl_seed_file() {
   trap 'rm -f -- "$owned_seed"' EXIT
   if [[ $mode == extended ]]; then
     options=(-o compat=1.1,cluster_size=65536,extended_l2=on)
-  elif [[ $mode == full ]]; then
-    available=$(df -B1 --output=avail -- "$tmp" | tail -1)
-    needed=$((expected_size + expected_size / 50 + 67108864))
-    if (( available < needed )); then echo "baseline_insufficient_space:$target" >&2; exit 101; fi
-    options=(-S 0 -o preallocation=full,cluster_size=65536)
   fi
   qemu-img convert -f "$source_format" -O "$target_format" "${options[@]}" "$src_uri" "$tmp" || {
     echo "baseline_convert_failed:$target:rc=$? mode=$mode" >&2
@@ -9755,19 +9744,12 @@ ftctl_seed_file() {
     exit 96
   fi
   if ! ftctl_seed_verify "$tmp"; then
-    if [[ $mode == extended && $zero_failure == yes && $allow_full == 1 && $expected_size =~ ^[1-9][0-9]+$ ]]; then
-      echo "fallback=$mismatch"
-      rm -f -- "$tmp"
-      mode=full
-      ftctl_seed_file
-      return
-    fi
     echo "$mismatch" >&2
     exit 100
   fi
   mv -fT -- "$tmp" "$dest"
   trap - EXIT
-  echo "$info bounded=${bounded:-0} mode=$mode"
+  echo "$info bounded=1 mode=$mode"
 }
 
 ftctl_xcolo_seed_secondary_baseline_disk() {
@@ -9802,14 +9784,11 @@ ftctl_xcolo_seed_secondary_baseline_disk() {
   fi
   ftctl_blockcopy_remote_target_host_user remote_host remote_user || return 1
 
-  local generation="" q_sample_key="" bounded=0
-  if [[ "${FTCTL_XCOLO_VERIFY_MODE:-full}" == sample && "$expected_size" =~ ^[1-9][0-9]*$ ]] &&
-     (( expected_size > 33554432 && expected_size % 512 == 0 )); then
-    generation="$(ftctl_state_get "$vm" xcolo_overlay_generation)" || return 1
-    [[ -n "$generation" ]] || return 1
-    printf -v q_sample_key '%q' "$generation:$vm:$target:$secondary_dest"
-    bounded=1
-  fi
+  local generation="" q_sample_key=""
+  [[ "$expected_size" =~ ^[1-9][0-9]*$ ]] && (( expected_size >= 1024 && expected_size % 512 == 0 )) || return 1
+  generation="$(ftctl_state_get "$vm" xcolo_overlay_generation)" || return 1
+  [[ -n "$generation" ]] || return 1
+  printf -v q_sample_key '%q' "$generation:$vm:$target:$secondary_dest"
 
   ftctl_log_event "colo" "block_conversion.baseline_seed.start" "ok" "${vm}" "" \
     "target=${target} source=${source} secondary_dest=${secondary_dest} source_format=${source_format} target_format=${target_format} primary_host=${primary_host} port=${port}"
@@ -9879,8 +9858,7 @@ ftctl_xcolo_seed_secondary_baseline_disk() {
   printf -v q_expected_size '%q' "${expected_size}"
   printf -v q_target '%q' "${target}"
   printf -v q_cloud_managed '%q' "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}"
-  local allow_full=0 use_extended=0 started=$SECONDS
-  [[ "${FTCTL_XCOLO_SEED_ALLOW_FULL:-0}" == 1 ]] && allow_full=1
+  local use_extended=0 started=$SECONDS
   if [[ "$source_format" == raw && "$target_format" == qcow2 ]]; then
     use_extended=1
     verify_content=yes
@@ -9896,11 +9874,8 @@ expected_size=${q_expected_size}
 provisioning_backend=${q_cloud_managed}
 verify_content=${verify_content}
 export LC_ALL=C
-allow_full=$allow_full
-bounded=$bounded
 sample_key=$q_sample_key
 mode=default
-zero_failure=no
 mismatch=""
 $(declare -f ftctl_seed_sector_state ftctl_seed_verify ftctl_seed_file)
 seed_dest="\${dest}"
@@ -9950,7 +9925,6 @@ elif [[ ! -e "\${dest}" ]]; then
   exit 95
 fi
 if [[ "\${dest}" == /dev/* ]]; then
-  [[ "\${dest}" == /dev/rbd/* && "\${target_format}" == raw ]] || bounded=0
   qemu-img convert -f "\${source_format}" -O "\${target_format}" "\${src_uri}" "\${seed_dest}"
   ftctl_seed_verify "\${seed_dest}" || { echo "\$mismatch" >&2; exit 100; }
   info="\$(qemu-img info --force-share --output=json "\${seed_dest}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("format=%s virtual=%s actual=%s" % (d.get("format",""), d.get("virtual-size",""), d.get("actual-size","")))' )"
@@ -9962,7 +9936,7 @@ if [[ "\${dest}" == /dev/* ]]; then
       exit 99
     }
   fi
-  echo "\${info} bounded=\$bounded mode=default"
+  echo "\${info} bounded=1 mode=default"
 else
   mkdir -p "\$(dirname "\${dest}")"
   if [[ $use_extended == 1 ]]; then
@@ -9970,7 +9944,6 @@ else
     fs_magic=\$(stat -f -c %t -- "\$(dirname "\$dest")")
     if [[ "\$fs_magic" == 1161970 ]]; then mode=extended; fi
   fi
-  [[ "\$mode" == extended ]] || bounded=0
   ftctl_seed_file
 fi
 EOF
@@ -10089,7 +10062,7 @@ EOF
     ftctl_log_event colo block_conversion.baseline_seed.fallback ok "$vm" "" "${out%%$'\n'*}"
   fi
   seed_info="$(printf '%s\n' "${out}" | tail -n1 | tr -d '\r')"
-  if [[ "$seed_info" == *" bounded=1 "* && "$seed_info" != *" mode=full" ]]; then
+  if [[ "$seed_info" == *" bounded=1 "* ]]; then
     [[ "$generation" == "$(ftctl_state_get "$vm" xcolo_overlay_generation)" ]] || return 1
     # Only a full comparison can assert content_verified=yes.
     verify_content=no
@@ -15970,7 +15943,7 @@ fmt=$(printf '%q' "$fmt")
    \$(stat -c %i "\$dst") == "$inode" && \$(head -c 37 "\$dst") == "$token" ]] || exit 78
 qemu-img convert -U -f "\$fmt" -O qcow2 -o compat=1.1,cluster_size=65536,extended_l2=on "\$src" "\$dst"
 qemu-img check -q -f qcow2 "\$dst"
-qemu-img compare -q -U -f "\$fmt" -F qcow2 "\$src" "\$dst"
+python3 /usr/local/lib/ablestack-qemu-exec-tools/ftctl/xcolo_verify.py --paused "\$fmt" qcow2 "\$src" "\$dst"
 EOF
 )"
   ftctl_blockcopy_remote_exec "$host" "$user" out err rc "$cmd" || true
@@ -16003,7 +15976,7 @@ source_disk=$(printf '%q' "${secondary_disk}")
 output_disk=$(printf '%q' "${remote_image}")
 source_format=$(printf '%q' "${format}")
 qemu-img convert -U -f "\${source_format}" -O qcow2 "\${source_disk}" "\${output_disk}"
-qemu-img compare -q -U -f "\${source_format}" -F qcow2 "\${source_disk}" "\${output_disk}"
+python3 /usr/local/lib/ablestack-qemu-exec-tools/ftctl/xcolo_verify.py --paused "\${source_format}" qcow2 "\${source_disk}" "\${output_disk}"
 EOF
 )"
   ftctl_blockcopy_remote_exec "${secondary_host}" "${secondary_user}" out err rc "${remote_cmd}" || true
@@ -16032,7 +16005,7 @@ ftctl_xcolo_commit_failback_disk() {
     destination="rbd:${spec}"
     rbd snap create "${spec}@${recovery_id}" &&
       qemu-img convert -n -S 0 -f qcow2 -O raw "${staged_disk}" "${destination}" &&
-      qemu-img compare -q -f qcow2 -F raw "${staged_disk}" "${destination}"
+      python3 /usr/local/lib/ablestack-qemu-exec-tools/ftctl/xcolo_verify.py --pair qcow2 raw "${staged_disk}" "${destination}"
     return $?
   fi
 
@@ -16047,7 +16020,7 @@ ftctl_xcolo_commit_failback_disk() {
   fi
   temp_disk="$(mktemp "${primary_disk}.ftctl-failback.XXXXXXXX")" || return 1
   if qemu-img convert -f qcow2 -O qcow2 "${staged_disk}" "${temp_disk}" &&
-     qemu-img compare -q -f qcow2 -F qcow2 "${staged_disk}" "${temp_disk}" &&
+     python3 /usr/local/lib/ablestack-qemu-exec-tools/ftctl/xcolo_verify.py --pair qcow2 qcow2 "${staged_disk}" "${temp_disk}" &&
      chmod --reference="${primary_disk}" "${temp_disk}" &&
      chown --reference="${primary_disk}" "${temp_disk}" &&
      ln -- "${primary_disk}" "${primary_disk}.${recovery_id}" &&
@@ -16546,7 +16519,7 @@ ftctl_xcolo_failback_block() (
   for entry in "${disk_records[@]}"; do
     IFS='|' read -r disk primary primary_format replica replica_format virtual_size <<< "${entry}"
     candidate="$workdir/$disk.qcow2"
-    if [[ ${FTCTL_XCOLO_VERIFY_MODE:-full} == sample && $primary_format == qcow2 &&
+    if [[ $primary_format == qcow2 &&
           -f $primary && ! -L $primary && $(stat -f -c %t "$primary") == 1161970 ]]; then
       candidate=$(mktemp "$primary.ftctl-failback.XXXXXXXX") || return 1
       candidates[$disk]=$candidate

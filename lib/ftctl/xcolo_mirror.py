@@ -1,6 +1,5 @@
 """Mirror writable QEMU block backends while their guest is running."""
 
-import os
 import time
 
 from xcolo_release import ReleaseError, wait_for
@@ -36,8 +35,6 @@ class LiveMirrors:
         return all(jobs[name]["ready"] for name in self.running)
 
     def wait_ready(self, timeout):
-        if os.environ.get("FTCTL_XCOLO_VERIFY_MODE") != "sample":
-            return wait_for(self.ready, "online disk mirrors did not converge", timeout)
         # Fail a stalled member even when another disk continues to progress.
         progress = {name: (-1, time.monotonic()) for name in self.running}
 
