@@ -72,3 +72,21 @@ implicitly expanded from whatever happens to be installed inside a VM.
 After deployment, compare catalog SHA-256 on all migration hosts and test a
 process read on both sides of a VM migration. Removing an older approved
 bundle is an explicit compatibility change requiring guest inventory review.
+
+### Golden image preparation (issue #206)
+
+On a disposable Rocky Linux 10 or Ubuntu 26.04 cloud image with cloud-init,
+growpart, wget and the filesystem resize utility, run
+`sudo bash install-linux.sh --golden-image` from the family process ISO.
+Rocky also needs NetworkManager and curl. The no-argument installer remains
+process-only. Use the image option before capture, never as a routine guest repair.
+The equivalent configuration-only entry point is `cloud_init_auto --golden-image`.
+
+The Ubuntu module extends distribution CloudStack detection for the ABLESTACK
+CELL DMI product at the network stage. Rocky provides a temporary DHCP server
+hint to cloud-init through its networkd lease reader. Check the DHCP authority
+on shared networks. Existing conflicting files abort installation. Remove
+superseded image-specific overrides on the build copy first. Retest after Python
+or cloud-init upgrades. The option does not clean keys, change users, restart
+networking or generalize a running instance. Complete cloud-init clean and
+offline sysprep separately, then verify two independent instances.

@@ -1,0 +1,95 @@
+# Copyright 2026 ABLECLOUD. Apache-2.0.
+"""Explicit image preparation only. Never reset live instance state."""
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+PAYLOAD = Path(__file__).resolve().parent
+HEADER = "# Managed by ABLESTACK golden image tools\n"
+CFG = """datasource_list: [ ConfigDrive, NoCloud, CloudStack, None ]
+preserve_hostname: false
+disable_root: true
+ssh_pwauth: false
+ssh_deletekeys: true
+allow_public_ssh_keys: true
+growpart:
+  mode: auto
+  devices: ['/']
+resize_rootfs: true
+"""
+DROPIN = """[Service]
+ExecStartPre=-/usr/local/sbin/ablestack-cloudstack-lease
+ExecStartPost=-/usr/bin/rm -f /run/systemd/netif/leases/ablestack-cloudstack
+"""
+
+
+def plan(family, version, python_dir):
+    files = {}
+    cfg = CFG
+    if (family, version) == ("ubuntu", "26.04"):
+        module = python_dir / "ablestack_cloud"
+        files[module / "__init__.py"] = ("", 0o644)
+        files[module / "DataSourceCloudStack.py"] = (
+            (PAYLOAD / "DataSourceCloudStack.py").read_text(), 0o644)
+        cfg += "datasource_pkg_list: [ ablestack_cloud ]\n"
+    elif family == "rocky" and version.startswith("10."):
+        files[Path("/usr/local/sbin/ablestack-cloudstack-lease")] = (
+            (PAYLOAD / "lease.sh").read_text(), 0o755)
+        files[Path("/etc/systemd/system/cloud-init.service.d/20-ablestack.conf")] = (
+            HEADER + DROPIN, 0o644)
+        cfg += "datasource:\n  CloudStack:\n    max_wait: 35\n    timeout: 5\n"
+    else:
+        raise SystemExit("Golden mode supports Rocky 10 and Ubuntu 26.04 only")
+    files[Path("/etc/cloud/ds-identify.cfg")] = ("policy: enabled\n", 0o644)
+    files[Path("/etc/cloud/cloud.cfg.d/99-ablestack-golden.cfg")] = (HEADER + cfg, 0o644)
+    return files
+
+
+def apply(files):
+    # Reject conflicts before writing any file. Never follow a target symlink.
+    for path, (content, _) in files.items():
+        if path.is_symlink() or any(p.is_symlink() for p in path.parents):
+            raise SystemExit("Symlink in golden configuration path: " + str(path))
+        if path.exists() and path.read_text() != content:
+            raise SystemExit("Conflicting configuration: " + str(path))
+    for path, (content, mode) in files.items():
+        if path.exists():
+            continue
+        path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as tmp:
+            tmp.write(content)
+        try:
+            os.chmod(tmp.name, mode)
+            os.link(tmp.name, path)
+        finally:
+            os.unlink(tmp.name)
+
+
+def main():
+    if os.geteuid() or len(sys.argv) != 3:
+        raise SystemExit("Run the golden image installer as root")
+    family, version = sys.argv[1:]
+    required = ["cloud-init", "growpart", "wget"]
+    if family == "rocky":
+        required.extend(["nmcli", "curl", "xfs_growfs"])
+    else:
+        required.append("resize2fs")
+    for tool in required:
+        if not shutil.which(tool):
+            raise SystemExit("Missing prerequisite: " + tool)
+    py = Path("/usr/local/lib/python%d.%d/dist-packages" % sys.version_info[:2])
+    if family == "ubuntu":
+        if str(py) not in sys.path:
+            raise SystemExit("Missing local Python module path")
+        from cloudinit.sources.DataSourceCloudStack import DataSourceCloudStack
+        if not hasattr(DataSourceCloudStack, "ds_detect"):
+            raise SystemExit("Unsupported cloud-init version")
+    files = plan(family, version, py)
+    apply(files)
+    print("Golden image configuration installed. Generalize offline before capture.")
+
+
+if __name__ == "__main__":
+    main()
