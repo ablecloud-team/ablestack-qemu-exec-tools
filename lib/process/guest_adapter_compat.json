@@ -358,6 +358,49 @@
         "ProcessProfile.ps1": "0f6daca21256d0061e6671c763ecaaaff85846bfc18d84ad863c52eb4d999899",
         "Start-ProcessProfile.ps1": "fc751ec17f4009cb73d3aa2927688df9291a84785842e1a31aa50620f8697f82"
       }
+    },
+    {
+      "id": "host-459bddf1e025-51459750387-windows-read",
+      "profile": "windows-read",
+      "sha256": {
+        "ProcessList.ps1": "b64869b5fe0ca9084100c80eea91ed72ab2944f5f8a4b87ec9358b18aefe7c3e",
+        "AbleProcessIdentity.dll": "2f63393209144fd3ff1adc05871dbc08a0f614899cb9beb3c9aa1ad024c43be5"
+      }
+    },
+    {
+      "id": "host-459bddf1e025-51459750387-windows-action",
+      "profile": "windows-action",
+      "sha256": {
+        "ProcessAction.ps1": "aff47d621639be6aa6d766e9fdd4990459c21155d56a016eabac068c3a1207af",
+        "AbleProcessAction.dll": "9b1633f164591426d2e7e5c82d8e04da1e7b1e61dc6c84ad677ece871abd123a",
+        "AbleProcessIdentity.dll": "2f63393209144fd3ff1adc05871dbc08a0f614899cb9beb3c9aa1ad024c43be5"
+      }
+    },
+    {
+      "id": "host-459bddf1e025-51459750387-windows-profile",
+      "profile": "windows-profile",
+      "sha256": {
+        "ProcessAction.ps1": "aff47d621639be6aa6d766e9fdd4990459c21155d56a016eabac068c3a1207af",
+        "AbleProcessAction.dll": "9b1633f164591426d2e7e5c82d8e04da1e7b1e61dc6c84ad677ece871abd123a",
+        "AbleProcessIdentity.dll": "2f63393209144fd3ff1adc05871dbc08a0f614899cb9beb3c9aa1ad024c43be5",
+        "ProcessProfile.ps1": "0f6daca21256d0061e6671c763ecaaaff85846bfc18d84ad863c52eb4d999899",
+        "Start-ProcessProfile.ps1": "fc751ec17f4009cb73d3aa2927688df9291a84785842e1a31aa50620f8697f82"
+      }
+    },
+    {
+      "id": "host-459bddf1e025-51459750387-rocky-read",
+      "profile": "rocky-read",
+      "sha256": {
+        "process_list_linux.py": "80ee40438185c440e86f69a9b2caff56a8de73acb830cd79d1862f328e2bdd3d",
+        "process-read-launcher": "2e202dc05be052ab636799291092d3da46a4f42028fb466f34923791fe3b38a4"
+      }
+    },
+    {
+      "id": "host-459bddf1e025-51459750387-ubuntu-read",
+      "profile": "ubuntu-read",
+      "sha256": {
+        "process_list_linux.py": "80ee40438185c440e86f69a9b2caff56a8de73acb830cd79d1862f328e2bdd3d"
+      }
     }
   ]
 }

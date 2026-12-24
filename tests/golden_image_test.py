@@ -16,7 +16,24 @@ class GoldenTests(unittest.TestCase):
         self.assertNotIn("datasource_pkg_list", rocky[cfg][0])
         self.assertIn(Path("/usr/local/sbin/ablestack-cloudstack-lease"), rocky)
         with self.assertRaises(SystemExit):
-            plan("debian", "13", Path("/test"))
+            plan("debian", "12", Path("/test"))
+
+    def test_debian_native_network_stage(self):
+        files = plan("debian", "13", Path("/test"))
+        policy = Path("/etc/cloud/ds-identify.cfg")
+        cfg = Path("/etc/cloud/cloud.cfg.d/99-ablestack-golden.cfg")
+        self.assertEqual(set(files), {policy, cfg})
+        self.assertEqual(files[policy], ("policy: enabled\n", 0o644))
+        for setting in ("NoCloud, CloudStack", "max_wait: 35", "timeout: 5",
+                        "resize_rootfs: true", "ssh_pwauth: false", "growpart:"):
+            self.assertIn(setting, files[cfg][0])
+        with TemporaryDirectory() as root:
+            targets = {Path(root) / path.name: data for path, data in files.items()}
+            apply(targets)
+            apply(targets)
+            for path, (data, mode) in targets.items():
+                self.assertEqual(path.read_text(), data)
+                self.assertEqual(path.stat().st_mode & 0o777, mode)
 
     def test_repeat_and_refuse_conflicts(self):
         with TemporaryDirectory() as root:

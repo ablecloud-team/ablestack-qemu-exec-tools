@@ -28,8 +28,8 @@ esac
 [[ -f "$here/SHA256SUMS" ]] || fail 'ISO checksum manifest missing'
 (cd "$here" && sha256sum -c --status SHA256SUMS) || fail 'ISO payload checksum mismatch'
 [[ -r "$here/FAMILY" && $(cat "$here/FAMILY") == "$family" ]] || fail "Wrong Tools ISO for $family"
-if $golden && [[ "$family:$version" != rocky:10 && "$family:$version" != ubuntu:26.04 ]]; then
-    fail 'Golden mode supports Rocky 10 and Ubuntu 26.04 only'
+if $golden && [[ "$family:$version" != rocky:10 && "$family:$version" != ubuntu:26.04 && "$family:$version" != debian:13 ]]; then
+    fail 'Golden mode supports Rocky 10, Ubuntu 26.04 and Debian 13 only'
 fi
 repo="$here/packages/$version"
 [[ -d "$repo" ]] || fail "Offline payload missing for $family $version"
