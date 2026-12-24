@@ -34,6 +34,9 @@ def plan(family, version, python_dir):
         files[module / "DataSourceCloudStack.py"] = (
             (PAYLOAD / "DataSourceCloudStack.py").read_text(), 0o644)
         cfg += "datasource_pkg_list: [ ablestack_cloud ]\n"
+    elif (family, version) == ("debian", "13"):
+        # The stock network-stage source reads systemd-networkd DHCP leases.
+        cfg += "datasource:\n  CloudStack:\n    max_wait: 35\n    timeout: 5\n"
     elif family == "rocky" and version.startswith("10."):
         files[Path("/usr/local/sbin/ablestack-cloudstack-lease")] = (
             (PAYLOAD / "lease.sh").read_text(), 0o755)
@@ -41,7 +44,7 @@ def plan(family, version, python_dir):
             HEADER + DROPIN, 0o644)
         cfg += "datasource:\n  CloudStack:\n    max_wait: 35\n    timeout: 5\n"
     else:
-        raise SystemExit("Golden mode supports Rocky 10 and Ubuntu 26.04 only")
+        raise SystemExit("Golden mode supports Rocky 10, Ubuntu 26.04 and Debian 13 only")
     files[Path("/etc/cloud/ds-identify.cfg")] = ("policy: enabled\n", 0o644)
     files[Path("/etc/cloud/cloud.cfg.d/99-ablestack-golden.cfg")] = (HEADER + cfg, 0o644)
     return files
@@ -86,6 +89,12 @@ def main():
         from cloudinit.sources.DataSourceCloudStack import DataSourceCloudStack
         if not hasattr(DataSourceCloudStack, "ds_detect"):
             raise SystemExit("Unsupported cloud-init version")
+    if (family, version) == ("debian", "13"):
+        if not shutil.which("netplan") or not Path("/usr/lib/systemd/systemd-networkd").is_file():
+            raise SystemExit("Debian 13 requires netplan and systemd-networkd")
+        from cloudinit.sources import DataSourceCloudStack
+        if not hasattr(DataSourceCloudStack, "DataSourceCloudStack"):
+            raise SystemExit("Missing CloudStack datasource")
     files = plan(family, version, py)
     apply(files)
     print("Golden image configuration installed. Generalize offline before capture.")

@@ -75,12 +75,17 @@ bundle is an explicit compatibility change requiring guest inventory review.
 
 ### Golden image preparation (issue #206)
 
-On a disposable Rocky Linux 10 or Ubuntu 26.04 cloud image with cloud-init,
+On a disposable Rocky Linux 10, Debian 13 or Ubuntu 26.04 cloud image with cloud-init,
 growpart, wget and the filesystem resize utility, run
 `sudo bash install-linux.sh --golden-image` from the family process ISO.
 Rocky also needs NetworkManager and curl. The no-argument installer remains
 process-only. Use the image option before capture, never as a routine guest repair.
 The equivalent configuration-only entry point is `cloud_init_auto --golden-image`.
+
+For Debian 13 use the generic amd64 image with netplan and systemd-networkd.
+The enabled discovery policy lets the stock CloudStack source read the DHCP
+server from networkd even when the DMI product identifies ABLESTACK CELL.
+Debian 12 supports the regular process installer only.
 
 The Ubuntu module extends distribution CloudStack detection for the ABLESTACK
 CELL DMI product at the network stage. Rocky provides a temporary DHCP server
