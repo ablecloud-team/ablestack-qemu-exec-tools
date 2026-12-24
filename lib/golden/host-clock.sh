@@ -41,7 +41,16 @@ case ${1:-} in
     probe) probe; exit;;
     status) chronyc sources -n; chronyc tracking;exit;;
     restore) restore;exit;;
-    enable-step) ;;
+    enable-step)
+        # On first boot agetty can revoke tty1 while chronyc writes progress.
+        # Verification and rollback must not depend on a console descriptor.
+        exec 3>&1
+        umask 077
+        log=$(mktemp /var/log/ablestack-clock.XXXXXXXX)
+        exec </dev/null >>"$log" 2>&1
+        trap 'rc=$?; if (( rc )); then echo "host-clock failed, see $log" >&3 || :; else echo "host-clock ready, see $log" >&3 || :; fi' EXIT
+        umask 022
+        ;;
     *) die 'use enable-step (allows backward steps), status or restore';;
 esac
 [[ -f $conf && ! -L $conf ]] || die 'install chrony first and check configuration'
@@ -72,5 +81,5 @@ chronyd -p -f "$conf" >/dev/null
 systemctl daemon-reload
 systemctl enable "$unit"
 systemctl restart "$unit"
-chronyc waitsync 40 0.01 0 1
+chronyc -n waitsync 40 0.01 0 1
 chronyc -n sources | grep -E '^#[*] +KVM '
