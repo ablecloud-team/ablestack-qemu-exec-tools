@@ -17,11 +17,13 @@ for family in rocky ubuntu debian; do
     cp -a "$packages/$family/." "$root/packages/"
     bash "$repo/scripts/stage-process-repair.sh" "$root"
     install -m 0755 "$repo/scripts/install-guest-process-linux.sh" "$root/install-linux.sh"
+    install -m 0755 "$repo/lib/golden/host-clock.sh" "$root/host-clock.sh"
     mkdir "$root/golden"
     install -m 0644 "$repo/lib/golden/"{configure.py,DataSourceCloudStack.py,lease.sh} "$root/golden/"
     printf '%s\n' "$family" > "$root/FAMILY"
     printf 'ABLESTACK Tools offline guest installer for %s. Run: sudo bash install-linux.sh\n' "$family" > "$root/README.txt"
     echo 'Rocky 10 / Ubuntu 26.04 / Debian 13 image builders only: sudo bash install-linux.sh --golden-image' >> "$root/README.txt"
+    echo "Optional dedicated KVM PHC mode requires chrony and ptp_kvm. Allows backward clock steps. Run sudo bash host-clock.sh enable-step, status or restore." >> "$root/README.txt"
     (cd "$root" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$stage/checksums-$family"
     mv "$stage/checksums-$family" "$root/SHA256SUMS"
     genisoimage -quiet -r -J -V "ABLESTACK-${family^^}" \
