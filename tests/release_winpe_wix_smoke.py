@@ -103,25 +103,28 @@ for required in (
     "sha256sum -c SHA256SUMS",
     "Required WinPE artifact directory was not found",
     "RPM-installed WinPE ISO metadata/link/checksum validation failed.",
-    "Expected exactly 34 GitHub Release assets",
+    "Expected exactly 27 GitHub Release assets",
     'link_plain "$guest_dir/manifest.json"',
     'cat "$guest_dir/SHA256SUMS" release/winpe/SHA256SUMS',
     'cd "$OUT_DIR" && sha256sum -c SHA256SUMS',
     "python3 scripts/process_guest_iso_manifest.py",
-    'ABLESTACK-Tools-rocky${ver}-${VERSION}.iso',
+    '''test "$(find "$guest_dir" -name '*.iso' | wc -l)" -eq 4''',
+    'for iso in "$guest_dir"/*.iso release/winpe/*.iso; do',
     "GitHub Release asset must be smaller than 2 GiB",
     "-size +2147483647c",
 ):
     if required not in workflow:
         fail(f"build.yml is missing release guard: {required}")
+if "ABLESTACK-Tools-rocky${ver}-${VERSION}.iso" in workflow:
+    fail("build.yml still publishes per-version Rocky ISOs")
 if workflow.count('host_os_minor: ["9.6", "9.7", "9.8", "9.9"]') != 5:
     fail("build.yml does not build core, HANGCTL, FTCTL, V2K, and N2K for every Rocky minor")
 if workflow.count('9.6|9.7|9.8) REPO_ROOT="https://dl.rockylinux.org/vault/rocky/${ROCKY_MINOR}"') != 6:
     fail("build.yml does not route every Rocky 9.6, 9.7 and 9.8 package repo setup to the vault")
 if workflow.count('9.9) REPO_ROOT="https://dl.rockylinux.org/pub/rocky/${ROCKY_MINOR}"') != 6:
     fail("build.yml does not route every Rocky 9.9 package repo setup to the public mirror")
-if workflow.count("for ver in 9.6 9.7 9.8 9.9; do") != 6:
-    fail("build.yml does not collect and package every Rocky package repository")
+if workflow.count("for ver in 9.6 9.7 9.8 9.9; do") != 5:
+    fail("build.yml does not collect all five Rocky RPM families for every host minor")
 for artifact_pattern in (
     "rpm-package-${{ matrix.host_os_minor }}",
     "hangctl-rpm-package-rocky${{ matrix.host_os_minor }}",
@@ -141,8 +144,8 @@ if "os_version: [22.04, 24.04, 26.04]" not in workflow:
     fail("build.yml does not build DEB packages on the Ubuntu 26.04 runner")
 if "for ver in 22.04 24.04 26.04; do" not in workflow:
     fail("build.yml does not collect the Ubuntu 26.04 DEB repository")
-if workflow.count("deb/deb-ubuntu26.04") != 2:
-    fail("build.yml does not document Ubuntu 26.04 in both release and ISO manifests")
+if workflow.count("deb/deb-ubuntu26.04") != 1:
+    fail("build.yml does not document Ubuntu 26.04 in the release manifest")
 if "No DEB repo found for Ubuntu ${ver} in workflow artifacts." not in workflow:
     fail("build.yml does not fail closed when an Ubuntu DEB repository is missing")
 if "workflow_run:" in workflow:

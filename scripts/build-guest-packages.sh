@@ -9,7 +9,7 @@ mkdir -p "$out"
 for major in 8 9 10; do
     dest="$out/rocky/$major"
     mkdir -p "$dest"
-    packages=(qemu-guest-agent policycoreutils policycoreutils-python-utils)
+    packages=(qemu-guest-agent chrony policycoreutils policycoreutils-python-utils)
     if [[ $major == 8 ]]; then packages+=(python39); else packages+=(python3); fi
     docker run --rm -v "$dest:/out" "rockylinux/rockylinux:$major" \
         bash -euo pipefail -c '
@@ -30,7 +30,7 @@ for spec in ubuntu:22.04 ubuntu:24.04 ubuntu:26.04 debian:12 debian:13; do
       apt-get update -qq
       apt-get install -y -qq --no-install-recommends dpkg-dev
       apt-get clean
-      apt-get --download-only install -y --reinstall qemu-guest-agent python3
+      apt-get --download-only install -y --reinstall qemu-guest-agent chrony python3
       cp /var/cache/apt/archives/*.deb /out/
       ls /out/qemu-guest-agent_*.deb >/dev/null
       cd /out

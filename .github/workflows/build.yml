@@ -2160,170 +2160,6 @@ jobs:
           echo "===== Generated release_notes.md ====="
           cat release_notes.md
 
-      - name: Generate OS-specific ISOs
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="${RELEASE_TAG}"
-          mkdir -p build
-          test "$(tr -d '\r\n' < dist/linux-process-launchers/SOURCE_COMMIT)" = "$(git rev-parse HEAD)"
-          install -m 0755 dist/linux-process-launchers/process-read-launcher build/process-read-launcher
-          install -m 0755 dist/linux-process-launchers/process-action-launcher build/process-action-launcher
-
-          mkdir -p build/iso/rocky build/iso/ubuntu build/iso/windows
-          rm -rf build/iso-staging
-          mkdir -p build/iso-staging/ubuntu build/iso-staging/windows
-
-          cat <<'EOF' > build/iso-staging/ubuntu/README.txt
-          ABLESTACK QEMU Exec Tools Offline ISO
-          Target OS: Ubuntu
-
-          Contents
-            - deb/deb-ubuntu22.04
-            - deb/deb-ubuntu24.04
-            - deb/deb-ubuntu26.04
-            - completions/
-            - install-linux.sh
-            - uninstall-linux.sh
-          EOF
-
-          cat <<'EOF' > build/iso-staging/windows/README.txt
-          ABLESTACK QEMU Exec Tools Offline ISO
-          Target OS: Windows
-
-          Contents
-            - msi/
-            - virtio/
-            - install.bat
-            - install.ps1
-          EOF
-
-          for ver in 9.6 9.7 9.8 9.9; do
-            rocky_staging="build/iso-staging/rocky${ver}"
-            mkdir -p "${rocky_staging}"/{rpm,v2k,n2k,completions,bin}
-
-            cat > "${rocky_staging}/README.txt" <<EOF
-          ABLESTACK QEMU Exec Tools Offline ISO
-          Target OS: Rocky Linux ${ver} / ABLESTACK Host
-
-          Contents
-            - rpm/rpm-rocky${ver}
-            - rpm/hangctl-rpm-rocky${ver}
-            - rpm/ftctl-rpm-rocky${ver}
-            - v2k/v2k-rpm-rocky${ver}
-            - n2k/n2k-rpm-rocky${ver}
-            - completions/
-            - install-linux.sh
-            - uninstall-linux.sh
-          EOF
-
-            cp -a "release/rpm/rpm-rocky${ver}" "${rocky_staging}/rpm/"
-            cp -a "release/rpm/hangctl-rpm-rocky${ver}" "${rocky_staging}/rpm/"
-            cp -a "release/rpm/ftctl-rpm-rocky${ver}" "${rocky_staging}/rpm/"
-            cp -a "release/v2k/v2k-rpm-rocky${ver}" "${rocky_staging}/v2k/"
-            cp -a "release/n2k/n2k-rpm-rocky${ver}" "${rocky_staging}/n2k/"
-            if [[ -d release/completions ]]; then
-              cp -a release/completions/. "${rocky_staging}/completions/"
-            fi
-            if [[ -d release/bin ]]; then
-              cp -a release/bin/. "${rocky_staging}/bin/"
-            fi
-            bash scripts/stage-process-repair.sh "${rocky_staging}"
-            cp -a release/install-linux.sh "${rocky_staging}/"
-            cp -a release/uninstall-linux.sh "${rocky_staging}/"
-
-            volume_minor="${ver/.}"
-            mkisofs -o "build/iso/rocky/ABLESTACK-Tools-rocky${ver}-${VERSION}.iso" \
-              -V "ABLESTACK-Rocky${volume_minor}" \
-              -r -J "${rocky_staging}"
-          done
-
-          # Rocky 10.2 guest support is a process-only repair media. Its host
-          # package repository is intentionally not taken from Rocky 9.
-          rocky10_staging="build/iso-staging/rocky10.2"
-          mkdir -p "$rocky10_staging"
-          bash scripts/stage-process-repair.sh "$rocky10_staging"
-          cp docs/process-management-linux-repair.md "$rocky10_staging/README.md"
-          cat > "$rocky10_staging/install-linux.sh" <<'SH'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          if [[ "${1:-}" != --mode || "${2:-}" != process-management ]]; then
-            echo 'Usage: bash install-linux.sh --mode process-management' >&2
-            exit 2
-          fi
-          exec bash "$(cd "$(dirname "$0")" && pwd -P)/process-management/install-linux.sh"
-          SH
-          chmod 0755 "$rocky10_staging/install-linux.sh"
-          mkisofs -o "build/iso/rocky/ABLESTACK-Tools-rocky10.2-${VERSION}.iso" \
-            -V "ABLESTACK-Rocky102" -r -J "$rocky10_staging"
-
-          mkdir -p build/iso-staging/ubuntu/deb build/iso-staging/ubuntu/completions
-          cp -a release/deb/. build/iso-staging/ubuntu/deb/
-          if [[ -d release/completions ]]; then
-            cp -a release/completions/. build/iso-staging/ubuntu/completions/
-          fi
-          bash scripts/stage-process-repair.sh build/iso-staging/ubuntu
-          cp -a release/install-linux.sh build/iso-staging/ubuntu/
-          cp -a release/uninstall-linux.sh build/iso-staging/ubuntu/
-
-          mkdir -p build/iso-staging/windows/msi build/iso-staging/windows/virtio
-          if [[ -d release/msi ]]; then
-            cp -a release/msi/. build/iso-staging/windows/msi/
-          fi
-          if [[ -d release/virtio ]]; then
-            cp -a release/virtio/. build/iso-staging/windows/virtio/
-          fi
-          cp -a release/install.bat build/iso-staging/windows/
-          cp -a release/install.ps1 build/iso-staging/windows/
-          PROCESS_PAYLOAD=$(find dist -type d -name windows-process-payload | head -n 1)
-          if [[ -z "$PROCESS_PAYLOAD" ]]; then
-            echo 'Windows process payload missing; build/download matching windows-process-repair artifact first' >&2
-            exit 2
-          fi
-          test "$(tr -d '\r\n' < "$PROCESS_PAYLOAD/SOURCE_COMMIT")" = "$(git rev-parse HEAD)"
-          cp -a "$PROCESS_PAYLOAD" build/iso-staging/windows/process-management
-
-          mkisofs -o "build/iso/ubuntu/ABLESTACK-Tools-ubuntu-${VERSION}.iso" \
-            -V "ABLESTACK-Ubuntu" \
-            -r -J build/iso-staging/ubuntu
-
-          mkisofs -o "build/iso/windows/ABLESTACK-Tools-windows-${VERSION}.iso" \
-            -V "ABLESTACK-Windows" \
-            -r -J build/iso-staging/windows
-
-          find build/iso -type f -name '*.iso' -ls
-
-      - name: Record and verify process artifact manifest
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -m unittest discover -s tests -p process_artifact_manifest_test.py -v
-          python3 scripts/process_artifact_manifest.py \
-            --root build/iso --source-commit "$(git rev-parse HEAD)" \
-            --workflow-run-id "$GITHUB_RUN_ID" --version "$RELEASE_TAG" --packages-root release
-          (cd build/iso && sha256sum -c SHA256SUMS)
-          listing="$(mktemp)"
-          trap 'rm -f "$listing"' EXIT
-          for iso in build/iso/rocky/*.iso build/iso/ubuntu/*.iso build/iso/windows/*.iso; do
-            isoinfo -i "$iso" -R -f > "$listing"
-            grep -Eq '^/process-management/install(-linux\.sh|\.ps1)$' "$listing"
-            case "$iso" in
-              */ABLESTACK-Tools-rocky9.*)
-                ver="${iso#*ABLESTACK-Tools-rocky}"
-                ver="${ver%%-*}"
-                for repo in "rpm/rpm-rocky${ver}" "rpm/hangctl-rpm-rocky${ver}" "rpm/ftctl-rpm-rocky${ver}" \
-                            "v2k/v2k-rpm-rocky${ver}" "n2k/n2k-rpm-rocky${ver}"; do
-                  grep -Fx "/${repo}/repodata/repomd.xml" "$listing"
-                done
-                ;;
-              */ABLESTACK-Tools-ubuntu-*)
-                for ver in 22.04 24.04 26.04; do
-                  grep -Fx "/deb/deb-ubuntu${ver}/dists/stable/main/binary-amd64/Packages.gz" "$listing"
-                done
-                ;;
-            esac
-          done
-
       - name: Stage and verify uniquely named GitHub Release assets
         shell: bash
         run: |
@@ -2355,9 +2191,6 @@ jobs:
             fi
           }
 
-          for iso in build/iso/rocky/*.iso build/iso/ubuntu/*.iso build/iso/windows/*.iso; do
-            link_plain "${iso}"
-          done
           # Mold requires exactly one guest ISO per family and flat release filenames.
           guest_dir=dist/mold-guest-isos
           commit=$(git rev-parse HEAD)
@@ -2369,11 +2202,8 @@ jobs:
             link_plain "$iso"
           done
 
-          # Keep WinPE and the standard Tools media verifiable alongside the catalog.
-          {
-            cat "$guest_dir/SHA256SUMS" release/winpe/SHA256SUMS
-            sed -E 's|  [^/]+/|  |' build/iso/SHA256SUMS
-          } > "$OUT_DIR/SHA256SUMS"
+          test "$(find "$guest_dir" -name '*.iso' | wc -l)" -eq 4
+          cat "$guest_dir/SHA256SUMS" release/winpe/SHA256SUMS > "$OUT_DIR/SHA256SUMS"
           (cd "$OUT_DIR" && sha256sum -c SHA256SUMS)
           test "$(wc -c < "$OUT_DIR/manifest.json")" -le 65536
           test "$(wc -c < "$OUT_DIR/SHA256SUMS")" -le 65536
@@ -2409,8 +2239,8 @@ jobs:
           fi
 
           asset_count="$(find "${OUT_DIR}" -maxdepth 1 -type f | wc -l)"
-          if [[ "${asset_count}" -ne 34 ]]; then
-            echo "[ERR] Expected exactly 34 GitHub Release assets, found ${asset_count}." >&2
+          if [[ "${asset_count}" -ne 27 ]]; then
+            echo "[ERR] Expected exactly 27 GitHub Release assets, found ${asset_count}." >&2
             find "${OUT_DIR}" -maxdepth 1 -type f -printf '%f\n' | sort >&2
             exit 2
           fi
@@ -2431,23 +2261,7 @@ jobs:
         with:
           name: release-validation-${{ github.run_number }}
           path: |
-            build/iso/**
-            dist/mold-guest-isos/*.iso
-            release/upload-assets/manifest.json
-            release/upload-assets/SHA256SUMS
-            release/rpm/rpm-rocky9.*/ablestack-qemu-exec-tools-*.rpm
-            release/rpm/hangctl-rpm-rocky9.*/ablestack_vm_hangctl-*.rpm
-            release/rpm/ftctl-rpm-rocky9.*/ablestack_vm_ftctl-*.rpm
-            release/v2k/v2k-rpm-rocky9.6/ablestack_v2k-*.x86_64.rpm
-            release/v2k/v2k-rpm-rocky9.7/ablestack_v2k-*.x86_64.rpm
-            release/v2k/v2k-rpm-rocky9.8/ablestack_v2k-*.x86_64.rpm
-            release/v2k/v2k-rpm-rocky9.9/ablestack_v2k-*.x86_64.rpm
-            release/n2k/n2k-rpm-rocky9.6/ablestack_n2k-*.noarch.rpm
-            release/n2k/n2k-rpm-rocky9.7/ablestack_n2k-*.noarch.rpm
-            release/n2k/n2k-rpm-rocky9.8/ablestack_n2k-*.noarch.rpm
-            release/n2k/n2k-rpm-rocky9.9/ablestack_n2k-*.noarch.rpm
-            release/winpe/*.iso
-            release/winpe/SHA256SUMS
+            release/upload-assets/*
             release_notes.md
           retention-days: 14
 
