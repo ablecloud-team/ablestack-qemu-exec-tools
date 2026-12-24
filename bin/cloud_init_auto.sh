@@ -1,4 +1,4 @@
-﻿#!/bin/bash
+#!/bin/bash
 #
 # ablestack-qemu-exec-tools cloud_init_auto.sh
 #
@@ -17,6 +17,11 @@
 # limitations under the License.
 
 LIBDIR="/usr/libexec/ablestack-qemu-exec-tools"
+if [[ ${1:-} == --golden-image ]]; then
+    [[ $# == 1 ]] || exit 2
+    . /etc/os-release
+    exec /usr/bin/python3 -I "$LIBDIR/golden/configure.py" "$ID" "$VERSION_ID"
+fi
 source "$LIBDIR/cloud_init_common.sh"
 
 # ----------------------------------------------------------------------

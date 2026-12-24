@@ -1,0 +1,37 @@
+# Copyright 2026 ABLECLOUD. Apache-2.0.
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from lib.golden.configure import apply, plan
+
+
+class GoldenTests(unittest.TestCase):
+    def test_supported_profiles(self):
+        ubuntu = plan("ubuntu", "26.04", Path("/test"))
+        rocky = plan("rocky", "10.3", Path("/test"))
+        cfg = Path("/etc/cloud/cloud.cfg.d/99-ablestack-golden.cfg")
+        self.assertIn("datasource_pkg_list", ubuntu[cfg][0])
+        self.assertIn(Path("/test/ablestack_cloud/DataSourceCloudStack.py"), ubuntu)
+        self.assertNotIn("datasource_pkg_list", rocky[cfg][0])
+        self.assertIn(Path("/usr/local/sbin/ablestack-cloudstack-lease"), rocky)
+        with self.assertRaises(SystemExit):
+            plan("debian", "13", Path("/test"))
+
+    def test_repeat_and_refuse_conflicts(self):
+        with TemporaryDirectory() as root:
+            a, b = Path(root, "a"), Path(root, "b")
+            files = {a: ("managed", 0o644), b: ("managed", 0o644)}
+            b.write_text("admin")
+            with self.assertRaises(SystemExit):
+                apply(files)
+            self.assertFalse(a.exists())
+            self.assertEqual("admin", b.read_text())
+            b.unlink()
+            b.symlink_to(a)
+            with self.assertRaises(SystemExit):
+                apply(files)
+            b.unlink()
+            apply(files)
+            apply(files)
+            self.assertEqual("managed", a.read_text())

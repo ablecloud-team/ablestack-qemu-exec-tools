@@ -69,7 +69,9 @@ def service_configuration(props):
 def service_map(deadline):
     """Ask systemd for effective properties in one bounded call; never parse ps tables."""
     properties = 'Id,MainPID,ExecStart,User,Requires,Wants,CanStart,CanStop'
-    budget = min(0.7, deadline - time.monotonic())
+    # Reserve at least one second for CPU sampling, /proc reads and encoding.
+    end = min(time.monotonic() + 1.6, deadline - 1.0)
+    budget = end - time.monotonic()
     if budget <= 0:
         raise Deadline()
     # Temporary output is not used: bounded pipe reader aborts at 256 KiB.
@@ -80,7 +82,7 @@ def service_map(deadline):
                                env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}, start_new_session=True)
     selector = selectors.DefaultSelector()
     selector.register(process.stdout, selectors.EVENT_READ)
-    data = bytearray(); end = time.monotonic() + budget
+    data = bytearray()
     try:
         while selector.get_map():
             if time.monotonic() >= end: raise Deadline()

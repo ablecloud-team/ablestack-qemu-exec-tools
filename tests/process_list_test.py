@@ -41,6 +41,18 @@ class CollectorTests(unittest.TestCase):
         self.assertRegex(mapping[42][0]['configurationHash'],r'^[a-f0-9]{64}$')
         self.assertEqual([42],list(mapping))
 
+    def test_slow_service_lookup_and_short_deadline(self):
+        original = subprocess.Popen
+        def child(argv, **options):
+            code = "import time; time.sleep(.81); print('Id=slow.service\\nMainPID=42')"
+            return original([sys.executable, '-c', code], **options)
+        with patch.object(guest.subprocess, 'Popen', side_effect=child):
+            self.assertIn(42, guest.service_map(time.monotonic() + 3))
+        with patch.object(guest.subprocess, 'Popen') as spawn:
+            with self.assertRaises(guest.Deadline):
+                guest.service_map(time.monotonic() + .4)
+            spawn.assert_not_called()
+
     def fixture(self,path):
         (path/'sys/kernel/random').mkdir(parents=True)
         (path/'sys/kernel/random/boot_id').write_text(BOOT)

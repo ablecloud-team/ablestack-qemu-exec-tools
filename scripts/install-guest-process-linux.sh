@@ -5,7 +5,12 @@ set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 fail() { printf 'ABLESTACK Tools: %s\n' "$*" >&2; exit 4; }
-[[ $# == 0 ]] || fail 'This installer takes no arguments'
+golden=false
+if [[ $# == 1 && $1 == --golden-image ]]; then
+    golden=true
+elif [[ $# != 0 ]]; then
+    fail 'Usage: install-linux.sh [--golden-image]'
+fi
 [[ $EUID == 0 ]] || fail 'Run as root'
 [[ $(uname -m) == x86_64 ]] || fail 'Only x86_64 is supported'
 [[ -r /etc/os-release ]] || fail 'OS identity unavailable'
@@ -23,6 +28,9 @@ esac
 [[ -f "$here/SHA256SUMS" ]] || fail 'ISO checksum manifest missing'
 (cd "$here" && sha256sum -c --status SHA256SUMS) || fail 'ISO payload checksum mismatch'
 [[ -r "$here/FAMILY" && $(cat "$here/FAMILY") == "$family" ]] || fail "Wrong Tools ISO for $family"
+if $golden && [[ "$family:$version" != rocky:10 && "$family:$version" != ubuntu:26.04 ]]; then
+    fail 'Golden mode supports Rocky 10 and Ubuntu 26.04 only'
+fi
 repo="$here/packages/$version"
 [[ -d "$repo" ]] || fail "Offline payload missing for $family $version"
 
@@ -104,4 +112,7 @@ case $qga_unit_state in
 esac
 systemctl start qemu-guest-agent || fail "QGA service failed to start"
 systemctl is-active --quiet qemu-guest-agent || fail 'QGA service is not running'
+if $golden; then
+    /usr/bin/python3 -I "$here/golden/configure.py" "$ID" "$VERSION_ID"
+fi
 exec bash "$here/process-management/install-linux.sh"
