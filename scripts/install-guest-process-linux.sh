@@ -46,6 +46,7 @@ need_qga=false
 if [[ "$family" == rocky ]]; then
     rpm -q qemu-guest-agent >/dev/null 2>&1 || need_qga=true
     packages=()
+    command -v chronyd >/dev/null || packages+=(chrony)
     if [[ $need_qga == true ]]; then packages+=(qemu-guest-agent); fi
     if ! python_ready; then
         if [[ $version == 8 ]]; then packages+=(python39); else packages+=(python3); fi
@@ -83,6 +84,7 @@ if [[ "$family" == rocky ]]; then
 else
     dpkg-query -W -f='${Status}' qemu-guest-agent 2>/dev/null | grep -q 'install ok installed' || need_qga=true
     packages=()
+    command -v chronyd >/dev/null || packages+=(chrony)
     if [[ $need_qga == true ]]; then packages+=(qemu-guest-agent); fi
     python_ready || packages+=(python3)
     if (( ${#packages[@]} )); then
@@ -115,4 +117,5 @@ systemctl is-active --quiet qemu-guest-agent || fail 'QGA service is not running
 if $golden; then
     /usr/bin/python3 -I "$here/golden/configure.py" "$ID" "$VERSION_ID"
 fi
+bash "$here/host-clock.sh" enable-step || fail "Mandatory KVM host clock setup failed"
 exec bash "$here/process-management/install-linux.sh"

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Dedicated KVM clock mode. Explicit opt-in permits stepping in both directions.
+# Dedicated KVM clock mode. Golden image policy permits stepping in both directions.
 set -euo pipefail
 die(){ echo "host-clock: $*" >&2; exit 1; }
 [[ $EUID == 0 ]] || die 'run as root'
