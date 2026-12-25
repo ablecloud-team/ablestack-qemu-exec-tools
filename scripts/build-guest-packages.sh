@@ -6,18 +6,22 @@ out=$(realpath -m "${1:?output directory required}")
 command -v docker >/dev/null || { echo 'Docker is required on the Actions runner' >&2; exit 2; }
 mkdir -p "$out"
 
-for major in 8 9 10; do
-    dest="$out/rocky/$major"
-    mkdir -p "$dest"
-    packages=(qemu-guest-agent chrony policycoreutils policycoreutils-python-utils)
-    if [[ $major == 8 ]]; then packages+=(python39); else packages+=(python3); fi
-    docker run --rm -v "$dest:/out" "rockylinux/rockylinux:$major" \
-        bash -euo pipefail -c '
-          dnf -y install dnf-plugins-core createrepo_c
-          dnf download --resolve --alldeps --destdir=/out "$@"
-          ls /out/qemu-guest-agent-*.rpm >/dev/null
-          createrepo_c /out
-        ' bash "${packages[@]}"
+for family in rocky almalinux; do
+    image=rockylinux/rockylinux
+    if [[ $family == almalinux ]]; then image=almalinux; fi
+    for major in 8 9 10; do
+        dest="$out/$family/$major"
+        mkdir -p "$dest"
+        packages=(qemu-guest-agent chrony policycoreutils policycoreutils-python-utils)
+        if [[ $major == 8 ]]; then packages+=(python39); else packages+=(python3); fi
+        docker run --rm -v "$dest:/out" "$image:$major" \
+            bash -euo pipefail -c '
+              dnf -y install dnf-plugins-core createrepo_c
+              dnf download --resolve --alldeps --destdir=/out "$@"
+              ls /out/qemu-guest-agent-*.rpm >/dev/null
+              createrepo_c /out
+            ' bash "${packages[@]}"
+    done
 done
 
 for spec in ubuntu:22.04 ubuntu:24.04 ubuntu:26.04 debian:12 debian:13; do
@@ -38,6 +42,6 @@ for spec in ubuntu:22.04 ubuntu:24.04 ubuntu:26.04 debian:12 debian:13; do
     '
 done
 
-for family in rocky ubuntu debian; do
+for family in rocky almalinux ubuntu debian; do
     test -n "$(find "$out/$family" -type f \( -name '*.rpm' -o -name '*.deb' \) -print -quit)"
 done

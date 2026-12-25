@@ -20,7 +20,7 @@ fi
 # shellcheck source=/dev/null
 source /etc/os-release
 case "${ID:-}:${VERSION_ID:-}" in
-    rocky:8*|rocky:9*|rocky:10*|ubuntu:22.04|ubuntu:24.04|ubuntu:26.04|debian:12|debian:13) ;;
+    almalinux:8.*|almalinux:9.*|almalinux:10.*|rocky:8*|rocky:9*|rocky:10*|ubuntu:22.04|ubuntu:24.04|ubuntu:26.04|debian:12|debian:13) ;;
     *) fail 'Unsupported Linux repair target' ;;
 esac
 systemctl is-active --quiet qemu-guest-agent || fail 'QGA must already be installed and running; use distribution offline media first'

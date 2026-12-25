@@ -2202,7 +2202,7 @@ jobs:
             link_plain "$iso"
           done
 
-          test "$(find "$guest_dir" -name '*.iso' | wc -l)" -eq 4
+          test "$(find "$guest_dir" -name '*.iso' | wc -l)" -eq 5
           cat "$guest_dir/SHA256SUMS" release/winpe/SHA256SUMS > "$OUT_DIR/SHA256SUMS"
           (cd "$OUT_DIR" && sha256sum -c SHA256SUMS)
           test "$(wc -c < "$OUT_DIR/manifest.json")" -le 65536
@@ -2239,8 +2239,8 @@ jobs:
           fi
 
           asset_count="$(find "${OUT_DIR}" -maxdepth 1 -type f | wc -l)"
-          if [[ "${asset_count}" -ne 27 ]]; then
-            echo "[ERR] Expected exactly 27 GitHub Release assets, found ${asset_count}." >&2
+          if [[ "${asset_count}" -ne 28 ]]; then
+            echo "[ERR] Expected exactly 28 GitHub Release assets, found ${asset_count}." >&2
             find "${OUT_DIR}" -maxdepth 1 -type f -printf '%f\n' | sort >&2
             exit 2
           fi
