@@ -18,6 +18,9 @@ fi
 # shellcheck source=/dev/null
 source /etc/os-release
 case "${ID:-}:${VERSION_ID:-}" in
+    ol:8.*|ol:9.*|ol:10.*)
+        [[ $VERSION_ID =~ ^(8|9|10)\.[0-9]+$ ]] || fail "Invalid Oracle Linux version"
+        family=oraclelinux; version=${VERSION_ID%%.*} ;;
     almalinux:8.*|almalinux:9.*|almalinux:10.*)
         [[ $VERSION_ID =~ ^(8|9|10)\.[0-9]+$ ]] || fail "Invalid AlmaLinux version"
         family=almalinux; version=${VERSION_ID%%.*} ;;
@@ -31,8 +34,8 @@ esac
 [[ -f "$here/SHA256SUMS" ]] || fail 'ISO checksum manifest missing'
 (cd "$here" && sha256sum -c --status SHA256SUMS) || fail 'ISO payload checksum mismatch'
 [[ -r "$here/FAMILY" && $(cat "$here/FAMILY") == "$family" ]] || fail "Wrong Tools ISO for $family"
-if $golden && [[ $family != almalinux && "$family:$version" != rocky:10 && "$family:$version" != ubuntu:26.04 && "$family:$version" != debian:13 ]]; then
-    fail 'Golden mode supports AlmaLinux 8-10, Rocky 10, Ubuntu 26.04 and Debian 13 only'
+if $golden && [[ $family != oraclelinux && $family != almalinux && "$family:$version" != rocky:10 && "$family:$version" != ubuntu:26.04 && "$family:$version" != debian:13 ]]; then
+    fail 'Golden mode supports Oracle Linux 8-10, AlmaLinux 8-10, Rocky 10, Ubuntu 26.04 and Debian 13 only'
 fi
 repo="$here/packages/$version"
 [[ -d "$repo" ]] || fail "Offline payload missing for $family $version"
@@ -46,7 +49,7 @@ python_ready() {
     return 1
 }
 need_qga=false
-if [[ "$family" == rocky || "$family" == almalinux ]]; then
+if [[ "$family" == rocky || "$family" == oraclelinux || "$family" == almalinux ]]; then
     rpm -q qemu-guest-agent >/dev/null 2>&1 || need_qga=true
     packages=()
     command -v chronyd >/dev/null || packages+=(chrony)
@@ -61,13 +64,17 @@ if [[ "$family" == rocky || "$family" == almalinux ]]; then
     if (( ${#packages[@]} )); then
         [[ -f "$repo/repodata/repomd.xml" ]] || fail 'Offline RPM repository metadata missing'
         key_file="/etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-$version"
-        if [[ $family == almalinux ]]; then
+        if [[ $family == oraclelinux ]]; then
+            key_file="/etc/pki/rpm-gpg/RPM-GPG-KEY-oracle-ol$version"
+        elif [[ $family == almalinux ]]; then
             key_file="/etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-$version"
             if [[ $version == 8 && ! -r $key_file ]]; then key_file=/etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux; fi
         fi
         [[ -r "$key_file" ]] || fail 'Distribution signing key missing'
         command -v gpg >/dev/null || fail 'Distribution signing key verification requires gpg'
         case "$family:$version" in
+            oraclelinux:8) key_fingerprint=76FD3DB13AB67410B89DB10E82562EA9AD986DA3 ;;
+            oraclelinux:9|oraclelinux:10) key_fingerprint=3E6D826D3FBAB389C2F38E34BC4D06A08D8B756F ;;
             almalinux:8) key_fingerprint=BC5EDDCADF502C077F1582882AE81E8ACED7258B ;;
             almalinux:9) key_fingerprint=BF18AC2876178908D6E71267D36CB86CB86B3716 ;;
             almalinux:10) key_fingerprint=EE6DB7B98F5BF5EDD9DA0DE5DEE5C11CC2A1E572 ;;
@@ -81,6 +88,9 @@ if [[ "$family" == rocky || "$family" == almalinux ]]; then
         found=false
         for fingerprint in $primary_keys; do
             if [[ $fingerprint == "$key_fingerprint" ]]; then
+                found=true
+            elif [[ $family == oraclelinux && $version != 8 && $fingerprint == 982231759C7467065D0CE9B2A7DD07088B4EFBE6 ]]; then
+                # Second Oracle Linux 9/10 distribution primary.
                 found=true
             elif [[ "$family:$version:$fingerprint" != almalinux:8:5E9B8F5617B5066CE92057C3488FCF7C3ABB34F8 ]]; then
                 fail 'Unexpected distribution signing key'

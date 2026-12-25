@@ -1721,7 +1721,7 @@ jobs:
           }
 
           case "$DISTRO" in
-              rocky|rhel|centos|almalinux|fedora)
+              rocky|rhel|centos|almalinux|ol|fedora)
                   echo "[INFO] Detected RPM-based system ($DISTRO $MAJOR_VERSION)"
                   REPO_FILE=/etc/yum.repos.d/ablestack-qemu-exec-tools.repo
                   REPO_PATH=""
@@ -2081,7 +2081,7 @@ jobs:
           }
 
           case "${DISTRO}" in
-            rocky|rhel|centos|almalinux|fedora)
+            rocky|rhel|centos|almalinux|ol|fedora)
               echo "[INFO] Detected RPM-based system (${DISTRO} ${VERSION_ID:-unknown})"
               remove_rpm_pkgs_if_installed ablestack_v2k ablestack_n2k ablestack_vm_hangctl ablestack_vm_ftctl ablestack-qemu-exec-tools
               rpm_pkg_manager clean all || true

@@ -11,7 +11,7 @@ mkdir -p "$output"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
-for family in rocky almalinux ubuntu debian; do
+for family in rocky almalinux oraclelinux ubuntu debian; do
     root="$stage/$family"
     mkdir -p "$root/packages"
     cp -a "$packages/$family/." "$root/packages/"
@@ -22,7 +22,7 @@ for family in rocky almalinux ubuntu debian; do
     install -m 0644 "$repo/lib/golden/"{configure.py,DataSourceCloudStack.py,lease.sh} "$root/golden/"
     printf '%s\n' "$family" > "$root/FAMILY"
     printf 'ABLESTACK Tools offline guest installer for %s. Run: sudo bash install-linux.sh\n' "$family" > "$root/README.txt"
-    echo 'AlmaLinux 8-10 / Rocky 10 / Ubuntu 26.04 / Debian 13 image builders only: sudo bash install-linux.sh --golden-image' >> "$root/README.txt"
+    echo 'Oracle Linux 8-10 / AlmaLinux 8-10 / Rocky 10 / Ubuntu 26.04 / Debian 13 image builders only: sudo bash install-linux.sh --golden-image' >> "$root/README.txt"
     echo "Mandatory dedicated KVM PHC mode requires chrony and ptp_kvm. Allows backward clock steps. Run sudo bash host-clock.sh enable-step, status or restore." >> "$root/README.txt"
     (cd "$root" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$stage/checksums-$family"
     mv "$stage/checksums-$family" "$root/SHA256SUMS"
