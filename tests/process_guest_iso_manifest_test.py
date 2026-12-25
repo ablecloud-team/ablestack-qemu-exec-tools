@@ -7,16 +7,17 @@ from scripts.process_guest_iso_manifest import TARGETS, write_manifest
 
 
 class ProcessGuestIsoManifestTest(unittest.TestCase):
-    def test_exactly_five_isos_and_checksums(self):
+    def test_exactly_six_isos_and_checksums(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.assertEqual(["8.x", "9.x", "10.x"], TARGETS["almalinux"])
+            self.assertEqual(["8.x", "9.x", "10.x"], TARGETS["oraclelinux"])
             for family in TARGETS:
                 (root / ("ABLESTACK-Tools-%s-test.iso" % family)).write_bytes(family.encode())
             manifest = write_manifest(root, "a" * 40, "123", "test")
-            self.assertEqual(5, len(manifest["artifacts"]))
+            self.assertEqual(6, len(manifest["artifacts"]))
             self.assertEqual(["12", "13"], TARGETS["debian"])
-            self.assertEqual(5, len((root / "SHA256SUMS").read_text().splitlines()))
+            self.assertEqual(6, len((root / "SHA256SUMS").read_text().splitlines()))
             (root / "extra.iso").write_bytes(b"unexpected")
             with self.assertRaisesRegex(ValueError, "Unexpected ISO"):
                 write_manifest(root, "a" * 40, "123", "test")

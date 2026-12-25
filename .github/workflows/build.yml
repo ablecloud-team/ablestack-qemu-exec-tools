@@ -1721,7 +1721,7 @@ jobs:
           }
 
           case "$DISTRO" in
-              rocky|rhel|centos|almalinux|fedora)
+              rocky|rhel|centos|almalinux|ol|fedora)
                   echo "[INFO] Detected RPM-based system ($DISTRO $MAJOR_VERSION)"
                   REPO_FILE=/etc/yum.repos.d/ablestack-qemu-exec-tools.repo
                   REPO_PATH=""
@@ -2081,7 +2081,7 @@ jobs:
           }
 
           case "${DISTRO}" in
-            rocky|rhel|centos|almalinux|fedora)
+            rocky|rhel|centos|almalinux|ol|fedora)
               echo "[INFO] Detected RPM-based system (${DISTRO} ${VERSION_ID:-unknown})"
               remove_rpm_pkgs_if_installed ablestack_v2k ablestack_n2k ablestack_vm_hangctl ablestack_vm_ftctl ablestack-qemu-exec-tools
               rpm_pkg_manager clean all || true
@@ -2202,7 +2202,8 @@ jobs:
             link_plain "$iso"
           done
 
-          test "$(find "$guest_dir" -name '*.iso' | wc -l)" -eq 5
+          family_count=$(python3 -c 'from scripts.process_guest_iso_manifest import TARGETS; print(len(TARGETS))')
+          test "$(find "$guest_dir" -name '*.iso' | wc -l)" -eq "$family_count"
           cat "$guest_dir/SHA256SUMS" release/winpe/SHA256SUMS > "$OUT_DIR/SHA256SUMS"
           (cd "$OUT_DIR" && sha256sum -c SHA256SUMS)
           test "$(wc -c < "$OUT_DIR/manifest.json")" -le 65536
@@ -2239,8 +2240,10 @@ jobs:
           fi
 
           asset_count="$(find "${OUT_DIR}" -maxdepth 1 -type f | wc -l)"
-          if [[ "${asset_count}" -ne 28 ]]; then
-            echo "[ERR] Expected exactly 28 GitHub Release assets, found ${asset_count}." >&2
+          # 20 host RPMs, WinPE, manifest, checksums and one ISO per guest family.
+          expected_assets=$((23 + family_count))
+          if [[ "${asset_count}" -ne "${expected_assets}" ]]; then
+            echo "[ERR] Expected exactly ${expected_assets} GitHub Release assets, found ${asset_count}." >&2
             find "${OUT_DIR}" -maxdepth 1 -type f -printf '%f\n' | sort >&2
             exit 2
           fi
