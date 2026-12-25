@@ -65,7 +65,7 @@ if [[ "$family" == rocky || "$family" == oraclelinux || "$family" == almalinux ]
         [[ -f "$repo/repodata/repomd.xml" ]] || fail 'Offline RPM repository metadata missing'
         key_file="/etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-$version"
         if [[ $family == oraclelinux ]]; then
-            key_file="/etc/pki/rpm-gpg/RPM-GPG-KEY-oracle-ol$version"
+            key_file="/etc/pki/rpm-gpg/RPM-GPG-KEY-oracle"
         elif [[ $family == almalinux ]]; then
             key_file="/etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-$version"
             if [[ $version == 8 && ! -r $key_file ]]; then key_file=/etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux; fi
