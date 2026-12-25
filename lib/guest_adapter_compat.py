@@ -31,7 +31,7 @@ def linux_read_profile(osinfo):
     version = osinfo.get("version-id")
     if not isinstance(version, str):
         return None
-    if family in ("rocky", "rhel") and re.fullmatch(r"(?:8|9|10)(?:\.[0-9]+)*", version):
+    if family in ("rocky", "rhel", "almalinux") and re.fullmatch(r"(?:8|9|10)(?:\.[0-9]+)*", version):
         return "rocky-read"
     if family == "ubuntu" and version in ("22.04", "24.04", "26.04"):
         return "ubuntu-read"

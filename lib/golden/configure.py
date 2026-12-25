@@ -37,14 +37,15 @@ def plan(family, version, python_dir):
     elif (family, version) == ("debian", "13"):
         # The stock network-stage source reads systemd-networkd DHCP leases.
         cfg += "datasource:\n  CloudStack:\n    max_wait: 35\n    timeout: 5\n"
-    elif family == "rocky" and version.startswith("10."):
+    elif ((family == "rocky" and version.startswith("10.")) or
+          (family == "almalinux" and version.startswith(("8.", "9.", "10.")))):
         files[Path("/usr/local/sbin/ablestack-cloudstack-lease")] = (
             (PAYLOAD / "lease.sh").read_text(), 0o755)
         files[Path("/etc/systemd/system/cloud-init.service.d/20-ablestack.conf")] = (
             HEADER + DROPIN, 0o644)
         cfg += "datasource:\n  CloudStack:\n    max_wait: 35\n    timeout: 5\n"
     else:
-        raise SystemExit("Golden mode supports Rocky 10, Ubuntu 26.04 and Debian 13 only")
+        raise SystemExit("Golden mode supports AlmaLinux 8-10, Rocky 10, Ubuntu 26.04 and Debian 13 only")
     files[Path("/etc/cloud/ds-identify.cfg")] = ("policy: enabled\n", 0o644)
     files[Path("/etc/cloud/cloud.cfg.d/99-ablestack-golden.cfg")] = (HEADER + cfg, 0o644)
     return files
@@ -75,7 +76,7 @@ def main():
         raise SystemExit("Run the golden image installer as root")
     family, version = sys.argv[1:]
     required = ["cloud-init", "growpart", "wget"]
-    if family == "rocky":
+    if family in ("rocky", "almalinux"):
         required.extend(["nmcli", "curl", "xfs_growfs"])
     else:
         required.append("resize2fs")
