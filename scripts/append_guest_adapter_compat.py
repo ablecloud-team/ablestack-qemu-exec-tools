@@ -15,6 +15,7 @@ from guest_adapter_compat import CATALOG, FILES, IDENTIFIER
 PROFILES = {
     "windows": ("windows-read", "windows-action", "windows-profile"),
     "almalinux": ("rocky-read", "linux-action", "linux-profile"),
+    "fedora": ("rocky-read", "linux-action", "linux-profile"),
     "centosstream": ("rocky-read", "linux-action", "linux-profile"),
     "oraclelinux": ("rocky-read", "linux-action", "linux-profile"),
     "rocky": ("rocky-read", "linux-action", "linux-profile"),

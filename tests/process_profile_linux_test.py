@@ -8,6 +8,18 @@ ROOT=Path(__file__).resolve().parents[1]
 def module(name):
  spec=importlib.util.spec_from_file_location(name,ROOT/'lib/process'/ (name+'.py'));value=importlib.util.module_from_spec(spec);spec.loader.exec_module(value);return value
 p=module('process_profile_linux');a=module('process_action_linux');p.ACTION=a
+class VendorTimeout(unittest.TestCase):
+ def test_only_exact_vendor_dropin(self):
+  p.validate_dropins('')
+  self.assertNotEqual(p.effective({}),p.effective({'DropInPaths':p.FEDORA_TIMEOUT}))
+  for path in ('/etc/systemd/system/service.d/10-timeout-abort.conf', p.FEDORA_TIMEOUT+' /tmp/override.conf'):
+   with self.assertRaises(ValueError):p.validate_dropins(path)
+  with patch.object(p,'regular',return_value=b'changed'):
+   with self.assertRaises(ValueError):p.validate_dropins(p.FEDORA_TIMEOUT)
+  with patch.object(p,'regular',return_value=b'vendor') as read, patch.object(p,'FEDORA_TIMEOUT_SHA256',p.digest(b'vendor')):
+   p.validate_dropins(p.FEDORA_TIMEOUT)
+   read.assert_called_once_with(p.FEDORA_TIMEOUT,False)
+
 class Profiles(unittest.TestCase):
  def setUp(self):
   self.temp=tempfile.TemporaryDirectory(dir='/var/lib',prefix='able-profile-test-');self.base=Path(self.temp.name);self.directory=self.base/'profiles';self.directory.mkdir(mode=0o700)

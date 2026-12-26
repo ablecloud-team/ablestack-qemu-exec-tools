@@ -30,6 +30,11 @@ on:
         type: string
   workflow_dispatch:
     inputs:
+      vendor_artifact:
+        description: 'Optional trusted Windows payload from this repository, artifact ID:SHA256. Reuse only vendor files.'
+        required: false
+        default: ''
+        type: string
       source_ref:
         description: "Optional source commit or ref. Empty uses the selected workflow ref."
         required: false
@@ -1034,6 +1039,7 @@ jobs:
   build-process-tools:
     uses: ./.github/workflows/windows-process-repair.yml
     with:
+      vendor_artifact: ${{ inputs.vendor_artifact || '' }}
       source_ref: ${{ inputs.source_ref || github.sha }}
 
   build-guest-isos:
@@ -1282,11 +1288,13 @@ jobs:
 
       # VirtIO Windows payload (amd64 drivers and guest tools)
       # Extract only the payloads required by the Windows installer and WinPE flow.
+      # The flat release publishes drivers inside the guest ISO, not release/virtio.
       - name: Download & extract VirtIO (amd64-only + guest tools)
+        if: ${{ !inputs.vendor_artifact }}
         run: |
           set -e
           mkdir -p dist/virtio-src release/virtio
-          curl -fL -o dist/virtio-win.iso \
+          curl -fL --retry 4 --retry-all-errors --connect-timeout 30 --max-time 600 --speed-limit 1024 --speed-time 60 -o dist/virtio-win.iso \
             "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
 
           # Extract amd64 driver payloads used by DISM/WinPE

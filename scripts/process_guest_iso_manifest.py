@@ -9,6 +9,7 @@ from pathlib import Path
 
 TARGETS = {
     "almalinux": ["8.x", "9.x", "10.x"],
+    "fedora": ["44", "45"],
     "centosstream": ["9", "10"],
     "oraclelinux": ["8.x", "9.x", "10.x"],
     "rocky": ["8.x", "9.x", "10.x"],

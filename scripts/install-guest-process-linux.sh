@@ -18,6 +18,7 @@ fi
 # shellcheck source=/dev/null
 source /etc/os-release
 case "${ID:-}:${VERSION_ID:-}" in
+    fedora:44|fedora:45) family=fedora; version=$VERSION_ID ;;
     centos:9|centos:10)
         [[ ${NAME:-} == "CentOS Stream" ]] || fail 'Expected CentOS Stream'
         family=centosstream; version=$VERSION_ID ;;
@@ -37,8 +38,8 @@ esac
 [[ -f "$here/SHA256SUMS" ]] || fail 'ISO checksum manifest missing'
 (cd "$here" && sha256sum -c --status SHA256SUMS) || fail 'ISO payload checksum mismatch'
 [[ -r "$here/FAMILY" && $(cat "$here/FAMILY") == "$family" ]] || fail "Wrong Tools ISO for $family"
-if $golden && [[ $family != centosstream && $family != oraclelinux && $family != almalinux && "$family:$version" != rocky:10 && "$family:$version" != ubuntu:26.04 && "$family:$version" != debian:13 ]]; then
-    fail 'Golden mode supports CentOS Stream 9-10, Oracle Linux 8-10, AlmaLinux 8-10, Rocky 10, Ubuntu 26.04 and Debian 13 only'
+if $golden && [[ $family != fedora && $family != centosstream && $family != oraclelinux && $family != almalinux && "$family:$version" != rocky:10 && "$family:$version" != ubuntu:26.04 && "$family:$version" != debian:13 ]]; then
+    fail 'Golden mode supports Fedora 44-45, CentOS Stream 9-10, Oracle Linux 8-10, AlmaLinux 8-10, Rocky 10, Ubuntu 26.04 and Debian 13 only'
 fi
 repo="$here/packages/$version"
 [[ -d "$repo" ]] || fail "Offline payload missing for $family $version"
@@ -52,9 +53,13 @@ python_ready() {
     return 1
 }
 need_qga=false
-if [[ "$family" == rocky || "$family" == centosstream || "$family" == oraclelinux || "$family" == almalinux ]]; then
+if [[ "$family" == fedora || "$family" == rocky || "$family" == centosstream || "$family" == oraclelinux || "$family" == almalinux ]]; then
     rpm -q qemu-guest-agent >/dev/null 2>&1 || need_qga=true
     packages=()
+    if $golden && [[ $family == fedora ]]; then
+        command -v wget >/dev/null || packages+=(wget2-wget)
+        command -v firewall-cmd >/dev/null || packages+=(firewalld)
+    fi
     command -v chronyd >/dev/null || packages+=(chrony)
     if [[ $need_qga == true ]]; then packages+=(qemu-guest-agent); fi
     if ! python_ready; then
@@ -67,7 +72,10 @@ if [[ "$family" == rocky || "$family" == centosstream || "$family" == oraclelinu
     if (( ${#packages[@]} )); then
         [[ -f "$repo/repodata/repomd.xml" ]] || fail 'Offline RPM repository metadata missing'
         key_file="/etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-$version"
-        if [[ $family == centosstream ]]; then
+        if [[ $family == fedora ]]; then
+            key_file="/etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-$version-primary"
+            if [[ ! -r $key_file ]]; then key_file="/usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$version-primary"; fi
+        elif [[ $family == centosstream ]]; then
             key_file=/etc/pki/rpm-gpg/RPM-GPG-KEY-centosofficial
             if [[ $version == 10 ]]; then key_file+=-SHA256; fi
         elif [[ $family == oraclelinux ]]; then
@@ -79,6 +87,8 @@ if [[ "$family" == rocky || "$family" == centosstream || "$family" == oraclelinu
         [[ -r "$key_file" ]] || fail 'Distribution signing key missing'
         command -v gpg >/dev/null || fail 'Distribution signing key verification requires gpg'
         case "$family:$version" in
+            fedora:44) key_fingerprint=36F612DCF27F7D1A48A835E4DBFCF71C6D9F90A6 ;;
+            fedora:45) key_fingerprint=4F50A6114CD5C6976A7F1179655A4B02F577861E ;;
             centosstream:9|centosstream:10) key_fingerprint=99DB70FAE1D7CE227FB6488205B555B38483C65D ;;
             oraclelinux:8) key_fingerprint=76FD3DB13AB67410B89DB10E82562EA9AD986DA3 ;;
             oraclelinux:9|oraclelinux:10) key_fingerprint=3E6D826D3FBAB389C2F38E34BC4D06A08D8B756F ;;

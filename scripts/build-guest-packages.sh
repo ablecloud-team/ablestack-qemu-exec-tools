@@ -6,11 +6,16 @@ out=$(realpath -m "${1:?output directory required}")
 command -v docker >/dev/null || { echo 'Docker is required on the Actions runner' >&2; exit 2; }
 mkdir -p "$out"
 
-for family in rocky almalinux oraclelinux centosstream; do
+for family in rocky almalinux oraclelinux centosstream fedora; do
     image=rockylinux/rockylinux
     if [[ $family == almalinux ]]; then image=almalinux; fi
     if [[ $family == oraclelinux ]]; then image=oraclelinux; fi
-    for major in 8 9 10; do
+    majors=(8 9 10)
+    if [[ $family == fedora ]]; then
+        image=registry.fedoraproject.org/fedora
+        majors=(44 45)
+    fi
+    for major in "${majors[@]}"; do
         tag=$major
         if [[ $family == centosstream ]]; then
             [[ $major != 8 ]] || continue
@@ -20,10 +25,15 @@ for family in rocky almalinux oraclelinux centosstream; do
         dest="$out/$family/$major"
         mkdir -p "$dest"
         packages=(qemu-guest-agent chrony policycoreutils policycoreutils-python-utils)
+        if [[ $family == fedora ]]; then packages+=(wget2-wget firewalld); fi
         if [[ $major == 8 ]]; then packages+=(python39); else packages+=(python3); fi
         docker run --rm -v "$dest:/out" "$image:$tag" \
             bash -euo pipefail -c '
-              dnf -y install dnf-plugins-core createrepo_c
+              if [[ -f /etc/fedora-release ]]; then
+                  dnf -y install dnf5-plugins createrepo_c
+              else
+                  dnf -y install dnf-plugins-core createrepo_c
+              fi
               dnf download --resolve --alldeps --destdir=/out "$@"
               ls /out/qemu-guest-agent-*.rpm >/dev/null
               createrepo_c /out
@@ -49,6 +59,6 @@ for spec in ubuntu:22.04 ubuntu:24.04 ubuntu:26.04 debian:12 debian:13; do
     '
 done
 
-for family in rocky almalinux oraclelinux centosstream ubuntu debian; do
+for family in rocky almalinux oraclelinux centosstream fedora ubuntu debian; do
     test -n "$(find "$out/$family" -type f \( -name '*.rpm' -o -name '*.deb' \) -print -quit)"
 done
