@@ -162,7 +162,8 @@ def passive_peer(domain, expected_uuids, disks):
 
 
 class Disk:
-    def __init__(self, directory, record, nbd_prefix):
+    def __init__(self, directory, record, nbd_prefix, vm=None):
+        self.vm = vm
         target, self.path, self.format = record.split("|")
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,10}", target):
             raise ReleaseError("invalid FT disk target")
@@ -187,7 +188,18 @@ class Disk:
         backend = base.get("image", {}).get("filename", "")
         if self.path.startswith("/dev/rbd/"):
             spec = self.path[len("/dev/rbd/"):].lstrip("/")
-            if backend.startswith("json:"):
+            children = graph.children(self.base, "file")
+            adapters = [nodes[name] for name in children if nodes.get(name, {}).get("drv") == "nbd"]
+            if adapters:
+                from xcolo_krbd import verify
+                if not self.vm or len(children) != 1:
+                    raise ReleaseError("krbd file child is ambiguous")
+                try:
+                    verify(self.path, adapters[0]["image"]["filename"], self.vm)
+                except (KeyError, OSError, ValueError, TypeError) as exc:
+                    raise ReleaseError("krbd writer identity unconfirmed") from exc
+                backend = f"rbd:{spec}"
+            elif backend.startswith("json:"):
                 image = json.loads(backend[5:]).get("file", {})
                 backend = f"rbd:{image.get('pool')}/{image.get('image')}" if image.get("driver") == "rbd" else ""
             if backend != f"rbd:{spec}":
@@ -397,7 +409,7 @@ def main():
         raise ReleaseError("overlay generation runtime path is invalid")
     if not directory.name.startswith(f"protect-{args.primary}-"):
         raise ReleaseError("overlay generation does not belong to the primary VM")
-    disks = [Disk(directory, record, args.nbd_prefix) for record in args.volumes]
+    disks = [Disk(directory, record, args.nbd_prefix, args.primary) for record in args.volumes]
     if len(disks) != len({disk.target for disk in disks}):
         raise ReleaseError("duplicate FT disk targets")
     primary = Domain("qemu:///system", args.primary)

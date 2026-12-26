@@ -5265,7 +5265,12 @@ PY
     return 0
   fi
 
-  ftctl_log_event "colo" "xcolo.chardev_contract" "fail" "${vm}" "" \
+  local result=fail
+  if [[ "$phase" == post_migrate_role_transition && "$(ftctl_state_get "$vm" xcolo_chardev_contract_query_transient || true)" == yes ]]; then
+    # The role gate emits the terminal failure if bounded resampling fails.
+    result=warn
+  fi
+  ftctl_log_event "colo" "xcolo.chardev_contract" "$result" "${vm}" "" \
     "phase=${phase} policy=directional_backend_connected reason=$(ftctl_state_get "${vm}" "xcolo_chardev_contract_reason" 2>/dev/null || true) strict_frontend=$(ftctl_state_get "${vm}" "xcolo_chardev_contract_strict_frontend_ready" 2>/dev/null || true)"
   return 1
 }
@@ -7676,7 +7681,7 @@ ftctl_xcolo_build_startup_disk_args() {
     return 2
   }
 
-  payload="$(XML_PATH="${xml_path}" ROLE="${role}" DISK_RUNTIME="${disk_runtime}" REFERENCE_QEMU_LOG="${reference_qemu_log}" XCOLO_RBD_COMMANDLINE_BACKEND="${FTCTL_XCOLO_RBD_COMMANDLINE_BACKEND:-librbd}" XCOLO_PRIMARY_PARENT_NBD_MAP="${primary_parent_nbd_map}" python3 - <<'PY'
+  payload="$(XML_PATH="${xml_path}" ROLE="${role}" DISK_RUNTIME="${disk_runtime}" REFERENCE_QEMU_LOG="${reference_qemu_log}" XCOLO_RBD_COMMANDLINE_BACKEND="${FTCTL_XCOLO_RBD_COMMANDLINE_BACKEND:-krbd}" XCOLO_PRIMARY_PARENT_NBD_MAP="${primary_parent_nbd_map}" python3 - <<'PY'
 import json
 import os
 import re
@@ -7688,7 +7693,7 @@ xml_path = os.environ["XML_PATH"]
 role = os.environ["ROLE"]
 runtime_raw = os.environ.get("DISK_RUNTIME", "")
 reference_qemu_log = os.environ.get("REFERENCE_QEMU_LOG", "")
-rbd_commandline_backend = (os.environ.get("XCOLO_RBD_COMMANDLINE_BACKEND") or "librbd").strip().lower()
+rbd_commandline_backend = (os.environ.get("XCOLO_RBD_COMMANDLINE_BACKEND") or "krbd").strip().lower()
 if rbd_commandline_backend not in {"librbd", "krbd"}:
     raise SystemExit(f"unsupported x-colo RBD commandline backend: {rbd_commandline_backend}")
 primary_parent_nbd_map = {}
@@ -7727,7 +7732,7 @@ def blockdev_source_nodes(path, fmt, node, file_node, host_node):
     driver = qemu_driver(fmt)
     if is_krbd_path(path):
         if rbd_commandline_backend == "krbd":
-            adapter = primary_parent_nbd_map.get(path) if role == "primary" else None
+            adapter = primary_parent_nbd_map.get(path)
             if adapter:
                 nbd_node = host_node[:-5] + "-nbd" if host_node.endswith("-host") else host_node + "-nbd"
                 socket_path = adapter["socket"]
@@ -8806,6 +8811,51 @@ PY
     "role=${role} path=${xml_path}"
 }
 
+# Plan stable paths first. Start each service only after seeding and verifying
+# both mappings; a bootstrap retry must prepare its own peer mappings again.
+ftctl_xcolo_krbd_adapters() {
+  local vm="$1" runtime="$2" action="$3" live="${4:-no}"
+  local helper="${FTCTL_LIB_BASE}/ftctl/xcolo_krbd.py"
+  local generation record target src fmt overlay dst hidden active destfmt path side
+  local host="" user="" out="" err="" rc=0 cmd socket expected result=""
+  local -a entries
+  [[ "$runtime" == *"/dev/rbd/"* ]] || return 0
+  generation="$(ftctl_state_get "$vm" xcolo_overlay_generation)" || return 1
+  [[ "$generation" == "protect-$vm-"* ]] || return 1
+  IFS=';' read -r -a entries <<< "$runtime"
+  for record in "${entries[@]}"; do
+    IFS='|' read -r target src fmt overlay dst hidden active destfmt <<< "$record"
+    for side in primary secondary; do
+      path="$src"
+      if [[ "$side" == secondary ]]; then
+        path="$dst"
+      elif [[ "$live" == yes && "$action" == start ]]; then
+        continue # the current QEMU already owns the validated parent
+      fi
+      ftctl_blockcopy_is_krbd_path "$path" || continue
+      expected="$(python3 "$helper" path "$vm" "$generation" "$path")" || return 1
+      if [[ "$action" == path ]]; then
+        result+="${result:+;}$path|$expected|krbd"
+        continue
+      fi
+      if [[ "$side" == primary ]]; then
+        socket="$(python3 "$helper" start "$vm" "$generation" "$path")" || return 1
+      else
+        ftctl_blockcopy_remote_target_host_user host user || return 1
+        printf -v cmd 'python3 %q start %q %q %q' "$helper" "$vm" "$generation" "$path"
+        ftctl_blockcopy_remote_exec "$host" "$user" out err rc "$cmd" || return 1
+        [[ "$rc" == 0 ]] || return 1
+        socket="$out"
+      fi
+      [[ "$socket" == "$expected" ]] || return 1
+      ftctl_log_event colo xcolo.krbd.adapter ok "$vm" "" "role=$side target=$target generation=$generation"
+    done
+  done
+  if [[ "$action" == path ]]; then printf '%s' "$result"; fi
+  return 0
+}
+
+
 ftctl_xcolo_apply_startup_disk_graphs() {
   local vm="${1-}"
   local primary_xml="${2-}"
@@ -8828,11 +8878,11 @@ ftctl_xcolo_apply_startup_disk_graphs() {
   fi
 
   reference_qemu_log="/var/log/libvirt/qemu/${vm}.log"
-  rbd_backend="$(ftctl_xcolo_rbd_commandline_backend)"
+  rbd_backend="$(ftctl_xcolo_rbd_commandline_backend)" || return 1
   primary_parent_nbd_map=""
   startup_parent_backend="direct"
   if [[ "${rbd_backend}" == "krbd" ]]; then
-    ftctl_xcolo_prepare_primary_parent_nbd_adapters "${vm}" "${disk_runtime}" primary_parent_nbd_map "startup_disk_graph" || return $?
+    primary_parent_nbd_map="$(ftctl_xcolo_krbd_adapters "$vm" "$disk_runtime" path)" || return 1
     [[ -n "${primary_parent_nbd_map}" ]] && startup_parent_backend="krbd-nbd-adapter"
   elif [[ "${rbd_backend}" == "librbd" ]]; then
     startup_parent_backend="native-rbd"
@@ -8840,7 +8890,7 @@ ftctl_xcolo_apply_startup_disk_graphs() {
     ftctl_log_event "colo" "xcolo.primary_parent_nbd.prepare" "skip" "${vm}" ""       "phase=startup_disk_graph reason=native_rbd_runtime_backend"
   fi
   ftctl_xcolo_build_startup_disk_args "${primary_xml}" "primary" "${disk_runtime}" primary_disk_args "${reference_qemu_log}" "${primary_parent_nbd_map}" || return 1
-  ftctl_xcolo_build_startup_disk_args "${secondary_xml}" "secondary" "${disk_runtime}" secondary_disk_args "${reference_qemu_log}" || return 1
+  ftctl_xcolo_build_startup_disk_args "${secondary_xml}" "secondary" "${disk_runtime}" secondary_disk_args "${reference_qemu_log}" "${primary_parent_nbd_map}" || return 1
   primary_args="$(ftctl_xcolo_qemu_args_append "${primary_disk_args}" "${primary_net_args}")"
   secondary_args="$(ftctl_xcolo_secondary_args_with_disk_graph "${secondary_net_args}" "${secondary_disk_args}")"
   case "${rbd_backend}" in
@@ -10977,10 +11027,60 @@ ftctl_xcolo_gate_post_migrate_before_filter_activation() {
   return 1
 }
 
-ftctl_xcolo_post_migrate_status_transition_ok() {
-  local status="${1-}"
-  [[ "${status}" == "active" || "${status}" == "colo" ]]
+# Readiness is a pair property. A live pre-copy receiver still reports
+# "inmigrate"; inspecting its PCI layout at that point is not meaningful.
+ftctl_xcolo_roles_match() {
+  local vm="$1" secondary="$2" primary_id="$3" peer_id="$4"
+  [[ -n "$primary_id" && -n "$peer_id" ]] &&
+    [[ "$(ftctl_xcolo_sample_identity "$vm" "$FTCTL_PROFILE_PRIMARY_URI" "$vm")" == "$primary_id" ]] &&
+    [[ "$(ftctl_xcolo_sample_identity "$vm" "$FTCTL_PROFILE_SECONDARY_URI" "$secondary")" == "$peer_id" ]]
 }
+
+ftctl_xcolo_get_initial_rate() {
+  local response="" code=1
+  ftctl_xcolo_qmp "$FTCTL_PROFILE_PRIMARY_URI" "$1" '{"execute":"query-migrate-parameters"}' response code || return 1
+  [[ "$code" == 0 ]] || return 1
+  jq -er '.return["max-bandwidth"] | select(type == "number" and . >= 0)' <<< "$response"
+}
+
+ftctl_xcolo_set_initial_rate() {
+  local vm="$1" rate="$2"
+  [[ "$rate" =~ ^[0-9]+$ ]] || return 1
+  ftctl_xcolo_qmp_require_ok "$FTCTL_PROFILE_PRIMARY_URI" "$vm" \
+    "{\"execute\":\"migrate-set-parameters\",\"arguments\":{\"max-bandwidth\":$rate}}" \
+    colo primary.pre_copy_bandwidth || return 1
+  [[ "$(ftctl_xcolo_get_initial_rate "$vm")" == "$rate" ]]
+}
+
+ftctl_xcolo_initial_transfer() {
+  local vm="$1" secondary="$2" limit="${FTCTL_XCOLO_INITIAL_MIB:-0}" previous="" identity="" rc=0
+  [[ "$limit" =~ ^(0|[1-9][0-9]{0,5})$ ]] || return 1
+  if (( limit > 0 )); then
+    identity="$(ftctl_xcolo_sample_identity "$vm" "$FTCTL_PROFILE_PRIMARY_URI" "$vm")" || return 1
+    [[ -n "$identity" ]] || return 1
+    previous="$(ftctl_xcolo_get_initial_rate "$vm")" || return 1
+    ftctl_state_set "$vm" "xcolo_initial_rate_previous=$previous" "xcolo_initial_rate_mib=$limit" || return 1
+    ftctl_xcolo_set_initial_rate "$vm" "$((limit * 1048576))" || rc=1
+  fi
+  if (( rc == 0 )); then
+    ftctl_xcolo_qmp_require_ok "$FTCTL_PROFILE_PRIMARY_URI" "$vm" \
+      "{\"execute\":\"migrate\",\"arguments\":{\"uri\":\"${FTCTL_PROFILE_XCOLO_MIGRATE_URI}\"}}" \
+      colo primary.migrate || rc=1
+  fi
+  if (( rc == 0 )); then
+    ftctl_xcolo_activate_primary_filters_after_migrate "$vm" "$secondary" || rc=1
+  fi
+  if [[ -n "$previous" ]]; then
+    if [[ "$(ftctl_xcolo_sample_identity "$vm" "$FTCTL_PROFILE_PRIMARY_URI" "$vm")" != "$identity" ]] ||
+       ! ftctl_xcolo_set_initial_rate "$vm" "$previous"; then
+      ftctl_state_set "$vm" last_error=xcolo_initial_rate_restore_unconfirmed
+      return 1
+    fi
+    ftctl_log_event colo xcolo.initial_rate.restored ok "$vm" "" "previous=$previous initial_mib=$limit"
+  fi
+  return "$rc"
+}
+
 
 ftctl_xcolo_wait_post_migrate_role_transition() {
   local vm="${1-}"
@@ -10988,7 +11088,9 @@ ftctl_xcolo_wait_post_migrate_role_transition() {
   local timeout="${FTCTL_XCOLO_POST_MIGRATE_ROLE_TRANSITION_WAIT_SEC:-30}"
   local i primary_migrate secondary_migrate primary_status secondary_status
   local invalid_message chardev_ready chardev_reason query_transient query_state
-  local failure_reason="timeout"
+  local failure_reason="timeout" primary_id peer_id primary_role peer_role
+  local budget_start=$SECONDS missing=0
+  local FTCTL_XCOLO_QMP_TIMEOUT_SEC="${FTCTL_XCOLO_QMP_TIMEOUT_SEC:-3}"
 
   [[ -n "${vm}" && -n "${secondary_vm}" ]] || return 1
   [[ "${timeout}" =~ ^[0-9]+$ && "${timeout}" -gt 0 ]] || timeout="30"
@@ -10998,7 +11100,9 @@ ftctl_xcolo_wait_post_migrate_role_transition() {
     "xcolo_post_migrate_role_transition_attempts=0" \
     "xcolo_post_migrate_role_transition_reason="
 
-  for ((i=0; i<timeout; i++)); do
+  primary_id="$(ftctl_xcolo_sample_identity "$vm" "$FTCTL_PROFILE_PRIMARY_URI" "$vm" || true)"
+  peer_id="$(ftctl_xcolo_sample_identity "$vm" "$FTCTL_PROFILE_SECONDARY_URI" "$secondary_vm" || true)"
+  for ((i=0; i<timeout && SECONDS-budget_start < 120; i++)); do
     ftctl_xcolo_capture_post_migrate_transition_state "${vm}" "${secondary_vm}" "role_transition" "on"
     primary_migrate="$(ftctl_state_get "${vm}" "xcolo_post_migrate_role_transition_primary_migrate_status" 2>/dev/null || true)"
     secondary_migrate="$(ftctl_state_get "${vm}" "xcolo_post_migrate_role_transition_secondary_migrate_status" 2>/dev/null || true)"
@@ -11019,6 +11123,17 @@ ftctl_xcolo_wait_post_migrate_role_transition() {
       "xcolo_post_migrate_role_transition_chardev_query_state=${query_state}" \
       "xcolo_post_migrate_role_transition_chardev_query_transient=${query_transient}"
 
+    primary_role="$(ftctl_state_get "$vm" xcolo_post_migrate_role_transition_primary_colo_mode || true)"
+    peer_role="$(ftctl_state_get "$vm" xcolo_post_migrate_role_transition_secondary_colo_mode || true)"
+    if [[ "$invalid_message" != yes && "$primary_migrate" != failed && "$secondary_migrate" != failed &&
+          ( -z "$secondary_status" || -z "$secondary_migrate" || "$query_transient" == yes ) ]] &&
+       (( missing < 3 )) && ftctl_xcolo_roles_match "$vm" "$secondary_vm" "$primary_id" "$peer_id"; then
+      missing=$((missing + 1))
+      FTCTL_XCOLO_QMP_TIMEOUT_SEC=10
+      ftctl_log_event colo xcolo.transition.resample warn "$vm" "" "attempt=$missing same_generation=yes"
+      sleep 1
+      continue
+    fi
     if ftctl_xcolo_post_migrate_secondary_failure_detected "${vm}" "${secondary_vm}" "role_transition"; then
       failure_reason="$(ftctl_state_get "${vm}" "xcolo_post_migrate_secondary_failure_reason" 2>/dev/null || true)"
       [[ -n "${failure_reason}" ]] || failure_reason="secondary_runtime_missing_after_migrate"
@@ -11056,9 +11171,12 @@ ftctl_xcolo_wait_post_migrate_role_transition() {
       return 1
     fi
 
-    if ftctl_xcolo_post_migrate_status_transition_ok "${primary_migrate}" &&
-        ftctl_xcolo_post_migrate_status_transition_ok "${secondary_migrate}" &&
-        [[ "${chardev_ready}" == "yes" ]]; then
+    if [[ "$primary_migrate" == colo && "$secondary_migrate" == colo &&
+          "$primary_role" == primary && "$peer_role" == secondary &&
+          ( "$primary_status" == running || "$primary_status" == colo ) &&
+          ( "$secondary_status" == running || "$secondary_status" == colo ) &&
+          "$chardev_ready" == yes && "$query_transient" != yes ]] &&
+       ftctl_xcolo_roles_match "$vm" "$secondary_vm" "$primary_id" "$peer_id"; then
       ftctl_state_set "${vm}" \
         "xcolo_post_migrate_role_transition_gate=ready" \
         "xcolo_post_migrate_role_transition_reason=ready"
@@ -11328,9 +11446,8 @@ ftctl_xcolo_execute_handshake_with_disk_plan() {
     ftctl_xcolo_live_primary_graph "${vm}" migrate "${disk_plan}" || return 1
     ftctl_log_event colo live_seed.mirror_attached ok "${vm}" "" "phase=pre_switchover"
   else
-    ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_PRIMARY_URI}" "${vm}" \
-      "{\"execute\":\"migrate\",\"arguments\":{\"uri\":\"${FTCTL_PROFILE_XCOLO_MIGRATE_URI}\"}}" \
-      "colo" "primary.migrate" || return 1
+    ftctl_xcolo_initial_transfer "$vm" "$secondary_vm" || return 1
+    return 0
   fi
   ftctl_xcolo_activate_primary_filters_after_migrate "${vm}" "${secondary_vm}" || return 1
 }
@@ -13806,11 +13923,11 @@ EOF
 }
 
 ftctl_xcolo_rbd_commandline_backend() {
-  local backend="${FTCTL_XCOLO_RBD_COMMANDLINE_BACKEND:-librbd}"
+  local backend="${FTCTL_XCOLO_RBD_COMMANDLINE_BACKEND:-krbd}"
   backend="$(printf '%s' "${backend}" | tr '[:upper:]' '[:lower:]')"
   case "${backend}" in
     krbd|librbd) ;;
-    *) backend="librbd" ;;
+    *) echo "Invalid FT RBD backend" >&2; return 1 ;;
   esac
   printf '%s\n' "${backend}"
 }
@@ -14737,6 +14854,9 @@ ftctl_xcolo_execute_block_cold_conversion() {
     return 1
   fi
   if [[ "${live}" == "yes" ]]; then
+    if [[ "$(ftctl_xcolo_rbd_commandline_backend)" == krbd ]]; then
+      ftctl_xcolo_krbd_adapters "$vm" "$disk_runtime" start yes || return 1
+    fi
     if ! ftctl_xcolo_start_live_reprotection_peer "${vm}"; then
       ftctl_state_set "${vm}" "last_error=xcolo_live_peer_attach_failed"
       return 1
@@ -14753,6 +14873,15 @@ ftctl_xcolo_execute_block_cold_conversion() {
     bootstrap_error=""
     for ((bootstrap_attempt=1; bootstrap_attempt<=bootstrap_max; bootstrap_attempt++)); do
       primary_create_handle=""
+      if [[ "$(ftctl_xcolo_rbd_commandline_backend)" == krbd && "$disk_runtime" == *"/dev/rbd/"* ]]; then
+        if ! ftctl_xcolo_prepare_secondary_runtime_rbd "$vm" "$standby_generated_xml" "$disk_plan" ||
+           ! ftctl_xcolo_verify_stable_rbd_contract "$vm" "$disk_plan" before_adapter ||
+           ! ftctl_xcolo_krbd_adapters "$vm" "$disk_runtime" start; then
+          ftctl_state_set "$vm" last_error=xcolo_krbd_adapter_failed
+          ftctl_xcolo_rollback_block_primary_create_failure "$vm" xcolo_krbd_adapter_failed || true
+          return 1
+        fi
+      fi
       ftctl_state_set "${vm}" \
         "xcolo_bootstrap_generation=${bootstrap_attempt}" \
         "xcolo_bootstrap_generation_max=${bootstrap_max}" \
