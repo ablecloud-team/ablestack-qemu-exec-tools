@@ -50,6 +50,13 @@ class DataSourceCloudStack(upstream.DataSourceCloudStack):
         finally:
             upstream.get_vr_address = saved
 
+    def _crawl_metadata(self):
+        # Password management is disabled for key-only FreeBSD templates.
+        from cloudinit.sources.helpers import ec2
+        self.userdata_raw = ec2.get_instance_userdata(self.api_ver, self.metadata_address)
+        self.metadata = ec2.get_instance_metadata(self.api_ver, self.metadata_address)
+        return True
+
     def _get_domainname(self):
         return None
 

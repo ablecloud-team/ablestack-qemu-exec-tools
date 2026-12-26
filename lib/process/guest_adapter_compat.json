@@ -408,6 +408,20 @@
       "sha256": {
         "process_list_freebsd.py": "93e593febc5552d5625475df799b3a9a7168537a2ec69fb1d2346189ef1e298c"
       }
+    },
+    {
+      "id": "freebsd-15-14-v2-read",
+      "profile": "freebsd-read",
+      "sha256": {
+        "process_list_freebsd.py": "894df1609f6d623c8fa7e178c3cd56e9c35f8a257433579714906c9b68d70dc3"
+      }
+    },
+    {
+      "id": "freebsd-15-14-v2-action",
+      "profile": "freebsd-action",
+      "sha256": {
+        "process_action_freebsd.py": "7730f9f009d1edc629aa0bf44490d83cd4f71e49e7749cbd063fd810115f9a6d"
+      }
     }
   ]
 }

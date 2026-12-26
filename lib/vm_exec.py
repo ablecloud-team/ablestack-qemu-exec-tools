@@ -418,7 +418,7 @@ def process_protocol(args):
         if action == "service.restart":
             if not isinstance(service, dict) or set(service) != {"manager", "name", "configurationHash"}:
                 raise ValueError("restart requires service identity")
-            if service["manager"] not in ("systemd", "scm") or not isinstance(service["name"], str) or not 1 <= len(service["name"]) <= 256:
+            if service["manager"] not in ("systemd", "scm", "procdesc") or not isinstance(service["name"], str) or not 1 <= len(service["name"]) <= 256:
                 raise ValueError("invalid service identity")
             digest = service["configurationHash"]
             if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):

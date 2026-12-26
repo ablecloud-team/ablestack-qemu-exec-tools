@@ -113,6 +113,7 @@ class GuestAdapterCompatibilityTests(unittest.TestCase):
         self.assertTrue(approved('rocky-read'))
         self.assertTrue(approved('ubuntu-read'))
         self.assertTrue(approved("freebsd-read"))
+        self.assertTrue(approved("freebsd-action"))
         self.assertTrue(approved('linux-action'))
 
     def test_catalog_tamper_or_partial_file_set_fails_closed(self):

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import sys
 import time
 import uuid
@@ -28,6 +29,15 @@ def collect(request):
                   observedAt=now.isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
                   expiresAt=(now + datetime.timedelta(seconds=10)).isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
                   status='OK', truncated=False, totalKnown=None, processes=[])
+    managed = None
+    try:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(1)
+            client.connect('/var/run/ablestack-worker/control')
+            client.sendall(b'{"query":true}\n')
+            managed = json.loads(client.makefile('rb').read(2048))
+    except (OSError, ValueError):
+        pass
     size = 4096
     for pid in psutil.pids():
         if pid < 1:
@@ -47,6 +57,8 @@ def collect(request):
         except (psutil.AccessDenied, OSError, KeyError):
             result['status'] = 'PARTIAL'
             continue
+        if managed and managed['identity'] == dict(pid=pid, bootId=boot, startTicks=start):
+            row['services'] = [managed['service']]
         size += len(json.dumps(row)) + 1
         if size >= 1048576 or len(result['processes']) >= 10000 or time.monotonic() > end:
             result.update(status='PARTIAL', truncated=True)

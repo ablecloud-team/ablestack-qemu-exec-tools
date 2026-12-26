@@ -59,7 +59,7 @@ def validate_snapshot(result, request):
         if not isinstance(row['services'],list) or len(row['services'])>128: raise ValueError('invalid service mapping')
         for service in row['services']:
             if set(service) != {'manager','name','configurationHash'}: raise ValueError('unexpected service fields')
-            if service['manager'] not in ('scm','systemd') or not isinstance(service['name'],str) or not 1<=len(service['name'])<=256: raise ValueError('invalid service')
+            if service['manager'] not in ('scm','systemd','procdesc') or not isinstance(service['name'],str) or not 1<=len(service['name'])<=256: raise ValueError('invalid service')
             digest=service['configurationHash']
             if not isinstance(digest,str) or len(digest)!=64 or any(c not in '0123456789abcdef' for c in digest): raise ValueError('invalid service hash')
     if result['totalKnown'] is not None and (type(result['totalKnown']) is not int or result['totalKnown']<len(seen)): raise ValueError('invalid total')

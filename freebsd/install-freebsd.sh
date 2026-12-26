@@ -22,7 +22,8 @@ done
 install -d -o root -g wheel -m 0755 /usr/local/libexec
 install -o root -g wheel -m 0555 ablestack-clock /usr/local/libexec/
 install -d -m 0755 /usr/local/libexec/ablestack/process
-install -m 0444 process_list_freebsd.py /usr/local/libexec/ablestack/process/
+install -m 0555 ablestack_worker /usr/local/etc/rc.d/
+install -m 0444 process_action_freebsd.py process_list_freebsd.py /usr/local/libexec/ablestack/process/
 install -m 0555 ablestack_bootid /usr/local/etc/rc.d/
 service ablestack_bootid start
 sysrc qemu_guest_agent_enable=YES
@@ -32,6 +33,26 @@ if [ "${1:-}" = --golden-image ];then
  sysrc ablestack_growufs_enable=YES
  sysrc nuageinit_enable=NO firstboot_pkg_upgrade_enable=NO
  sysrc cloudinit_enable=YES cloudinit_dsidentify_enable=NO
+ # This mode prepares a new key-only image, never an in-place upgrade.
+ sed -i '' '1i\
+PermitRootLogin no\
+PasswordAuthentication no\
+KbdInteractiveAuthentication no
+' /etc/ssh/sshd_config
+ /usr/sbin/sshd -t
+ sysrc syslogd_flags="-ss"
+ # Mold VR offers a host name. Do not accept generic leases without it.
+ echo 'require host-name, subnet-mask, dhcp-server-identifier;' >>/etc/dhclient.conf
+ cat >/usr/local/etc/rc.d/ablestack_dns <<'RC'
+#!/bin/sh
+# PROVIDE: ablestack_dns
+# REQUIRE: cloudfinal
+# KEYWORD: nojail
+case "$1" in
+faststart|start) if /sbin/resolvconf -l |grep -q '^nameserver ';then /sbin/resolvconf -u;fi;;
+esac
+RC
+ chmod 555 /usr/local/etc/rc.d/ablestack_dns
  site=/usr/local/lib/python3.12/site-packages/ablestack_cloud
  install -d -m 0755 "$site"
  install -m 0644 DataSourceCloudStack.py "$site/"
