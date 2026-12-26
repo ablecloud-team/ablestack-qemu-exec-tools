@@ -406,7 +406,7 @@
       "id": "freebsd-15-14-v1-read",
       "profile": "freebsd-read",
       "sha256": {
-        "process_list_freebsd.py": "45683586d5914f1bf3fc853e36739efd19e30124ff817d10489917055da0cbd6"
+        "process_list_freebsd.py": "93e593febc5552d5625475df799b3a9a7168537a2ec69fb1d2346189ef1e298c"
       }
     }
   ]

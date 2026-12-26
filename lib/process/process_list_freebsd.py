@@ -54,6 +54,8 @@ def collect(request):
         result['processes'].append(row)
     if boot_id() != boot:
         raise ValueError('Boot changed')
+    if result["status"] == "OK":
+        result["totalKnown"] = len(result["processes"])
     return result
 
 
