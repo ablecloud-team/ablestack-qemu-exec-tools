@@ -23,7 +23,9 @@ class GoldenTests(unittest.TestCase):
             files = plan("fedora", version, Path("/test"))
             self.assertIn(Path("/etc/systemd/system/cloud-init-network.service.d/20-ablestack.conf"), files)
             self.assertIn(Path("/test/ablestack_cloud/DataSourceCloudStack.py"), files)
-            self.assertIn(Path("/usr/local/sbin/ablestack-cloudstack-lease"), files)
+            self.assertIn(Path("/usr/local/bin/ablestack-cloudstack-lease"), files)
+            self.assertIn("ExecStartPre=-/usr/local/bin/ablestack-cloudstack-lease",
+                          files[Path("/etc/systemd/system/cloud-init-network.service.d/20-ablestack.conf")][0])
         with self.assertRaises(SystemExit):
             plan("fedora", "43", Path("/test"))
 

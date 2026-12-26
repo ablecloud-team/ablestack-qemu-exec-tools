@@ -43,11 +43,13 @@ def plan(family, version, python_dir):
     elif (fedora or stream or
           (family == "rocky" and version.startswith("10.")) or
           (family in ("almalinux", "ol") and version.startswith(("8.", "9.", "10.")))):
-        files[Path("/usr/local/sbin/ablestack-cloudstack-lease")] = (
+        # Fedora merges sbin into bin. Keep the no-symlink write policy.
+        lease = Path("/usr/local/bin" if fedora else "/usr/local/sbin") / "ablestack-cloudstack-lease"
+        files[lease] = (
             (PAYLOAD / "lease.sh").read_text(), 0o755)
         unit = "cloud-init-network" if fedora else "cloud-init"
         files[Path(f"/etc/systemd/system/{unit}.service.d/20-ablestack.conf")] = (
-            HEADER + DROPIN, 0o644)
+            HEADER + DROPIN.replace("/usr/local/sbin/ablestack-cloudstack-lease", str(lease)), 0o644)
         cfg += "datasource:\n  CloudStack:\n    max_wait: 35\n    timeout: 5\n"
     elif (family, version) != ("ubuntu", "26.04"):
         raise SystemExit("Golden mode supports Fedora 44-45, CentOS Stream 9-10, Oracle Linux 8-10, AlmaLinux 8-10, Rocky 10, Ubuntu 26.04 and Debian 13 only")
