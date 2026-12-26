@@ -18,6 +18,14 @@ class GoldenTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             plan("debian", "12", Path("/test"))
 
+    def test_fedora_golden(self):
+        for version in ("44", "45"):
+            files = plan("fedora", version, Path("/test"))
+            self.assertIn(Path("/test/ablestack_cloud/DataSourceCloudStack.py"), files)
+            self.assertIn(Path("/usr/local/sbin/ablestack-cloudstack-lease"), files)
+        with self.assertRaises(SystemExit):
+            plan("fedora", "43", Path("/test"))
+
     def test_stream_uses_cell_dmi_and_networkmanager_lease(self):
         for version in ("9", "10"):
             files = plan("centos", version, Path("/test"))
