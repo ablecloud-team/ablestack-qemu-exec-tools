@@ -14,6 +14,6 @@ for v in 15 14;do
  done <"$v.lock"
  cp "$v.lock" "$root/"
 done
-cp install-freebsd.sh ablestack_growufs "$root/"
+cp install-freebsd.sh ablestack_growufs ablestack-clock ablestack_bootid DataSourceCloudStack.py ../lib/process/process_list_freebsd.py "$root/"
 printf 'freebsd\n' >"$root/FAMILY"
 (cd "$root" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS)

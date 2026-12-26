@@ -35,7 +35,7 @@ def validate_snapshot(result, request):
     if result['status'] not in ('OK','PARTIAL') or type(result['truncated']) is not bool: raise ValueError('invalid status')
     if result['truncated'] and result['status'] != 'PARTIAL': raise ValueError('truncation without partial')
     if not isinstance(result['processes'],list) or len(result['processes']) > 10000: raise ValueError('invalid rows')
-    if not isinstance(result['bootId'],str) or not re.fullmatch(r'(linux:[0-9a-f-]{36}|windows:[0-9]{1,20})',result['bootId']): raise ValueError('invalid boot identity')
+    if not isinstance(result['bootId'],str) or not re.fullmatch(r'((?:linux|freebsd):[0-9a-f-]{36}|windows:[0-9]{1,20})',result['bootId']): raise ValueError('invalid boot identity')
     seen=set()
     for row in result['processes']:
         if set(row) != {'identity','ppid','name','owner','state','memoryBytes','cpuPercent','services','allowedActions'}: raise ValueError('unexpected row fields')
@@ -158,6 +158,8 @@ def run(request, transport, cloud_guard=None):
             osinfo=transport.rpc(domain,{'execute':'guest-get-osinfo'},deadline,3,slot.fd,65536)
         family=osinfo.get('id',''); version=osinfo.get('version-id',''); arch=osinfo.get('machine','')
         profile=linux_read_profile(osinfo)
+        bsd=family=='freebsd' and version in ('14.5','15.2')
+        if bsd: profile='freebsd-read'
         linux=profile is not None
         windows=supported_windows(osinfo)
         if arch not in ('x86_64','x86-64','amd64') or not (linux or windows): return failure(request,'TOOLS_REQUIRED','OS adapter unsupported')
@@ -180,11 +182,13 @@ def run(request, transport, cloud_guard=None):
         if linux:
             bundles=approved(profile)
             script="import hashlib,runpy,sys,os;p='/usr/libexec/ablestack-qemu-exec-tools/process/process_list_linux.py';h=hashlib.sha256(open(p,'rb').read()).hexdigest();"
+            if bsd:
+                script=script.replace('/usr/libexec/ablestack-qemu-exec-tools/process/process_list_linux.py','/usr/local/libexec/ablestack/process/process_list_freebsd.py')
             if profile=='rocky-read':
                 script+="x='/usr/libexec/ablestack-qemu-exec-tools/process/process-read-launcher';y=hashlib.sha256(open(x,'rb').read()).hexdigest();(h,y) in "+repr(bundles)+" or sys.exit(3);os.execv(x,[x,'--request-base64','"+encoded+"'])"
             else:
                 script+="(h,) in "+repr(bundles)+" or sys.exit(3);sys.argv=[p,'--request-base64','"+encoded+"'];runpy.run_path(p,run_name='__main__')"
-            command=['/usr/bin/python3','-I','-c',script]
+            command=['/usr/local/bin/python3.12' if bsd else '/usr/bin/python3','-I','-c',script]
         else:
             bundles=approved('windows-read')
             choices='@('+','.join("'"+':'.join(pair)+"'" for pair in bundles)+')'

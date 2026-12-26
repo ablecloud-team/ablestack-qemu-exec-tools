@@ -112,6 +112,7 @@ class GuestAdapterCompatibilityTests(unittest.TestCase):
     def test_linux_families_and_action_have_approved_bundles(self):
         self.assertTrue(approved('rocky-read'))
         self.assertTrue(approved('ubuntu-read'))
+        self.assertTrue(approved("freebsd-read"))
         self.assertTrue(approved('linux-action'))
 
     def test_catalog_tamper_or_partial_file_set_fails_closed(self):

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Copyright 2026 ABLECLOUD. Apache-2.0.
+# PROVIDE: ablestack_bootid
+# REQUIRE: cleanvar
+# BEFORE: qemu_guest_agent
+# KEYWORD: nojail
+. /etc/rc.subr
+name=ablestack_bootid
+start_cmd=write_id
+stop_cmd=:
+write_id() {
+    if [ ! -e /var/run/ablestack-boot-id ];then
+        (umask 022; /bin/uuidgen >/var/run/ablestack-boot-id)
+    fi
+}
+load_rc_config "$name"
+run_rc_command "$1"

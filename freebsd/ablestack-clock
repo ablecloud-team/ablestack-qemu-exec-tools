@@ -1,0 +1,16 @@
+#!/usr/local/bin/python3.12 -I
+# Copyright 2026 ABLECLOUD. Apache-2.0.
+import os
+import subprocess
+import sys
+import time
+
+if os.geteuid() or len(sys.argv) != 2 or not sys.argv[1].isdecimal():
+    sys.exit(1)
+target = int(sys.argv[1])
+for name in ('ntpd', 'chronyd', 'openntpd'):
+    if subprocess.run(['/bin/pgrep', '-x', name], stdout=subprocess.DEVNULL).returncode != 1:
+        sys.exit(2)
+if abs(time.time_ns() - target) > 3100000000:
+    sys.exit(3)
+time.clock_settime_ns(time.CLOCK_REALTIME, target)

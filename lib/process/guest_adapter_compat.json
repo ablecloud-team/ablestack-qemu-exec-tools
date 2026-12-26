@@ -401,6 +401,13 @@
       "sha256": {
         "process_list_linux.py": "80ee40438185c440e86f69a9b2caff56a8de73acb830cd79d1862f328e2bdd3d"
       }
+    },
+    {
+      "id": "freebsd-15-14-v1-read",
+      "profile": "freebsd-read",
+      "sha256": {
+        "process_list_freebsd.py": "45683586d5914f1bf3fc853e36739efd19e30124ff817d10489917055da0cbd6"
+      }
     }
   ]
 }
