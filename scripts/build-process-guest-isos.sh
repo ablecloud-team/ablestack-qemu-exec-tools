@@ -69,6 +69,9 @@ mv "$stage/checksums-windows" "$root/SHA256SUMS"
 genisoimage -quiet -r -J -V ABLESTACK-WINDOWS \
     -o "$output/ABLESTACK-Tools-windows-$version.iso" "$root"
 
+bash "$repo/freebsd/stage.sh" "$stage/freebsd"
+genisoimage -quiet -r -J -V ABLESTACK-FREEBSD -o "$output/ABLESTACK-Tools-freebsd-$version.iso" "$stage/freebsd"
+
 for iso in "$output"/*.iso; do
-    isoinfo -i "$iso" -R -f | grep -q '/install-linux.sh\|/install.ps1'
+    isoinfo -i "$iso" -R -f | grep -q '/install-linux.sh\|/install.ps1\|/install-freebsd.sh'
 done

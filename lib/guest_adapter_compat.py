@@ -14,6 +14,8 @@ FILES = {
     "windows-read": ("ProcessList.ps1", "AbleProcessIdentity.dll"),
     "windows-action": ("ProcessAction.ps1", "AbleProcessAction.dll", "AbleProcessIdentity.dll"),
     "rocky-read": ("process_list_linux.py", "process-read-launcher"),
+    "freebsd-action": ("process_action_freebsd.py",),
+    "freebsd-read": ("process_list_freebsd.py",),
     "ubuntu-read": ("process_list_linux.py",),
     "linux-action": ("process_action_linux.py", "process-action-launcher"),
 }

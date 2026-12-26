@@ -1,0 +1,32 @@
+#!/bin/sh
+# Copyright 2026 ABLECLOUD. Apache-2.0.
+# PROVIDE: ablestack_growufs
+# REQUIRE: FILESYSTEMS growfs
+# BEFORE: LOGIN
+# KEYWORD: nojail
+. /etc/rc.subr
+name=ablestack_growufs
+rcvar=ablestack_growufs_enable
+start_cmd=expand_ufs
+stop_cmd=:
+expand_ufs() {
+    # Only the official single-disk BASIC-CLOUDINIT UFS layout.
+    [ "$(mount -p | awk '$2=="/"{print $1,$3}')" = "/dev/gpt/rootfs ufs" ] || return 0
+    glabel status -s | awk '$1=="gpt/rootfs" && $3=="da0p5"{found=1} END{exit !found}' || return 0
+    table=$(gpart show da0) || return 1
+    echo "$table" | awk '$3~/^[0-9]+$/{p=$3;t=$4} END{exit !(p==5 && t=="freebsd-ufs")}' || return 0
+    case "$table" in
+        *"[CORRUPT]"*)
+            # Only repair a backup header left behind by an increase in disk capacity.
+            sectors=$(diskinfo da0 | awk '{print $4}')
+            old=$(echo "$table" | awk '$1=="=>"{printf "%.0f",$2+$3+33}')
+            [ "$sectors" -gt "$old" ] || return 1
+            gpart recover da0 || return 1;;
+    esac
+    if gpart show da0 | awk 'NF {free=($3=="-" && $4=="free" && $2>2048)} END{exit !free}';then
+        gpart resize -i 5 da0 || return 1
+    fi
+    growfs -y / || return 1
+}
+load_rc_config "$name"
+run_rc_command "$1"

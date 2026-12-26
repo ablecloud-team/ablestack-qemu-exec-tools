@@ -1,0 +1,16 @@
+#!/bin/sh
+# Copyright 2026 ABLECLOUD. Apache-2.0.
+# PROVIDE: ablestack_worker
+# REQUIRE: LOGIN ablestack_bootid
+# KEYWORD: shutdown
+. /etc/rc.subr
+name=ablestack_worker
+rcvar=ablestack_worker_enable
+pidfile=/var/run/ablestack_worker.pid
+procname=/usr/local/bin/python3.12
+command=/usr/sbin/daemon
+required_files=/usr/local/etc/ablestack-worker.json
+command_args="-f -p $pidfile $procname -I -B /usr/local/libexec/ablestack/process/process_action_freebsd.py --supervise"
+load_rc_config "$name"
+: ${ablestack_worker_enable:=NO}
+run_rc_command "$1"
