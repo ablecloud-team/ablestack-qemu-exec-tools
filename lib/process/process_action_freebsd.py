@@ -174,6 +174,8 @@ class Worker:
             return 'STALE_IDENTITY'
         if not self.poll.poll(5000):
             return 'UNKNOWN'
+        # POLLHUP reports exit. Reap our own child before closing its descriptor.
+        os.waitpid(self.pid, 0)
         os.close(self.fd.value)
         if restart:
             previous = self.pid

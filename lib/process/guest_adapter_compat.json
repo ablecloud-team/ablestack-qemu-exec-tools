@@ -420,7 +420,7 @@
       "id": "freebsd-15-14-v2-action",
       "profile": "freebsd-action",
       "sha256": {
-        "process_action_freebsd.py": "7730f9f009d1edc629aa0bf44490d83cd4f71e49e7749cbd063fd810115f9a6d"
+        "process_action_freebsd.py": "d1f5125466f17c6ff826b1deacad9ecec089fe6b5e62e16d0c01c264ff8c5b3c"
       }
     }
   ]
