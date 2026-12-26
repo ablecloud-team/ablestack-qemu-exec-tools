@@ -45,7 +45,8 @@ def plan(family, version, python_dir):
           (family in ("almalinux", "ol") and version.startswith(("8.", "9.", "10.")))):
         files[Path("/usr/local/sbin/ablestack-cloudstack-lease")] = (
             (PAYLOAD / "lease.sh").read_text(), 0o755)
-        files[Path("/etc/systemd/system/cloud-init.service.d/20-ablestack.conf")] = (
+        unit = "cloud-init-network" if fedora else "cloud-init"
+        files[Path(f"/etc/systemd/system/{unit}.service.d/20-ablestack.conf")] = (
             HEADER + DROPIN, 0o644)
         cfg += "datasource:\n  CloudStack:\n    max_wait: 35\n    timeout: 5\n"
     elif (family, version) != ("ubuntu", "26.04"):

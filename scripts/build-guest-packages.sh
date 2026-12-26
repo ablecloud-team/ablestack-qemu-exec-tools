@@ -25,6 +25,7 @@ for family in rocky almalinux oraclelinux centosstream fedora; do
         dest="$out/$family/$major"
         mkdir -p "$dest"
         packages=(qemu-guest-agent chrony policycoreutils policycoreutils-python-utils)
+        if [[ $family == fedora ]]; then packages+=(wget2-wget firewalld); fi
         if [[ $major == 8 ]]; then packages+=(python39); else packages+=(python3); fi
         docker run --rm -v "$dest:/out" "$image:$tag" \
             bash -euo pipefail -c '

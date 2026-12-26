@@ -56,6 +56,10 @@ need_qga=false
 if [[ "$family" == fedora || "$family" == rocky || "$family" == centosstream || "$family" == oraclelinux || "$family" == almalinux ]]; then
     rpm -q qemu-guest-agent >/dev/null 2>&1 || need_qga=true
     packages=()
+    if $golden && [[ $family == fedora ]]; then
+        command -v wget >/dev/null || packages+=(wget2-wget)
+        command -v firewall-cmd >/dev/null || packages+=(firewalld)
+    fi
     command -v chronyd >/dev/null || packages+=(chrony)
     if [[ $need_qga == true ]]; then packages+=(qemu-guest-agent); fi
     if ! python_ready; then
@@ -70,6 +74,7 @@ if [[ "$family" == fedora || "$family" == rocky || "$family" == centosstream || 
         key_file="/etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-$version"
         if [[ $family == fedora ]]; then
             key_file="/etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-$version-primary"
+            if [[ ! -r $key_file ]]; then key_file="/usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$version-primary"; fi
         elif [[ $family == centosstream ]]; then
             key_file=/etc/pki/rpm-gpg/RPM-GPG-KEY-centosofficial
             if [[ $version == 10 ]]; then key_file+=-SHA256; fi

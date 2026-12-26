@@ -21,6 +21,7 @@ class GoldenTests(unittest.TestCase):
     def test_fedora_golden(self):
         for version in ("44", "45"):
             files = plan("fedora", version, Path("/test"))
+            self.assertIn(Path("/etc/systemd/system/cloud-init-network.service.d/20-ablestack.conf"), files)
             self.assertIn(Path("/test/ablestack_cloud/DataSourceCloudStack.py"), files)
             self.assertIn(Path("/usr/local/sbin/ablestack-cloudstack-lease"), files)
         with self.assertRaises(SystemExit):
