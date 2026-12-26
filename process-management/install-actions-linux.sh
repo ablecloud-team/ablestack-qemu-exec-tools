@@ -5,7 +5,8 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd -P)"
 # shellcheck source=/dev/null
 . /etc/os-release
-case "$ID:$VERSION_ID:$(uname -m)" in ol:8.*:x86_64|ol:9.*:x86_64|ol:10.*:x86_64|almalinux:8.*:x86_64|almalinux:9.*:x86_64|almalinux:10.*:x86_64|rocky:8.*:x86_64|rocky:9.*:x86_64|rocky:10.*:x86_64|ubuntu:22.04:x86_64|ubuntu:24.04:x86_64|ubuntu:26.04:x86_64|debian:12:x86_64|debian:13:x86_64) ;; *) echo unsupported >&2; exit 2;; esac
+if [[ $ID == centos && ${NAME:-} != "CentOS Stream" ]]; then exit 2; fi
+case "$ID:$VERSION_ID:$(uname -m)" in centos:9:x86_64|centos:10:x86_64|ol:8.*:x86_64|ol:9.*:x86_64|ol:10.*:x86_64|almalinux:8.*:x86_64|almalinux:9.*:x86_64|almalinux:10.*:x86_64|rocky:8.*:x86_64|rocky:9.*:x86_64|rocky:10.*:x86_64|ubuntu:22.04:x86_64|ubuntu:24.04:x86_64|ubuntu:26.04:x86_64|debian:12:x86_64|debian:13:x86_64) ;; *) echo unsupported >&2; exit 2;; esac
 python="${PROCESS_PYTHON:-python3}"
 if command -v selinuxenabled >/dev/null && selinuxenabled; then
   "$python" "$here/action_policy.py" --apply --payload "$here"

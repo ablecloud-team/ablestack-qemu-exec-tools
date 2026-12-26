@@ -20,6 +20,10 @@ class GuestAdapterCompatibilityTests(unittest.TestCase):
             for version in ('8', '8.10', '9', '9.6', '9.8', '10', '10.2', '10.3'):
                 with self.subTest(family=family, version=version):
                     self.assertEqual('rocky-read', linux_read_profile({'id': family, 'version-id': version}))
+        for major in ("9", "10"):
+            info = {"id": "centos", "version-id": major, "name": "CentOS Stream"}
+            self.assertEqual("rocky-read", linux_read_profile(info))
+            self.assertIsNone(linux_read_profile(dict(info, name="CentOS Linux")))
         for family, versions in (('ubuntu', ('22.04', '24.04', '26.04')), ('debian', ('12', '13'))):
             for version in versions:
                 self.assertEqual('ubuntu-read', linux_read_profile({'id': family, 'version-id': version}))

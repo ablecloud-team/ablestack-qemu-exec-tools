@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hash the six guest-only Tools ISO artifacts for Cloud catalog registration."""
+"""Hash the supported guest-only Tools ISO artifacts for Cloud catalog registration."""
 # Copyright 2026 ABLECLOUD. Apache-2.0.
 import argparse
 import hashlib
@@ -9,6 +9,7 @@ from pathlib import Path
 
 TARGETS = {
     "almalinux": ["8.x", "9.x", "10.x"],
+    "centosstream": ["9", "10"],
     "oraclelinux": ["8.x", "9.x", "10.x"],
     "rocky": ["8.x", "9.x", "10.x"],
     "ubuntu": ["22.04", "24.04", "26.04"],
