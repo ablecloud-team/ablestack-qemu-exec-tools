@@ -1,7 +1,9 @@
 # Copyright 2026 ABLECLOUD. Apache-2.0.
 """FreeBSD CloudStack network source for ABLESTACK guests."""
 import ipaddress
+import re
 import subprocess
+from pathlib import Path
 
 from cloudinit import sources
 from cloudinit.sources import DataSourceCloudStack as upstream
@@ -14,9 +16,22 @@ def sysctl(name):
 def router(_distro):
     result = subprocess.run(['/sbin/route', '-n', 'get', 'default'],
                             capture_output=True, text=True, timeout=5)
-    for line in result.stdout.splitlines():
-        if line.strip().startswith('gateway:'):
-            return str(ipaddress.IPv4Address(line.split()[1]))
+    interface = re.search(r"interface: (\w+)", result.stdout)
+    if not interface:
+        return None
+    # In a shared network the VR provides DHCP but is not the default gateway.
+    nic = interface.group(1)
+    try:
+        leases = Path('/var/db/dhclient.leases.' + nic).read_text()
+        addresses = subprocess.check_output(['/sbin/ifconfig', nic, 'inet'],
+                                            text=True, timeout=5)
+        for lease in reversed(leases.split('lease {')):
+            address = re.search(r'fixed-address ([0-9.]+);', lease)
+            server = re.search(r'option dhcp-server-identifier ([0-9.]+);', lease)
+            if address and server and 'inet ' + address[1] + ' ' in addresses:
+                return str(ipaddress.IPv4Address(server[1]))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
     return None
 
 
