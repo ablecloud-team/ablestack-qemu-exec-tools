@@ -63,6 +63,17 @@ def paths(identifier):
     if str(uuid.UUID(identifier))!=identifier:raise ValueError('profile ID')
     return PROFILES/(identifier+'.json'),BASE/('profile-'+identifier+'.binding.json')
 
+# Fedora ships this global service timeout policy. Only the unmodified
+# vendor file is accepted. No administrator overrides or extra paths.
+FEDORA_TIMEOUT = '/usr/lib/systemd/system/service.d/10-timeout-abort.conf'
+FEDORA_TIMEOUT_SHA256 = 'ae6b234f92bc22f1201a7572b59b454c9809f33c80d13f361b9674e1801acc37'
+
+def validate_dropins(paths):
+    if not paths:
+        return
+    if paths != FEDORA_TIMEOUT or digest(regular(paths, False)) != FEDORA_TIMEOUT_SHA256:
+        raise ValueError('external supervisor configuration')
+
 def load(identifier,vm):
     a=adapter();path,binding=paths(identifier);raw=regular(path);p=a.strict(raw.decode())
     a.fields(p,'schemaVersion id version vmUuid displayName executable executableHash argv cwd account environmentRef supervisor verification')
@@ -87,7 +98,8 @@ def load(identifier,vm):
     if digest(regular('/etc/systemd/system/'+unit,False))!=p['supervisor']['configurationHash']:raise ValueError('supervisor changed')
     live=a.props(unit,time.monotonic()+2)
     if live.get('LoadState')!='loaded' or live.get('CanStart')!='yes' or live.get('WorkingDirectory')!=p['cwd'] or live.get('User')!=p['account'] or live.get('Type')!='simple' or live.get('Restart')!='no':raise ValueError('invalid loaded supervisor')
-    if any(live.get(key) for key in ('DropInPaths','ExecStartPre','ExecStartPost','ExecCondition','ExecStop','ExecStopPost','TriggeredBy','RequiredBy','BoundBy','ConsistsOf')):raise ValueError('external supervisor configuration')
+    validate_dropins(live.get('DropInPaths'))
+    if any(live.get(key) for key in ('ExecStartPre','ExecStartPost','ExecCondition','ExecStop','ExecStopPost','TriggeredBy','RequiredBy','BoundBy','ConsistsOf')):raise ValueError('external supervisor configuration')
     if p['environmentRef'] is not None and live.get('EnvironmentFiles')!=p['environmentRef']+' (ignore_errors=no)':raise ValueError('environment reference is not loaded')
     if effective(live)!=p['supervisor']['effectiveHash']:raise ValueError('loaded supervisor changed')
     b=a.strict(regular(binding).decode());a.fields(b,'vmUuid bootId pid startTicks')
@@ -97,7 +109,10 @@ def load(identifier,vm):
 def effective(value):
     a=adapter()
     command=re.sub(r'( ; ignore_errors=(?:yes|no)) ; start_time=.*?(?= \})',r'\1',value.get('ExecStart',''))
-    return digest(a.compact(dict(command=command,account=value.get('User',''),cwd=value.get('WorkingDirectory',''),environmentRef=value.get('EnvironmentFiles',''),inlineEnvironment=value.get('Environment',''),restart=value.get('Restart',''),type=value.get('Type',''),killMode=value.get('KillMode',''),requires=sorted(value.get('Requires','').split()),wants=sorted(value.get('Wants','').split()))).encode())
+    definition = dict(command=command,account=value.get('User',''),cwd=value.get('WorkingDirectory',''),environmentRef=value.get('EnvironmentFiles',''),inlineEnvironment=value.get('Environment',''),restart=value.get('Restart',''),type=value.get('Type',''),killMode=value.get('KillMode',''),requires=sorted(value.get('Requires','').split()),wants=sorted(value.get('Wants','').split()))
+    if value.get('DropInPaths') == FEDORA_TIMEOUT:
+        definition['vendorTimeout'] = FEDORA_TIMEOUT_SHA256
+    return digest(a.compact(definition).encode())
 
 def public(p,b,h):
     return dict(id=p['id'],version=p['version'],definitionHash=h,displayName=p['displayName'],executable=p['executable'],argumentCount=len(p['argv']),cwd=p['cwd'],account=p['account'],environmentRef=p['environmentRef'],supervisor=p['supervisor']['manager'],verification=p['verification'],identity=b)
