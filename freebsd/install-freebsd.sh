@@ -39,6 +39,8 @@ PermitRootLogin no\
 PasswordAuthentication no\
 KbdInteractiveAuthentication no
 ' /etc/ssh/sshd_config
+ # A pristine cloud image may not have generated host keys yet.
+ /usr/bin/ssh-keygen -A
  /usr/sbin/sshd -t
  sysrc syslogd_flags="-ss"
  # Mold VR offers a host name. Do not accept generic leases without it.
