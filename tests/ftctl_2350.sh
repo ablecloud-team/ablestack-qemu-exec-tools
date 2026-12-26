@@ -66,3 +66,25 @@ for fail in 0 1;do
   [[ "$rc" == "$fail" && "$bw" == 134217728 ]]
 done
 echo 'FT krbd adapter plan, transition and bandwidth recovery PASS'
+
+source lib/ftctl/orchestrator.sh
+ftctl_local_health() { [[ "$2" == vm ]]; }
+ftctl_xcolo_qmp() { printf -v "$4" %s "$sample";printf -v "$5" %s "$status"; }
+ftctl_log_event() { event="$2/$3"; }
+data[xcolo_disk_plan]='sda|/dev/rbd/p/v|raw|block|/dev/rbd/p/w'
+sample='{"return":[{"removable":true},{"removable":false,"io-status":"ok","inserted":{"node-name":"ftctl-colo-sda","ro":false}}]}'
+status=0
+ftctl_orchestrator_sample_ft_inventory vm
+[[ "$event" == inventory.disks/ok ]]
+event=''
+ftctl_orchestrator_sample_ft_inventory vm
+[[ -z "$event" ]]
+data[ft_inventory_sample_epoch]=0
+sample="${sample/sda/sdb}"
+ftctl_orchestrator_sample_ft_inventory vm
+[[ "$event" == inventory.disks/fail ]]
+data[ft_inventory_sample_epoch]=0
+status=1
+ftctl_orchestrator_sample_ft_inventory vm
+[[ "$event" == inventory.disks/warn ]]
+echo 'FT VM-scoped inventory PASS'
