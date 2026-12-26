@@ -40,7 +40,7 @@ jobs:
           git rev-parse HEAD | Set-Content "$payload/SOURCE_COMMIT" -Encoding ascii -NoNewline
           wix build windows/process-management/ProcessTools.wxs -arch x64 -d "Payload=$payload" -o "$payload/ABLESTACK-ProcessTools.msi"
           if ($LASTEXITCODE) { throw 'MSI build failed' }
-          curl.exe --fail --location --retry 3 --output build/virtio-win.iso https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso
+          curl.exe --fail --location --retry 4 --retry-all-errors --connect-timeout 30 --max-time 600 --speed-limit 1024 --speed-time 60 --output build/virtio-win.iso https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso
           if ($LASTEXITCODE) { throw 'Vendor ISO download failed' }
           7z x -y -obuild/vendor build/virtio-win.iso 'guest-agent/qemu-ga-x86_64.msi'
           if ($LASTEXITCODE) { throw 'QGA MSI extraction failed' }

@@ -1286,7 +1286,7 @@ jobs:
         run: |
           set -e
           mkdir -p dist/virtio-src release/virtio
-          curl -fL -o dist/virtio-win.iso \
+          curl -fL --retry 4 --retry-all-errors --connect-timeout 30 --max-time 600 --speed-limit 1024 --speed-time 60 -o dist/virtio-win.iso \
             "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
 
           # Extract amd64 driver payloads used by DISM/WinPE
