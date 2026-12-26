@@ -18,6 +18,9 @@ fi
 # shellcheck source=/dev/null
 source /etc/os-release
 case "${ID:-}:${VERSION_ID:-}" in
+    centos:9|centos:10)
+        [[ ${NAME:-} == "CentOS Stream" ]] || fail 'Expected CentOS Stream'
+        family=centosstream; version=$VERSION_ID ;;
     ol:8.*|ol:9.*|ol:10.*)
         [[ $VERSION_ID =~ ^(8|9|10)\.[0-9]+$ ]] || fail "Invalid Oracle Linux version"
         family=oraclelinux; version=${VERSION_ID%%.*} ;;
@@ -34,8 +37,8 @@ esac
 [[ -f "$here/SHA256SUMS" ]] || fail 'ISO checksum manifest missing'
 (cd "$here" && sha256sum -c --status SHA256SUMS) || fail 'ISO payload checksum mismatch'
 [[ -r "$here/FAMILY" && $(cat "$here/FAMILY") == "$family" ]] || fail "Wrong Tools ISO for $family"
-if $golden && [[ $family != oraclelinux && $family != almalinux && "$family:$version" != rocky:10 && "$family:$version" != ubuntu:26.04 && "$family:$version" != debian:13 ]]; then
-    fail 'Golden mode supports Oracle Linux 8-10, AlmaLinux 8-10, Rocky 10, Ubuntu 26.04 and Debian 13 only'
+if $golden && [[ $family != centosstream && $family != oraclelinux && $family != almalinux && "$family:$version" != rocky:10 && "$family:$version" != ubuntu:26.04 && "$family:$version" != debian:13 ]]; then
+    fail 'Golden mode supports CentOS Stream 9-10, Oracle Linux 8-10, AlmaLinux 8-10, Rocky 10, Ubuntu 26.04 and Debian 13 only'
 fi
 repo="$here/packages/$version"
 [[ -d "$repo" ]] || fail "Offline payload missing for $family $version"
@@ -49,7 +52,7 @@ python_ready() {
     return 1
 }
 need_qga=false
-if [[ "$family" == rocky || "$family" == oraclelinux || "$family" == almalinux ]]; then
+if [[ "$family" == rocky || "$family" == centosstream || "$family" == oraclelinux || "$family" == almalinux ]]; then
     rpm -q qemu-guest-agent >/dev/null 2>&1 || need_qga=true
     packages=()
     command -v chronyd >/dev/null || packages+=(chrony)
@@ -64,7 +67,10 @@ if [[ "$family" == rocky || "$family" == oraclelinux || "$family" == almalinux ]
     if (( ${#packages[@]} )); then
         [[ -f "$repo/repodata/repomd.xml" ]] || fail 'Offline RPM repository metadata missing'
         key_file="/etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-$version"
-        if [[ $family == oraclelinux ]]; then
+        if [[ $family == centosstream ]]; then
+            key_file=/etc/pki/rpm-gpg/RPM-GPG-KEY-centosofficial
+            if [[ $version == 10 ]]; then key_file+=-SHA256; fi
+        elif [[ $family == oraclelinux ]]; then
             key_file="/etc/pki/rpm-gpg/RPM-GPG-KEY-oracle"
         elif [[ $family == almalinux ]]; then
             key_file="/etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-$version"
@@ -73,6 +79,7 @@ if [[ "$family" == rocky || "$family" == oraclelinux || "$family" == almalinux ]
         [[ -r "$key_file" ]] || fail 'Distribution signing key missing'
         command -v gpg >/dev/null || fail 'Distribution signing key verification requires gpg'
         case "$family:$version" in
+            centosstream:9|centosstream:10) key_fingerprint=99DB70FAE1D7CE227FB6488205B555B38483C65D ;;
             oraclelinux:8) key_fingerprint=76FD3DB13AB67410B89DB10E82562EA9AD986DA3 ;;
             oraclelinux:9|oraclelinux:10) key_fingerprint=3E6D826D3FBAB389C2F38E34BC4D06A08D8B756F ;;
             almalinux:8) key_fingerprint=BC5EDDCADF502C077F1582882AE81E8ACED7258B ;;

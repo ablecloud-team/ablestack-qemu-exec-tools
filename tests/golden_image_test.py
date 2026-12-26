@@ -18,6 +18,18 @@ class GoldenTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             plan("debian", "12", Path("/test"))
 
+    def test_stream_uses_cell_dmi_and_networkmanager_lease(self):
+        for version in ("9", "10"):
+            files = plan("centos", version, Path("/test"))
+            cfg = files[Path("/etc/cloud/cloud.cfg.d/99-ablestack-golden.cfg")][0]
+            self.assertIn("datasource_pkg_list: [ ablestack_cloud ]", cfg)
+            self.assertIn("ConfigDrive, NoCloud, CloudStack", cfg)
+            module = files[Path("/test/ablestack_cloud/DataSourceCloudStack.py")][0]
+            self.assertIn("ABLESTACK CELL Hypervisor", module)
+            self.assertIn(Path("/usr/local/sbin/ablestack-cloudstack-lease"), files)
+        with self.assertRaises(SystemExit):
+            plan("centos", "8", Path("/test"))
+
     def test_debian_native_network_stage(self):
         files = plan("debian", "13", Path("/test"))
         policy = Path("/etc/cloud/ds-identify.cfg")

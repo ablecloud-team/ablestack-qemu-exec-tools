@@ -6,16 +6,22 @@ out=$(realpath -m "${1:?output directory required}")
 command -v docker >/dev/null || { echo 'Docker is required on the Actions runner' >&2; exit 2; }
 mkdir -p "$out"
 
-for family in rocky almalinux oraclelinux; do
+for family in rocky almalinux oraclelinux centosstream; do
     image=rockylinux/rockylinux
     if [[ $family == almalinux ]]; then image=almalinux; fi
     if [[ $family == oraclelinux ]]; then image=oraclelinux; fi
     for major in 8 9 10; do
+        tag=$major
+        if [[ $family == centosstream ]]; then
+            [[ $major != 8 ]] || continue
+            image=quay.io/centos/centos
+            tag=stream$major
+        fi
         dest="$out/$family/$major"
         mkdir -p "$dest"
         packages=(qemu-guest-agent chrony policycoreutils policycoreutils-python-utils)
         if [[ $major == 8 ]]; then packages+=(python39); else packages+=(python3); fi
-        docker run --rm -v "$dest:/out" "$image:$major" \
+        docker run --rm -v "$dest:/out" "$image:$tag" \
             bash -euo pipefail -c '
               dnf -y install dnf-plugins-core createrepo_c
               dnf download --resolve --alldeps --destdir=/out "$@"
@@ -43,6 +49,6 @@ for spec in ubuntu:22.04 ubuntu:24.04 ubuntu:26.04 debian:12 debian:13; do
     '
 done
 
-for family in rocky almalinux oraclelinux ubuntu debian; do
+for family in rocky almalinux oraclelinux centosstream ubuntu debian; do
     test -n "$(find "$out/$family" -type f \( -name '*.rpm' -o -name '*.deb' \) -print -quit)"
 done

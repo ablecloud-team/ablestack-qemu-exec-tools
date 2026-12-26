@@ -28,24 +28,27 @@ ExecStartPost=-/usr/bin/rm -f /run/systemd/netif/leases/ablestack-cloudstack
 def plan(family, version, python_dir):
     files = {}
     cfg = CFG
-    if (family, version) == ("ubuntu", "26.04"):
+    stream = family == "centos" and version in ("9", "10")
+    # cloud-init 26.2 gates the stock CloudStack datasource on the DMI product.
+    if (family, version) == ("ubuntu", "26.04") or stream:
         module = python_dir / "ablestack_cloud"
         files[module / "__init__.py"] = ("", 0o644)
         files[module / "DataSourceCloudStack.py"] = (
             (PAYLOAD / "DataSourceCloudStack.py").read_text(), 0o644)
         cfg += "datasource_pkg_list: [ ablestack_cloud ]\n"
-    elif (family, version) == ("debian", "13"):
+    if (family, version) == ("debian", "13"):
         # The stock network-stage source reads systemd-networkd DHCP leases.
         cfg += "datasource:\n  CloudStack:\n    max_wait: 35\n    timeout: 5\n"
-    elif ((family == "rocky" and version.startswith("10.")) or
+    elif (stream or
+          (family == "rocky" and version.startswith("10.")) or
           (family in ("almalinux", "ol") and version.startswith(("8.", "9.", "10.")))):
         files[Path("/usr/local/sbin/ablestack-cloudstack-lease")] = (
             (PAYLOAD / "lease.sh").read_text(), 0o755)
         files[Path("/etc/systemd/system/cloud-init.service.d/20-ablestack.conf")] = (
             HEADER + DROPIN, 0o644)
         cfg += "datasource:\n  CloudStack:\n    max_wait: 35\n    timeout: 5\n"
-    else:
-        raise SystemExit("Golden mode supports Oracle Linux 8-10, AlmaLinux 8-10, Rocky 10, Ubuntu 26.04 and Debian 13 only")
+    elif (family, version) != ("ubuntu", "26.04"):
+        raise SystemExit("Golden mode supports CentOS Stream 9-10, Oracle Linux 8-10, AlmaLinux 8-10, Rocky 10, Ubuntu 26.04 and Debian 13 only")
     files[Path("/etc/cloud/ds-identify.cfg")] = ("policy: enabled\n", 0o644)
     files[Path("/etc/cloud/cloud.cfg.d/99-ablestack-golden.cfg")] = (HEADER + cfg, 0o644)
     return files
@@ -76,7 +79,7 @@ def main():
         raise SystemExit("Run the golden image installer as root")
     family, version = sys.argv[1:]
     required = ["cloud-init", "growpart", "wget"]
-    if family in ("rocky", "almalinux", "ol"):
+    if family in ("rocky", "almalinux", "ol", "centos"):
         required.extend(["nmcli", "curl", "xfs_growfs"])
     else:
         required.append("resize2fs")
@@ -84,7 +87,10 @@ def main():
         if not shutil.which(tool):
             raise SystemExit("Missing prerequisite: " + tool)
     py = Path("/usr/local/lib/python%d.%d/dist-packages" % sys.version_info[:2])
-    if family == "ubuntu":
+    if family == "centos":
+        import cloudinit
+        py = Path(cloudinit.__file__).resolve().parent.parent
+    if family in ("ubuntu", "centos"):
         if str(py) not in sys.path:
             raise SystemExit("Missing local Python module path")
         from cloudinit.sources.DataSourceCloudStack import DataSourceCloudStack
