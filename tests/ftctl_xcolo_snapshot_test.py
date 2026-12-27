@@ -110,6 +110,7 @@ class SnapshotTest(unittest.TestCase):
             self.assertEqual(existing.read_bytes(), b"existing")
             existing.unlink()
 
+            request["allocation_policy"] = "falloc"
             mismatch = True
 
             def tool(program, operation, *args, timeout=20):
@@ -118,6 +119,8 @@ class SnapshotTest(unittest.TestCase):
                 if program == "virsh":
                     return storage
                 if operation == "convert":
+                    self.assertIn("preallocation=falloc", args)
+                    self.assertEqual(args[args.index("-S") + 1], "0")
                     Path(args[-1]).write_bytes(Path(args[-2]).read_bytes())
                 return ""
             snapshot.command.side_effect = tool
@@ -129,6 +132,10 @@ class SnapshotTest(unittest.TestCase):
             first = snapshot.restore(self.outputs, request)
             self.assertEqual(first, snapshot.restore(self.outputs, request))
             self.assertEqual(existing.read_bytes(), (archive / "sda.qcow2").read_bytes())
+            self.assertTrue(first["content_verified"])
+            self.assertEqual(first["allocation_policy"], "falloc")
+            with self.assertRaisesRegex(ReleaseError, "already targets"):
+                snapshot.restore(self.outputs, dict(request, allocation_policy="off"))
             self.assertEqual(first["state"], "completed")
             mismatch = True
             with self.assertRaisesRegex(ReleaseError, "do not import"):
