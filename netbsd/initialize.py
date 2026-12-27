@@ -69,8 +69,10 @@ def provision():
         raise ValueError('Invalid cloud-config')
     for entry in config.get('chpasswd',{}).get('users',[]):
         password = entry['password']
-        if entry['name']=='netbsd' and entry['type']=='hash' and re.fullmatch(r'\$2b\$[01][0-9]\$[./A-Za-z0-9]{53}',password):
-            run('/usr/sbin/usermod','-p',password,'netbsd')
+        if entry['name']=='netbsd' and entry['type']=='hash' and re.fullmatch(r'\$2[ab]\$(?:0[4-9]|1[0-5])\$[./A-Za-z0-9]{53}',password):
+            # NetBSD libcrypt rejects the 2b prefix. Both variants
+            # use the same bcrypt calculation for passwords up to 72 bytes.
+            run('/usr/sbin/usermod','-p','$2a$'+password[4:],'netbsd')
         else:
             raise ValueError('Expected netbsd bcrypt password')
     keys.extend(config.get('ssh_authorized_keys',[]))

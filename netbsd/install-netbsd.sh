@@ -28,14 +28,19 @@ test -s /var/run/ablestack-boot-id || /usr/pkg/bin/python3.13 -I -B /usr/local/l
 /etc/rc.d/qemu_guest_agent restart
 if [ "${1:-}" = --golden-image ];then
  id netbsd >/dev/null 2>&1 || useradd -m -G wheel -s /bin/sh netbsd
- usermod -p '*' root
- usermod -p '*' netbsd
+ usermod -p '*************' root
+ usermod -p '*************' netbsd
  for setting in ec2_init=NO inetd=NO postfix=NO sshd=YES dhcpcd=YES;do enable "$setting";done
- sed -i '' '1i\
-PasswordAuthentication no\
-KbdInteractiveAuthentication no\
-PermitRootLogin no
-' /etc/ssh/sshd_config
+ if ! grep -qx '# ABLESTACK golden image' /etc/ssh/sshd_config; then
+  tmp=$(mktemp /etc/ssh/ablestack.XXXXXX)
+  trap 'rm -f "$tmp"' EXIT
+  printf '%s\n' '# ABLESTACK golden image' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'PermitRootLogin no' >"$tmp"
+  cat /etc/ssh/sshd_config >>"$tmp"
+  /usr/sbin/sshd -t -f "$tmp"
+  chmod 644 "$tmp"
+  mv -f "$tmp" /etc/ssh/sshd_config
+  trap - EXIT
+ fi
  /usr/sbin/sshd -t
  touch /etc/ablestack-firstboot
 fi

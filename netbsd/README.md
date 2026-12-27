@@ -6,3 +6,5 @@ NetBSD 11.1과 10.2 amd64 전용 통합 매체입니다. COM1을 콘솔, COM2를
 ## 관리 대상 등록
 
 root 소유이며 그룹과 다른 사용자에게 쓰기 권한이 없는 /usr/local/etc/ablestack-worker.json을 만듭니다. user에는 전용 비특권 계정을, argv에는 절대 경로로 지정한 포그라운드 프로그램과 인자 목록을 입력합니다. 실행 파일과 상위 디렉터리는 root 소유여야 하며 심볼릭 링크를 사용할 수 없습니다. 서비스 계정과 실행 프로그램의 권한을 확인한 후 echo ablestack_worker=YES >>/etc/rc.conf 및 /etc/rc.d/ablestack_worker start를 실행합니다. 종료한 서비스를 다시 시작하려면 게스트에서 /etc/rc.d/ablestack_worker start를 실행합니다.
+
+콘솔 암호는 72바이트 이하로 정하고 bcrypt 2a 또는 2b 해시(비용 04~15)를 사용합니다. NetBSD의 crypt 형식에 맞게 2a로 저장합니다.
