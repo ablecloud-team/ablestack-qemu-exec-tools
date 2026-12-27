@@ -63,6 +63,7 @@ class LiveMirrorTest(unittest.TestCase):
         mirrors.finish()
         writes = [(name, args) for name, args in qmp.calls if not name.startswith('query')]
         self.assertTrue(all(args['copy-mode'] == 'background' and not args['auto-dismiss'] for _, args in writes[:2]))
+        self.assertTrue(all(args["sync"] == "full" and not args.get("target-is-zero") for _, args in writes[:2]))
         self.assertEqual(writes[2:4], [('block-job-cancel', {'device': disk, 'force': False}) for disk in ('a', 'b')])
         self.assertEqual(writes[4:], [('job-dismiss', {'id': disk}) for disk in ('a', 'b')])
 

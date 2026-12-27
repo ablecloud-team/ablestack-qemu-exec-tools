@@ -89,9 +89,73 @@ def verify(path, filename, vm):
             "krbd adapter no longer holds the expected disk")
 
 
-def serve(vm, generation, path):
+def reuse_identity(path):
+    """Stable Ceph identity, independent of the kernel mapping number."""
+    disk = mapping(path)
+    device = SYS / Path(disk["device"]).name
+    size = int((device / "size").read_text()) * 512
+    require(size > 0 and (device / "ro").read_text().strip() == "0", "invalid RBD geometry")
+    return dict(path=disk["path"], fsid=disk["cluster_fsid"], image=disk["image_id"], size=size)
+
+
+def require_idle(path):
+    disk = mapping(path)
+    device = SYS / Path(disk["device"]).name
+    require(not endpoint(path).parent.exists() and not list((device / "holders").iterdir()),
+            "replica adapter or holder still active")
+    # The sole registered RBD watcher must be this kernel client. A device
+    # can remain mapped after QEMU exits, but no process may be using it.
+    client = (device / "device/client_id").read_text().strip()
+    address = (device / "device/client_addr").read_text().strip()
+    watchers = json.loads(subprocess.check_output(
+        ["rbd", "status", disk["pool"] + "/" + disk["name"], "--format", "json"],
+        timeout=8))["watchers"]
+    require(len(watchers) == 1 and "client" + str(watchers[0]["client"]) == client
+            and watchers[0]["address"] == address, "ambiguous RBD watcher")
+    result = subprocess.run(["fuser", disk["device"]], capture_output=True, timeout=5)
+    require(result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip(),
+            "cannot confirm idle replica")
+    fd = os.open(disk["device"], os.O_RDONLY | os.O_EXCL)
+    os.close(fd)
+
+
+def cutback_disks(vm, generation, records, role):
+    require(generation.startswith("protect-" + vm + "-"), "invalid origin generation")
+    result = {}
+    paths = set()
+    for row in records.splitlines():
+        target, src, fmt, dst, other, size = row.split("|")
+        require(re.fullmatch(r"sd[a-z]+", target) and target not in result
+                and fmt == other == "raw", "unsupported or duplicate target")
+        src, dst = normalize(src), normalize(dst)
+        endpoint(src)
+        endpoint(dst)
+        require(src != dst and not paths.intersection((src, dst)), "aliased cutback disks")
+        paths.update((src, dst))
+        path = dst if role in ("promoted", "idle") else src
+        if role in ("promoted", "receiver"):
+            sock = endpoint(path)
+            owner, _ = read_owner(sock)
+            require(owner["generation"] == generation, "cutback owner generation changed")
+            verify(path, "nbd+unix:///krbd?socket=" + str(sock), vm)
+        elif role == "idle":
+            require_idle(path)
+        result[target] = reuse_identity(path)
+        require(result[target]["size"] == int(size), "cutback disk size changed")
+    require(result, "empty cutback disk set")
+    return result
+
+
+def verify_reuse_target(path, expected):
+    require_idle(path)
+    require(reuse_identity(path) == expected, "cutback replica changed before attachment")
+
+
+def serve(vm, generation, path, expected=None):
     sock = endpoint(path)
     device = mapping(path)
+    if expected is not None:
+        require(reuse_identity(path) == expected, "stale reuse mapping")
     require(os.access(NBD, os.X_OK), "qemu-nbd unavailable")
     os.umask(0o077)
     listener = socket.socket(socket.AF_UNIX)
@@ -123,15 +187,18 @@ def serve(vm, generation, path):
     os.execv(NBD, [NBD, "--shared=1", "--export-name=krbd", "--cache=none", "--format=raw", path])
 
 
-def start(vm, generation, path):
+def start(vm, generation, path, proof=None):
     sock = endpoint(path)
     unit = sock.parent.name
     expected = mapping(path)
+    if proof is not None:
+        verify_reuse_target(path, proof)
     # Never replace an existing writer or remove someone else's socket.
     if not sock.parent.exists():
         subprocess.run(["systemd-run", "--quiet", "--collect", "--unit=" + unit,
                         "--property=RuntimeDirectory=" + unit, "--property=RuntimeDirectoryMode=0711",
-                        sys.executable, str(Path(__file__).resolve()), "serve", vm, generation, path],
+                        sys.executable, str(Path(__file__).resolve()), "serve", vm, generation, path,
+                        *([] if proof is None else ["--proof", json.dumps(proof)])],
                        check=True, timeout=15)
     for _ in range(60):
         if (sock.parent / "owner.json").exists():
@@ -148,16 +215,20 @@ def start(vm, generation, path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["start", "serve", "path", "verify-promoted"])
+    parser.add_argument("action", choices=["start", "serve", "path", "verify-promoted",
+                                              "local", "promoted", "idle", "receiver"])
     parser.add_argument("vm")
     parser.add_argument("generation")
     parser.add_argument("path")
+    parser.add_argument("--proof", type=json.loads)
     args = parser.parse_args()
     args.path = normalize(args.path)
     try:
         require(re.fullmatch(r"[\w.-]+", args.vm) and
                 re.fullmatch(r"[\w.-]+", args.generation), "invalid adapter owner")
-        if args.action == "path":
+        if args.action in ("local", "promoted", "idle", "receiver"):
+            print(json.dumps(cutback_disks(args.vm, args.generation, args.path, args.action), sort_keys=True))
+        elif args.action == "path":
             print(endpoint(args.path))
         elif args.action == "verify-promoted":
             sock = endpoint(args.path)
@@ -166,8 +237,8 @@ if __name__ == "__main__":
             verify(args.path, "nbd+unix:///krbd?socket=" + str(sock), args.vm)
             print(sock)
         elif args.action == "start":
-            start(args.vm, args.generation, args.path)
+            start(args.vm, args.generation, args.path, args.proof)
         else:
-            serve(args.vm, args.generation, args.path)
+            serve(args.vm, args.generation, args.path, args.proof)
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
         sys.exit("krbd adapter: " + str(exc))

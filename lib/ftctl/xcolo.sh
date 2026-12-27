@@ -8843,6 +8843,11 @@ ftctl_xcolo_krbd_adapters() {
       else
         ftctl_blockcopy_remote_target_host_user host user || return 1
         printf -v cmd 'python3 %q start %q %q %q' "$helper" "$vm" "$generation" "$path"
+        if [[ "$live" == yes && -n "${verified_reuse:-}" ]]; then
+          local proof
+          proof="$(jq -ec --arg t "$target" '.replica[$t]' <<< "$verified_reuse")" || return 1
+          printf -v cmd '%s --proof %q' "$cmd" "$proof"
+        fi
         ftctl_blockcopy_remote_exec "$host" "$user" out err rc "$cmd" || return 1
         [[ "$rc" == 0 ]] || return 1
         socket="$out"
@@ -11575,6 +11580,7 @@ ftctl_xcolo_execute_handshake_with_disk_plan() {
   ftctl_xcolo_pair_capabilities "${vm}" "${secondary_vm}" transfer || return 1
   if [[ "${live}" == yes ]]; then
     ftctl_state_set "${vm}" "conversion_stage=live_disk_mirroring"
+    ftctl_log_event colo live_seed.mirror_start start "$vm" "" "sync=full"
     ftctl_xcolo_live_primary_graph "${vm}" migrate "${disk_plan}" || return 1
     ftctl_log_event colo live_seed.mirror_attached ok "${vm}" "" "phase=pre_switchover"
   else
@@ -14674,6 +14680,44 @@ ftctl_xcolo_start_live_reprotection_peer() {
   return 1
 }
 
+# Compare the entire disk set, not just the destination path. The two
+# snapshots of identity are passed only down this synchronous call chain.
+ftctl_xcolo_cutback_rbd_proof() {
+  local vm="$1" generation="$2" records="$3" phase="$4"
+  local helper="$FTCTL_LIB_BASE/ftctl/xcolo_krbd.py" host user cmd out="" err="" rc=0
+  local source_role=local peer_role=promoted original
+  if [[ "$phase" == after ]]; then source_role=receiver; peer_role=idle; fi
+  original="$(python3 "$helper" "$source_role" "$vm" "$generation" "$records")" || return 1
+  ftctl_blockcopy_remote_target_host_user host user || return 1
+  printf -v cmd 'python3 %q %q %q %q %q' "$helper" "$peer_role" "$vm" "$generation" "$records"
+  ftctl_blockcopy_remote_exec "$host" "$user" out err rc "$cmd" || return 1
+  [[ "$rc" == 0 ]] || return 1
+  jq -ecSn --argjson src "$original" --argjson dst "$out" '
+    select(($src | type) == "object" and ($dst | type) == "object" and
+      ($src | length) > 0 and ($src|keys) == ($dst|keys)) |
+    [$src[], $dst[]] as $all |
+    select(($all | map(.fsid) | unique | length) == 1 and
+           ($all | map(.image) | unique | length) == ($all | length)) |
+    {original:$src, replica:$dst}'
+}
+
+ftctl_xcolo_validate_cutback_reuse() {
+  local vm="$1" secondary="$2" plan="$3" current="" running="" err="" rc=0
+  [[ "${FTCTL_REQUIRE_RELEASED_GRAPH:-0}" == 1 &&
+     "$vm" == "$reuse_vm" && "$secondary" == "$reuse_peer" && "$plan" == "$reuse_plan" &&
+     "$(ftctl_state_get "$vm" xcolo_overlay_generation)" == "$reuse_to" &&
+     "$(ftctl_state_get "$vm" xcolo_failback_from_generation)" == "$reuse_from" &&
+     "$reuse_from" != "$reuse_to" && "$reuse_to" == "protect-$vm-"* &&
+     "$(ftctl_state_get "$vm" xcolo_failback_stage)" == reprotect &&
+     "$(ftctl_state_get "$vm" active_side)" == primary &&
+     "$(ftctl_state_get "$vm" xcolo_live_primary_attached)" == yes &&
+     "$(ftctl_xcolo_rbd_commandline_backend)" == krbd ]] || return 1
+  ftctl_virsh 8 running err rc -- -c "$FTCTL_PROFILE_SECONDARY_URI" list --name || return 1
+  [[ "$rc" == 0 ]] && ! grep -Fxq "$secondary" <<< "$running" || return 1
+  current="$(ftctl_xcolo_cutback_rbd_proof "$vm" "$reuse_from" "$reuse_records" after)" || return 1
+  [[ -n "$current" && "$current" == "$reuse_proof" ]]
+}
+
 ftctl_xcolo_execute_block_cold_conversion() {
   local vm="${1-}"
   local primary_generated_xml standby_generated_xml primary_source secondary_dest
@@ -14748,6 +14792,16 @@ ftctl_xcolo_execute_block_cold_conversion() {
     return 1
   }
 
+  local verified_reuse="" reuse_size
+  if [[ -n "${reuse_proof:-}" ]]; then
+    if [[ "$live" != yes ]] || ! ftctl_xcolo_validate_cutback_reuse "$vm" "$secondary_vm" "$disk_plan"; then
+      ftctl_log_event failback reprotect.reuse fail "$vm" "" "reason=authority_or_disk_changed"
+      ftctl_state_set "$vm" last_error=xcolo_reuse_unconfirmed
+      return 1
+    fi
+    verified_reuse="$reuse_proof"
+    ftctl_log_event failback reprotect.reuse ok "$vm" "" "from=$reuse_from generation=$reuse_to sync=full"
+  fi
   ftctl_state_set "${vm}" "conversion_stage=baseline_seeding"
   IFS=';' read -r -a disk_entries <<< "${disk_plan}"
   for entry in "${disk_entries[@]}"; do
@@ -14766,6 +14820,20 @@ ftctl_xcolo_execute_block_cold_conversion() {
     else
       primary_size="$(ftctl_xcolo_disk_virtual_size_bytes "${primary_source}" 2>/dev/null || true)"
     fi
+    if [[ -n "$verified_reuse" ]]; then
+      reuse_size="$(jq -er --arg t "$target" '.replica[$t].size' <<< "$verified_reuse")" || return 1
+      [[ "$reuse_size" == "$primary_size" && "$primary_format" == raw && "$primary_dtype" == block ]] || return 1
+      suffix="$(ftctl_xcolo_disk_suffix "$target")"
+      ftctl_state_set "$vm" "xcolo_disk_${suffix}_baseline_seeded=false" \
+        "xcolo_disk_${suffix}_secondary_baseline_format=raw" \
+        "xcolo_disk_${suffix}_secondary_baseline_graph_format=raw" \
+        "xcolo_disk_${suffix}_secondary_baseline_virtual_size=$primary_size" \
+        "xcolo_disk_${suffix}_secondary_baseline_actual_size=unknown" \
+        "xcolo_disk_${suffix}_secondary_baseline_target_format=raw" || return 1
+      ftctl_log_event colo block_conversion.baseline_seed.copy skip "$vm" "" \
+        "target=$target reason=verified_cutback_krbd sync=full virtual=$primary_size"
+      continue
+    fi
     ftctl_xcolo_seed_secondary_baseline_disk "${vm}" "${target}" "${primary_source}" "${primary_format}" "${secondary_dest}" "${primary_size}" || {
       ftctl_log_event "colo" "block_conversion.baseline_seed" "fail" "${vm}" "" \
         "target=${target} source=${primary_source} secondary_dest=${secondary_dest}"
@@ -14782,9 +14850,13 @@ ftctl_xcolo_execute_block_cold_conversion() {
       return 1
     }
   done
-  ftctl_state_set "${vm}" "conversion_stage=baseline_seeded"
-  ftctl_log_event "colo" "block_conversion.baseline_seed" "ok" "${vm}" "" \
-    "disk_count=${#disk_entries[@]}"
+  if [[ -n "$verified_reuse" ]]; then
+    ftctl_state_set "$vm" "conversion_stage=replica_reuse_pending_mirror" || return 1
+  else
+    ftctl_state_set "${vm}" "conversion_stage=baseline_seeded"
+    ftctl_log_event "colo" "block_conversion.baseline_seed" "ok" "${vm}" "" \
+      "disk_count=${#disk_entries[@]}"
+  fi
 
   ftctl_state_set "${vm}" "conversion_stage=secondary_runtime_rbd_preparing"
   ftctl_xcolo_prepare_secondary_runtime_rbd "${vm}" "${standby_generated_xml}" "${disk_plan}" || {
@@ -16686,6 +16758,7 @@ ftctl_xcolo_complete_cutback_reprotection() {
 ftctl_xcolo_reprotect_after_cutback() {
   local vm="${1}" secondary="${2}" policy released=
   local previous generation retry="operator"
+  local reuse_vm="$vm" reuse_peer="$secondary" reuse_from="" reuse_to="" reuse_records="" reuse_plan="" reuse_proof=""
   policy="$(ftctl_state_get "${vm}" xcolo_failback_policy 2>/dev/null || true)"
   policy="${policy:-block-ft-cold-cutback}"
   previous="$(ftctl_state_get "${vm}" xcolo_overlay_generation 2>/dev/null || true)"
@@ -16715,6 +16788,12 @@ ftctl_xcolo_reprotect_after_cutback() {
       "previous=${previous} generation=${generation}"
     if [[ "${policy}" == "block-ft-live-cutback" ]]; then
       local FTCTL_REQUIRE_RELEASED_GRAPH=1
+      # Only a just-completed transfer supplies these arguments. Resumed jobs
+      # and other entry points always retain the original seeding path.
+      if [[ -n "${6:-}" && "$previous" == "${3:-}" ]]; then
+        reuse_from="$previous"; reuse_to="$generation"
+        reuse_plan="$4"; reuse_records="$5"; reuse_proof="$6"
+      fi
       if ftctl_xcolo_plan_protect "${vm}"; then
         released=yes
       fi
@@ -17168,6 +17247,16 @@ ftctl_xcolo_failback_live() (
       python3 "$lib/xcolo_krbd.py" start "$vm" "$generation" "$original" >/dev/null || return 1
     done <<< "$verified"
   fi
+  local cutback_proof=""
+  if [[ "$(ftctl_xcolo_rbd_commandline_backend)" == krbd &&
+        "$(ftctl_state_get "$vm" xcolo_cold_generation || true)" != "$generation" &&
+        "$disk_plan" == *"/dev/rbd/"* && "$disk_plan" != *"|file|"* ]] &&
+     grep -q '/run/ftctl-krbd-' "$template"; then
+    cutback_proof="$(ftctl_xcolo_cutback_rbd_proof "$vm" "$generation" "$verified" before)" || {
+      cutback_proof=""
+      ftctl_log_event failback reprotect.reuse skip "$vm" "" "reason=no_matching_proof fallback=baseline"
+    }
+  fi
   workdir="$(mktemp -d /var/tmp/ablestack-ftctl-live-cutback.XXXXXXXX)" || return 1
   clean_live_cutback() {
     rm -f -- "${workdir}/plan" "${workdir}/incoming.xml"
@@ -17221,7 +17310,7 @@ ftctl_xcolo_failback_live() (
     ftctl_state_set "$vm" xcolo_manual_generation=
   fi
   ftctl_log_event failback xcolo.live_cutback ok "${vm}" "" "generation=${generation}"
-  ftctl_xcolo_reprotect_after_cutback "${vm}" "${secondary}"
+  ftctl_xcolo_reprotect_after_cutback "$vm" "$secondary" "$generation" "$disk_plan" "$verified" "$cutback_proof"
 )
 
 ftctl_xcolo_failback() {
