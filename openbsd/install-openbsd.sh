@@ -10,7 +10,7 @@ while read -r hash file;do
 done < SHA256SUMS
 export PKG_PATH="$PWD/$v/"
 pkg_add qemu-ga py3-psutil py3-yaml
-install -d -m 755 /usr/local/libexec/ablestack/process
+install -d -m 755 /usr/local/libexec/ablestack/process /usr/local/etc
 install -m 444 process_*_openbsd.py /usr/local/libexec/ablestack/process/
 install -m 555 ablestack_clock /usr/local/libexec/ablestack-clock
 install -m 555 ablestack_worker ablestack_init /etc/rc.d/
