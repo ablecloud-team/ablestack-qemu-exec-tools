@@ -35,8 +35,12 @@ def seed():
             finally:
                 run('/sbin/umount',root)
     for _ in range(30):
-        lease = run('/sbin/dhcpleasectl','-l','vio0')
-        match = re.search(r'(?:server identifier|DHCP Server|server)[: ]+([0-9.]+)',lease,re.I)
+        try:
+            lease = run('/usr/sbin/dhcpleasectl','-l','vio0')
+        except subprocess.CalledProcessError:
+            time.sleep(1)
+            continue
+        match = re.search(r'(?:dhcp server|server identifier)[: ]+([0-9.]+)',lease,re.I)
         if match:
             address = str(ipaddress.IPv4Address(match[1]))
             def get(name, optional=False):
