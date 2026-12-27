@@ -1,0 +1,15 @@
+#!/bin/sh
+# PROVIDE: ablestack_worker
+# REQUIRE: ablestack_init
+. /etc/rc.subr
+name=ablestack_worker
+rcvar=$name
+command=/usr/pkg/bin/python3.13
+pidfile=/var/run/ablestack-worker.pid
+start_cmd=worker_start
+worker_start() {
+ "$command" -I -B /usr/local/libexec/ablestack/process/process_action_netbsd.py --supervise &
+ echo $! >"$pidfile"
+}
+load_rc_config "$name"
+run_rc_command "$1"

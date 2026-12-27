@@ -125,14 +125,14 @@ def run(request,transport,reservation=None):
         guest=dict(request,budgetMs=max(1,int((deadline-time.monotonic())*1000)-300))
         encoded=base64.b64encode(transport.dumps(guest).encode()).decode()
         family=osinfo.get('id');version=osinfo.get('version-id');arch=osinfo.get('machine')
-        bsd=((family=='freebsd' and version in ('14.5','15.2')) or (family=='openbsd' and version in ('7.9','8.0'))) and request['schemaVersion']=='1.0'
+        bsd=((family=='freebsd' and version in ('14.5','15.2')) or (family=='openbsd' and version in ('7.9','8.0')) or (family=='netbsd' and version in ('10.2','11.1'))) and request['schemaVersion']=='1.0'
         linux=linux_read_profile(osinfo) is not None
         windows=supported_windows(osinfo)
         if arch not in ('x86_64','x86-64','amd64') or not (linux or windows or bsd):return failure(request,'TOOLS_REQUIRED','OS unsupported')
         if bsd:
             bundles=approved(family+'-action')
             script="import hashlib,sys,runpy;p='/usr/local/libexec/ablestack/process/process_action_"+family+".py';h=hashlib.sha256(open(p,'rb').read()).hexdigest();(h,) in "+repr(bundles)+" or sys.exit(3);sys.argv=[p,'--request-base64','"+encoded+"'];runpy.run_path(p,run_name='__main__')"
-            command=['/usr/local/bin/python3' if family=='openbsd' else '/usr/local/bin/python3.12','-I','-B','-c',script]
+            command=['/usr/pkg/bin/python3.13' if family=='netbsd' else '/usr/local/bin/python3' if family=='openbsd' else '/usr/local/bin/python3.12','-I','-B','-c',script]
         elif linux:
             bundles=approved('linux-profile' if request['schemaVersion']=='1.1' else 'linux-action')
             extra=";z=hashlib.sha256(open(p+'process_profile_linux.py','rb').read()).hexdigest()" if request['schemaVersion']=='1.1' else ''

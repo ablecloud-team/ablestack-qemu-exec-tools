@@ -1,0 +1,14 @@
+#!/bin/sh
+# PROVIDE: ablestack_init
+# REQUIRE: NETWORKING mountcritlocal
+# BEFORE: sshd qemu_guest_agent
+. /etc/rc.subr
+name=ablestack_init
+rcvar=$name
+start_cmd=ablestack_start
+stop_cmd=:
+ablestack_start() {
+ /usr/pkg/bin/python3.13 -I -B /usr/local/libexec/ablestack/initialize.py
+}
+load_rc_config "$name"
+run_rc_command "$1"
