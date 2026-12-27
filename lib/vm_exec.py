@@ -150,7 +150,9 @@ def bsd_socket(vm):
     import re
     if not re.fullmatch(r'i-[0-9]+-[0-9]+-VM', vm):
         return None
-    path = '/var/lib/libvirt/qemu/' + vm + '.omnios-qga'
+    path = '/var/lib/libvirt/qemu/' + vm + '.solaris-qga'
+    if not os.path.exists(path):
+        path = '/var/lib/libvirt/qemu/' + vm + '.omnios-qga'
     if not os.path.exists(path):
         path = '/var/lib/libvirt/qemu/' + vm + '.netbsd-qga'
     if not os.path.exists(path):
@@ -203,7 +205,7 @@ def serial_rpc(path, request, deadline, limit):
                 # Bound bursts into the guest UART's input queues.
                 # NetBSD com(4) can drop part of a 1 KiB burst before
                 # userland drains it. Keep each write below its input limit.
-                netbsd = path.endswith(('.netbsd-qga', '.omnios-qga'))
+                netbsd = path.endswith(('.netbsd-qga', '.omnios-qga', '.solaris-qga'))
                 burst = 256 if netbsd else 1024
                 for pos in range(0, len(data), burst):
                     if pos:

@@ -1,0 +1,22 @@
+# ABLESTACK Tools for Oracle Solaris
+
+This single OS-family ISO targets Solaris 11.4.90.212.0 CBE amd64, global zone.
+It contains no Oracle binaries. Use Q35, Mold SMBIOS, Modern VirtIO networking
+and a dedicated COM2 connected only to the trusted hypervisor. Treat access
+to that socket as guest root access. Do not expose it over the network.
+After verifying the release digest mount the ISO read-only
+with Rock Ridge and run /bin/sh ./install-solaris.sh as root.
+Check svcs -p application/ablestack-agent. The native SMF service implements
+the Mold subset of the QGA protocol, not the upstream qemu-ga binary.
+File operations are confined to /var/run/ablestack-transfer.
+Host clock correction also requires Mold KVM support.
+The worker remains disabled unless a root-owned /usr/local/etc/ablestack-worker.json
+is provisioned and application/ablestack-worker is enabled.
+
+Image preparation: provision the solaris account with an empty .ssh directory.
+Only on a private image intended for a trusted metadata network create
+/var/db/ablestack-firstboot immediately before powering off. The next boot
+consumes OpenStack ConfigDrive or Mold DHCP metadata and applies the SSH keys.
+Only shell user-data with #!/bin/sh or #!/usr/bin/bash is supported. It runs
+as root once. Do not enable provisioning on an untrusted network.
+The init service also expands a single healthy whole-disk rpool on boot.

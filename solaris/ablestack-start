@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+umask 077
+cd /usr/local/libexec/ablestack
+exec /usr/bin/python3 -I -B ./ablestack-agent.py

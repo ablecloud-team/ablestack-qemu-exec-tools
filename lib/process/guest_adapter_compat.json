@@ -464,6 +464,20 @@
       "sha256": {
         "process_action_omnios.py": "f8d3acc1baeb2a348e500555a68aaba952dc40028b5e4a4a8b1f6bffdf4e57bf"
       }
+    },
+    {
+      "id": "solaris-11-4-90-v1-read",
+      "profile": "solaris-read",
+      "sha256": {
+        "process_list_solaris.py": "788b57501c1a948282cd43a9c9402d759a4245fca9b6a0e268d5e272b2167ad3"
+      }
+    },
+    {
+      "id": "solaris-11-4-90-v1-action",
+      "profile": "solaris-action",
+      "sha256": {
+        "process_action_solaris.py": "00610c774cb7271646d28e069dfbc5bd56fb42062e6e87b9387d1a5412f6917e"
+      }
     }
   ]
 }
