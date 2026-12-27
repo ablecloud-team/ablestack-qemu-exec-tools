@@ -22,6 +22,20 @@
 
 ---
 
+## [0.11.1] - 2026-12-27 Europa FT 업데이트
+
+### Added
+
+- Europa FT 1차 릴리즈로 라이브 페일백 직후 검증된 보조 RAW krbd 디스크를 재사용한다. 중복 초기 복사를 생략하고 전체 온라인 미러링, 최종 flush 및 COLO 역할 검사를 유지한다. [#234](https://github.com/ablecloud-team/ablestack-qemu-exec-tools/pull/234)
+- GFS2 초기 보호 및 재보호 중 NBD 등록 응답이 유실되면 실제 export 목록을 확인하고 미등록이 확인된 때만 한 번 재시도한다. [#233](https://github.com/ablecloud-team/ablestack-qemu-exec-tools/pull/233)
+
+### Changed
+
+- krbd 기본 경로, 전환 시 역할 재확인, 페일백 VLAN 복원, GFS2 스냅샷 복구 내용 검증을 포함한다. [#226](https://github.com/ablecloud-team/ablestack-qemu-exec-tools/pull/226)
+- 기존 설정 파일에 명시된 librbd는 자동으로 전환하지 않는다. 후보 호스트에 동일한 FTCTL을 먼저 설치하고 [Mold #2354](https://github.com/ablecloud-team/ablestack-cloud/pull/2354)의 복구 계약 지원 여부를 확인한다. [운영 안내](docs/ftctl/2350-krbd-xcolo.md)
+
+---
+
 ## [0.3.0] - 2025-09-25
 
 ### Added
