@@ -90,13 +90,23 @@ def apply(meta, data):
     if valid:
         import pwd
         user = pwd.getpwnam('solaris')
-        ssh = Path(user.pw_dir) / '.ssh'
+        home = Path(user.pw_dir)
+        if not home.is_dir() or home.stat().st_uid != user.pw_uid:
+            raise ValueError('solaris home not mounted')
+        ssh = home / '.ssh'
         ssh.mkdir(mode=0o700, exist_ok=True)
         if ssh.is_symlink():
             raise ValueError('unsafe ssh directory')
         auth = ssh / 'authorized_keys'
-        with auth.open('x') as stream:
-            stream.write('\n'.join(valid)+'\n')
+        content = '\n'.join(valid)+'\n'
+        if auth.is_symlink():
+            raise ValueError('unsafe key file')
+        if auth.exists():
+            if auth.read_text() != content:
+                raise ValueError('existing SSH keys')
+        else:
+            with auth.open('x') as stream:
+                stream.write(content)
         os.chown(auth, user.pw_uid, user.pw_gid)
         os.chown(ssh, user.pw_uid, user.pw_gid)
     ARM.rename(ARM.with_suffix('.started'))
@@ -109,6 +119,11 @@ if __name__ == '__main__':
     os.umask(0o077)
     grow()
     if ARM.is_file():
+        # A captured DHCP lease must not leak into a clone on a different VLAN.
+        # A freshly sealed image has a persistent net0 but no DHCP object yet.
+        if 'net0/v4' not in command('/usr/sbin/ipadm', 'show-addr', '-p', '-o', 'addrobj').splitlines():
+            sp.run(['/usr/sbin/ipadm', 'create-addr', '-T', 'dhcp', '-w', '0', 'net0/v4'],
+                   timeout=15, check=False)
         for attempt in range(40):
             try:
                 seed = config_drive() or dhcp_seed()

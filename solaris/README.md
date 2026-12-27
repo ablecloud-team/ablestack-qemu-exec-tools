@@ -20,3 +20,8 @@ consumes OpenStack ConfigDrive or Mold DHCP metadata and applies the SSH keys.
 Only shell user-data with #!/bin/sh or #!/usr/bin/bash is supported. It runs
 as root once. Do not enable provisioning on an untrusted network.
 The init service also expands a single healthy whole-disk rpool on boot.
+
+Before capture, release the provisioning lease with ipadm delete-addr -r net0/v4.
+Keep the net0 interface itself. The first boot starts a new DHCP request.
+For a static-only ConfigDrive network, remove net0/v4 before configuring
+the address in user-data. The first-boot service waits for local ZFS mounts.
