@@ -166,7 +166,7 @@ class Worker:
     def dispatch(self, request):
         identity = dict(pid=self.pid, startTicks=self.ticks, bootId=self.boot)
         if request == {'query': True}:
-            return dict(identity=identity, service=self.service)
+            return dict(identity=identity, service=self.service, supervisor=os.getpid())
         try:
             current = config()[2]
         except (OSError, ValueError, KeyError):

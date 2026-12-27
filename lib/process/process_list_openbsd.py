@@ -57,7 +57,13 @@ def collect(request):
         except (psutil.AccessDenied, OSError, KeyError):
             result['status'] = 'PARTIAL'
             continue
-        if managed and managed['identity'] == dict(pid=pid, bootId=boot, startTicks=start):
+        # OpenBSD shifts process wall-clock start times on settimeofday.
+        # The root supervisor owns one unreaped child. Use its original
+        # identity only while both the child and parent PID still match.
+        if (managed and managed['identity']['pid'] == pid
+                and managed['identity']['bootId'] == boot
+                and managed.get('supervisor') == row['ppid']):
+            row['identity']['startTicks'] = managed['identity']['startTicks']
             row['services'] = [managed['service']]
         size += len(json.dumps(row)) + 1
         if size >= 1048576 or len(result['processes']) >= 10000 or time.monotonic() > end:
