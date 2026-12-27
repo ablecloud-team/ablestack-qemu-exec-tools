@@ -3,12 +3,35 @@
 set -euo pipefail
 root=$1
 cd "$(dirname "$0")"
+cache=$(mktemp -d)
+trap 'rm -rf "$cache"' EXIT
+
+# The rolling FreeBSD mirror may prune a locked package. Only reuse a
+# release member whose bytes match this source tree's package lock.
+released_package() {
+ local member=$1 file=$2
+ if [[ ! -s "$cache/media.iso" ]]; then
+  local url
+  url=$(curl --retry 3 -fsSL https://api.github.com/repos/ablecloud-team/ablestack-qemu-exec-tools/releases/tags/v0.11.1 |
+   python3 -c 'import json,sys,re
+urls = [a["browser_download_url"] for a in json.load(sys.stdin)["assets"]
+        if re.fullmatch(r"ABLESTACK-Tools-freebsd-process-[0-9]+-[a-f0-9]+\.iso",a["name"])]
+url, = urls
+print(url)')
+  curl --retry 3 -fsSL "$url" -o "$cache/media.iso"
+ fi
+ isoinfo -R -i "$cache/media.iso" -x "/$member" >"$file"
+}
+
 for v in 15 14;do
  mkdir -p "$root/$v"
  i=0
  while read -r sha name;do
-  file=$(printf '%s/%s/%02d.pkg' "$root" "$v" "$i")
-  curl --retry 3 -fsSL "https://pkg.freebsd.org/FreeBSD:$v:amd64/latest/$name" -o "$file"
+  member=$(printf '%s/%02d.pkg' "$v" "$i")
+  file="$root/$member"
+  if [[ -s "$cache/media.iso" ]] || ! curl --retry 3 -fsSL "https://pkg.freebsd.org/FreeBSD:$v:amd64/latest/$name" -o "$file";then
+   released_package "$member" "$file"
+  fi
   echo "$sha  $file"|sha256sum -c -
   i=$((i+1))
  done <"$v.lock"

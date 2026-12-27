@@ -422,6 +422,20 @@
       "sha256": {
         "process_action_freebsd.py": "d1f5125466f17c6ff826b1deacad9ecec089fe6b5e62e16d0c01c264ff8c5b3c"
       }
+    },
+    {
+      "id": "openbsd-80-79-v1-action",
+      "profile": "openbsd-action",
+      "sha256": {
+        "process_action_openbsd.py": "f63aada07e47f5f853cb2057c77803b2fdb8b9357cffd51f6180fff8006b897a"
+      }
+    },
+    {
+      "id": "openbsd-80-79-v1-read",
+      "profile": "openbsd-read",
+      "sha256": {
+        "process_list_openbsd.py": "c29e705defc0805c08aaed16ef02fdde80a320c1bf59cf59e8a2f78cac8b4946"
+      }
     }
   ]
 }

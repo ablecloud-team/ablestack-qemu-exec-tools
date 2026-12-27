@@ -1,0 +1,9 @@
+#!/bin/ksh
+daemon="/usr/local/bin/python3"
+daemon_flags="-I -B /usr/local/libexec/ablestack/initialize.py"
+. /etc/rc.d/rc.subr
+rc_reload=NO
+rc_start() {
+ /usr/local/bin/python3 -I -B /usr/local/libexec/ablestack/initialize.py
+}
+rc_cmd "$1"

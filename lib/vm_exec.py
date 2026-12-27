@@ -146,8 +146,110 @@ def bounded_process(argv, deadline, limit, slot_fd):
         proc.stderr.close()
 
 
+def openbsd_socket(vm):
+    import re
+    if not re.fullmatch(r'i-[0-9]+-[0-9]+-VM', vm):
+        return None
+    path = '/var/lib/libvirt/qemu/' + vm + '.openbsd-qga'
+    return path if os.path.exists(path) else None
+
+
+def serial_rpc(path, request, deadline, limit):
+    """Serialize direct COM2 clients and discard residual frames after disconnect."""
+    import secrets
+    import socket
+    import stat
+    info = os.lstat(path)
+    if not stat.S_ISSOCK(info.st_mode):
+        raise ValueError('Expected a serial socket')
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError()
+        return seconds
+    with socket.socket(socket.AF_UNIX) as conn:
+        # Linux filesystem sockets support O_PATH but not flock. Lock the
+        # root-owned per-domain guard separately from VM operation leases.
+        # Share the clock service's RuntimeDirectory. ProtectSystem=strict
+        # intentionally keeps the rest of /run read-only in that namespace.
+        directory = '/run/mold-host-clock'
+        os.makedirs(directory, mode=0o755, exist_ok=True)
+        root = os.lstat(directory)
+        if not stat.S_ISDIR(root.st_mode) or root.st_uid or root.st_mode & 0o022:
+            raise PermissionError('Untrusted clock directory')
+        guard = os.path.join(directory, os.path.basename(path) + '.lock')
+        fd = os.open(guard, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(min(.02, remaining()))
+            conn.settimeout(remaining())
+            conn.connect(path)
+            token = secrets.randbits(52)
+            sync = dict(execute='guest-sync-delimited', arguments=dict(id=token))
+            def exchange(command, prefix=b''):
+                conn.settimeout(remaining())
+                data = prefix + dumps(command).encode() + b'\n'
+                # Bound bursts into the guest UART's input queues.
+                for pos in range(0, len(data), 1024):
+                    if pos:
+                        time.sleep(.045)
+                    conn.settimeout(remaining())
+                    conn.sendall(data[pos:pos+1024])
+                data = bytearray()
+                while len(data) <= limit:
+                    conn.settimeout(remaining())
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        raise EOFError()
+                    data.extend(chunk)
+                    if prefix and prefix not in data:
+                        continue
+                    frame = data.rsplit(prefix, 1)[1] if prefix else data
+                    if b'\n' in frame:
+                        if len(frame) > limit:
+                            raise ValueError('Oversized response')
+                        return strict_json(frame.split(b'\n',1)[0].decode())
+                raise ValueError('Oversized response')
+            if exchange(sync, b'\xff').get('return') != token:
+                raise ValueError('Serial sync mismatch')
+            result = exchange(request)
+            if request.get('execute') == 'guest-get-osinfo':
+                obj = result.get('return', {})
+                version = obj.get('kernel-release')
+                if (not obj.get('id') and obj.get('machine') == 'amd64'
+                        and version in ('7.9','8.0')
+                        and obj.get('kernel-version','').startswith('GENERIC.MP#')):
+                    check = exchange(dict(execute='guest-exec', arguments={
+                        'path':'/usr/bin/uname', 'arg':['-sr'], 'capture-output':True}))
+                    pid = check['return']['pid']
+                    while remaining():
+                        status = exchange(dict(execute='guest-exec-status',arguments=dict(pid=pid)))['return']
+                        if status.get('exited'):
+                            break
+                        time.sleep(.03)
+                    if status.get('exitcode') == 0 and base64.b64decode(status['out-data']) == ('OpenBSD '+version+'\n').encode():
+                        obj.update({'id':'openbsd','version-id':version})
+            return result
+        finally:
+            conn.close()
+            os.close(fd)
+
+
 def rpc(vm, request, deadline, rpc_timeout, slot_fd, max_output):
     rpc_deadline = min(deadline, time.monotonic() + rpc_timeout)
+    path = openbsd_socket(vm)
+    if path:
+        try:
+            result = serial_rpc(path, request, rpc_deadline, 2 * max_output + 65536)
+            if isinstance(result.get("return"), dict):
+                return result["return"]
+        except (ValueError, KeyError, OSError, EOFError) as error:
+            raise ExecError("INVALID_RESPONSE", "Serial QGA unavailable") from error
+        raise ExecError("QGA_ERROR", "Serial QGA rejected request")
     raw = bounded_process(
         ["virsh", "-c", "qemu:///system", "qemu-agent-command", vm,
          "--timeout", str(max(1, math.ceil(rpc_deadline - time.monotonic()))), dumps(request)],
@@ -418,7 +520,7 @@ def process_protocol(args):
         if action == "service.restart":
             if not isinstance(service, dict) or set(service) != {"manager", "name", "configurationHash"}:
                 raise ValueError("restart requires service identity")
-            if service["manager"] not in ("systemd", "scm", "procdesc") or not isinstance(service["name"], str) or not 1 <= len(service["name"]) <= 256:
+            if service["manager"] not in ("systemd", "scm", "procdesc", "child") or not isinstance(service["name"], str) or not 1 <= len(service["name"]) <= 256:
                 raise ValueError("invalid service identity")
             digest = service["configurationHash"]
             if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):

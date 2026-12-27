@@ -11,6 +11,7 @@ TARGETS = {
     "almalinux": ["8.x", "9.x", "10.x"],
     "fedora": ["44", "45"],
     "freebsd": ["14.5", "15.2"],
+    "openbsd": ["7.9", "8.0"],
     "centosstream": ["9", "10"],
     "oraclelinux": ["8.x", "9.x", "10.x"],
     "rocky": ["8.x", "9.x", "10.x"],

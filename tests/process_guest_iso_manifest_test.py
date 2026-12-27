@@ -7,7 +7,7 @@ from scripts.process_guest_iso_manifest import TARGETS, write_manifest
 
 
 class ProcessGuestIsoManifestTest(unittest.TestCase):
-    def test_exactly_nine_isos_and_checksums(self):
+    def test_exactly_ten_isos_and_checksums(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.assertEqual(["8.x", "9.x", "10.x"], TARGETS["almalinux"])
@@ -15,12 +15,13 @@ class ProcessGuestIsoManifestTest(unittest.TestCase):
             self.assertEqual(["9", "10"], TARGETS["centosstream"])
             self.assertEqual(["44", "45"], TARGETS["fedora"])
             self.assertEqual(["14.5", "15.2"], TARGETS["freebsd"])
+            self.assertEqual(["7.9", "8.0"], TARGETS["openbsd"])
             for family in TARGETS:
                 (root / ("ABLESTACK-Tools-%s-test.iso" % family)).write_bytes(family.encode())
             manifest = write_manifest(root, "a" * 40, "123", "test")
-            self.assertEqual(9, len(manifest["artifacts"]))
+            self.assertEqual(10, len(manifest["artifacts"]))
             self.assertEqual(["12", "13"], TARGETS["debian"])
-            self.assertEqual(9, len((root / "SHA256SUMS").read_text().splitlines()))
+            self.assertEqual(10, len((root / "SHA256SUMS").read_text().splitlines()))
             (root / "extra.iso").write_bytes(b"unexpected")
             with self.assertRaisesRegex(ValueError, "Unexpected ISO"):
                 write_manifest(root, "a" * 40, "123", "test")
