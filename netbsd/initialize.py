@@ -21,7 +21,8 @@ def seed():
     with tempfile.TemporaryDirectory() as root:
         for disk in Path('/dev').glob('cd[0-9]a'):
             try:
-                run('/sbin/mount', '-t', 'cd9660', '-o', 'ro,nodev,nosuid,noexec', str(disk), root)
+                subprocess.run(['/sbin/mount', '-t', 'cd9660', '-o', 'ro,nodev,nosuid,noexec', str(disk), root],
+                               stderr=subprocess.DEVNULL, check=True, timeout=12)
             except subprocess.CalledProcessError:
                 continue
             try:

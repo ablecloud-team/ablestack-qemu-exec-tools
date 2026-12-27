@@ -12,4 +12,5 @@ worker_start() {
  echo $! >"$pidfile"
 }
 load_rc_config "$name"
+: ${ablestack_worker:=NO}
 run_rc_command "$1"

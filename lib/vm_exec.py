@@ -199,11 +199,15 @@ def serial_rpc(path, request, deadline, limit):
                 conn.settimeout(remaining())
                 data = prefix + dumps(command).encode() + b'\n'
                 # Bound bursts into the guest UART's input queues.
-                for pos in range(0, len(data), 1024):
+                # NetBSD com(4) can drop part of a 1 KiB burst before
+                # userland drains it. Keep each write below its input limit.
+                netbsd = path.endswith('.netbsd-qga')
+                burst = 256 if netbsd else 1024
+                for pos in range(0, len(data), burst):
                     if pos:
-                        time.sleep(.045)
+                        time.sleep(.025 if netbsd else .045)
                     conn.settimeout(remaining())
-                    conn.sendall(data[pos:pos+1024])
+                    conn.sendall(data[pos:pos+burst])
                 data = bytearray()
                 while len(data) <= limit:
                     conn.settimeout(remaining())
