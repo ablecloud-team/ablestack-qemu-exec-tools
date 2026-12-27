@@ -171,6 +171,7 @@ ftctl_load_libs() {
     standby.sh
     xcolo.sh
     xcolo_release.py
+    xcolo_krbd.py
     xcolo_overlay_gc.sh
     xcolo_overlay_gc.py
     xcolo_live.py

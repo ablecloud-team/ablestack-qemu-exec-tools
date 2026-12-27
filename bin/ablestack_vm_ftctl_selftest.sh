@@ -1559,9 +1559,10 @@ selftest_case_xcolo_runtime_disk_device_replace_is_forbidden() (
   selftest_assert_file_not_contains "${call_log}" '"execute":"device_add"'
 )
 
-selftest_case_xcolo_startup_disk_graph_uses_native_rbd_backend_by_default() (
+selftest_case_xcolo_startup_disk_graph_uses_explicit_native_rbd_backend() (
   selftest_reset_env
-  selftest_info "x-colo startup disk graph defaults RBD commandline to native librbd backend"
+  FTCTL_XCOLO_RBD_COMMANDLINE_BACKEND="librbd"
+  selftest_info "x-colo startup disk graph supports explicit native librbd backend"
 
   local xml_path="${SELFTEST_ROOT}/xcolo-startup-rbd.xml"
   local primary_args="" secondary_args="" source_spec=""
@@ -11838,7 +11839,7 @@ selftest_main() {
   selftest_case_xcolo_filter_qom_hard_gate
   selftest_case_xcolo_primary_filter_qmp_order_matches_qemu_doc
   selftest_case_xcolo_primary_netdev_vhost_guard
-  selftest_case_xcolo_startup_disk_graph_uses_native_rbd_backend_by_default
+  selftest_case_xcolo_startup_disk_graph_uses_explicit_native_rbd_backend
   selftest_case_xcolo_failback_reads_committed_root_and_data
   selftest_case_xcolo_failback_keeps_secondary_on_partial_copy_failure
   selftest_case_xcolo_failback_recovers_target_receipt_after_source_reboot

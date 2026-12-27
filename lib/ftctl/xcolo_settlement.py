@@ -104,9 +104,73 @@ def inspect(store, gen, archive, review):
                 evidence=facts(archive / "resolution.json"))
 
 
+def verify_empty_overlay(image, size):
+    before = facts(image)
+    meta = json.loads(command("qemu-img", "info", "-f", "qcow2", "--output=json", str(image)))
+    require(meta["virtual-size"] == size and not meta.get("backing-filename")
+            and not meta.get("snapshots"), "unexpected overlay metadata")
+    command("qemu-img", "check", "-f", "qcow2", "-q", str(image), timeout=60)
+    extents = json.loads(command("qemu-img", "map", "-f", "qcow2", "--output=json", str(image)))
+    require(len(extents) == 1 and extents[0]["start"] == 0 and extents[0]["length"] == size
+            and extents[0]["depth"] == 0 and extents[0]["zero"] is True
+            and extents[0]["present"] is False and extents[0]["data"] is False,
+            "nonempty or indeterminate overlay")
+    require(before == facts(image), "overlay changed")
+    return before
+
+
+def verify_cold_rollback(store, gen):
+    """An unsuccessful pre-listener boot can leave genuinely empty overlays.
+
+    No force-share, cleanup, graph modification or change of authority here.
+    Any ambiguity keeps the existing settlement blocker.
+    """
+    state = store.runtime_state()
+    required = dict(active_side="primary", fencing_state="clear", protection_state="error",
+                    transport_state="failed", protect_job_state="failed",
+                    last_error="xcolo_primary_create_failed_before_listener",
+                    conversion_stage="rollback_after_primary_create_failed",
+                    xcolo_primary_restore_graph="clean", xcolo_overlay_generation=gen)
+    require(all(state.get(k) == v for k, v in required.items()), "not a verified cold rollback")
+    row = store.read(gen)
+    require(row and row["role"] == "primary" and not row["retired"] and not row["terminal"]
+            and row["standby"] == state["secondary_vm_name"], "wrong rollback generation")
+    primary = Domain("qemu:///system", store.vm)
+    peer = Domain(row["peer_uri"], row["standby"])
+    proc = process_identity(primary)
+    require(proc["uuid"] == row["source_uuid"] and not peer.active(), "ambiguous writer")
+    require(primary.qmp("query-status")["running"] and primary.qmp("query-colo-status")["mode"] == "none",
+            "primary not standalone")
+    for query in ("query-block-jobs", "query-jobs", "query-block-exports"):
+        require(not primary.qmp(query), "busy primary")
+    blocks = [item["inserted"] for item in primary.qmp("query-block") if not item.get("removable")]
+    paths = {d["file"] for d in blocks if not d["ro"] and d["drv"] == "host_device"}
+    plan = state["xcolo_disk_plan"].split(";")
+    require(len(paths) == len(blocks) == len(plan) == len(row["expected"]) > 0, "missing disks")
+    seen = {}
+    for item in plan:
+        target, source, fmt, kind, _ = item.split("|")
+        require(source in paths and (fmt, kind) == ("raw", "block")
+                and re.fullmatch(r"sd[a-z]+", target), "wrong rollback disk")
+        from xcolo_krbd import mapping
+        mapping(source)
+        paths.remove(source)
+        name = "primary-active-" + target + ".qcow2"
+        image = store.root / gen / name
+        require(identity(file_info(image)) == row["members"][name], "changed overlay identity")
+        seen[name] = verify_empty_overlay(image, int(command("blockdev", "--getsize64", source)))
+    require(set(seen) == set(row["expected"]) == set(row["members"]) ==
+            set(store.candidates(gen, "primary")), "unexpected rollback members")
+    require(all(facts(store.root / gen / name) == v for name, v in seen.items())
+            and proc == process_identity(primary) and not peer.active(), "rollback changed during review")
+
+
+
 def main(action, vm, gen, root, xml):
     require(action in ("confirm-recovered", "verify"), "unknown action")
     store = Store(root, xml, STATE, vm)
+    if action == "verify" and store.runtime_state().get("conversion_stage") == "rollback_after_primary_create_failed":
+        return verify_cold_rollback(store, generation_of(vm, gen))
     archive = ARCHIVE / generation_of(vm, gen)
     directory(ARCHIVE)
     directory(archive)

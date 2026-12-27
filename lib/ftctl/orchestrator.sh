@@ -408,6 +408,35 @@ ftctl_orchestrator_is_cloud_failback_awaiting_command() {
   return 1
 }
 
+# Mold reads the latest 100 VM-scoped events. A host-wide libvirt probe
+# has no VM key, and domblklist omits command-line COLO disks.
+ftctl_orchestrator_sample_ft_inventory() {
+  local vm="$1" now last plan reply="" code=1
+  now="$(date +%s)" || return 1
+  last="$(ftctl_state_get "$vm" ft_inventory_sample_epoch || true)"
+  if [[ "$last" =~ ^[1-9][0-9]{0,10}$ ]] && (( now >= last && now - last < 60 )); then
+    return 0
+  fi
+  ftctl_state_set "$vm" "ft_inventory_sample_epoch=$now" || return 1
+  ftctl_local_health 1 "$vm" >/dev/null || true
+  plan="$(ftctl_state_get "$vm" xcolo_disk_plan || true)"
+  [[ -n "$plan" ]] || return 0
+  ftctl_xcolo_qmp "$FTCTL_PROFILE_PRIMARY_URI" "$vm" '{"execute":"query-block"}' reply code || return 1
+  if [[ "$code" != 0 ]] || ! jq -e '.return | type == "array"' <<< "$reply" >/dev/null; then
+    ftctl_log_event inventory inventory.disks warn "$vm" "" "reason=query_block_unavailable"
+  elif jq -e --arg plan "$plan" '
+    ($plan | split(";") | map("ftctl-colo-" + split("|")[0]) | sort) as $expected |
+    [.return[] | select(.removable == false)] as $disks |
+    ($disks | length) > 0 and
+    ($disks | map(.inserted["node-name"]) | sort) == $expected and
+    all($disks[]; .["io-status"] == "ok" and .inserted.ro == false)
+  ' <<< "$reply" >/dev/null; then
+    ftctl_log_event inventory inventory.disks ok "$vm" "" "source=query-block"
+  else
+    ftctl_log_event inventory inventory.disks fail "$vm" "" "reason=unexpected_colo_disk_inventory"
+  fi
+}
+
 ftctl_orchestrator_reconcile_one() {
   local vm="${1-}"
   local admin mode transport refresh_rc peer_host_id peer_mgmt_ip peer_reach active_side
@@ -623,6 +652,10 @@ ftctl_orchestrator_reconcile_one() {
     fi
     # Keep the active writer unchanged. Do not feed a mirror notice into fencing.
     ((monitor_rc == 0)) || return 0
+  fi
+  if [[ "$protection_state" == colo_running && "$active_side" == primary && "$transport" == mirroring ]]; then
+    # Observability only. Never use sampling failure to trigger fencing.
+    ftctl_orchestrator_sample_ft_inventory "$vm" || true
   fi
   case "${transport}" in
     broken|lost|disconnected|rearm-requested|colo_rearming|transient_loss|rearm_backoff)

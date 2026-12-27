@@ -5,6 +5,7 @@ import argparse
 from contextlib import nullcontext
 import json
 import os
+import shutil
 from pathlib import Path
 from xml.etree import ElementTree as ET
 import re
@@ -214,6 +215,15 @@ def capture(primary, plan, plan_path, target_root, request, resolve_writers, rec
 
 
 
+def verify_restore_content(source, destination):
+    # A valid qcow2 structure does not establish guest-visible equality.
+    try:
+        command("qemu-img", "compare", "-q", "-f", "qcow2", "-F", "qcow2",
+                str(source), str(destination), timeout=600)
+    except (ReleaseError, subprocess.TimeoutExpired) as error:
+        raise ReleaseError("FT recovery copy failed logical content verification; do not import") from error
+
+
 def restore(root, request):
     operation = str(uuid.UUID(request["snapshot_id"]))
     restore_id = str(uuid.UUID(request["restore_id"]))
@@ -248,28 +258,44 @@ def restore(root, request):
         raise ReleaseError("untrusted recovery destination")
     record = {"snapshot_id": operation, "restore_id": restore_id, "disk_target": target,
               "pool_uuid": pool_uuid, "path": str(destination), "virtual_size": image["virtual_size"], "format": "qcow2"}
+    allocation = request.get("allocation_policy")
+    if allocation is not None:
+        if allocation not in ("falloc", "off"):
+            raise ReleaseError("unsupported recovery allocation policy")
+        record["allocation_policy"] = allocation
     existing = read_record(receipt)
-    if existing and any(existing.get(key) != value for key, value in record.items()):
+    if existing and (existing.get("allocation_policy") != allocation or
+                     any(existing.get(key) != value for key, value in record.items())):
         raise ReleaseError("the recovery request already targets another disk or storage")
     if destination.exists():
         if not existing or not destination.is_file():
             raise ReleaseError("the recovery destination is already in use")
+        verify_restore_content(source, destination)
         if existing.get("state") == "completed":
             return dict(existing, result="ok")
-        command("qemu-img", "compare", "-q", str(source), str(destination), timeout=600)
     else:
+        options = []
+        if allocation == "falloc":
+            # GFS2 sparse zeroing is not reliable on all Europa hosts. Write
+            # every guest sector, including zero runs in partially used clusters.
+            size = int(image["virtual_size"])
+            if size <= 0 or shutil.disk_usage(pool).free < size + max(64 << 20, size // 100):
+                raise ReleaseError("insufficient space for fully written FT recovery image")
+            options = ["-S", "0", "-o", "preallocation=falloc"]
         write_record(receipt, dict(record, state="pending"))
         import tempfile
         fd, filename = tempfile.mkstemp(prefix=".ft-recovery-", suffix=".qcow2", dir=pool)
         os.close(fd)
         temporary = Path(filename)
         try:
-            command("qemu-img", "convert", "-q", "-f", "qcow2", "-O", "qcow2", str(source), str(temporary), timeout=600)
+            command("qemu-img", "convert", "-q", "-f", "qcow2", "-O", "qcow2", *options,
+                    str(source), str(temporary), timeout=600)
             command("qemu-img", "check", "-q", str(temporary), timeout=120)
             owner = source.stat()
             os.chown(temporary, owner.st_uid, owner.st_gid)
             with temporary.open("rb") as output:
                 os.fsync(output.fileno())
+            verify_restore_content(source, temporary)
             os.link(temporary, destination)
             parent = os.open(pool, os.O_DIRECTORY)
             try:
@@ -278,7 +304,7 @@ def restore(root, request):
                 os.close(parent)
         finally:
             temporary.unlink(missing_ok=True)
-    result = dict(record, state="completed")
+    result = dict(record, state="completed", content_verified=True)
     write_record(receipt, result)
     return dict(result, result="ok")
 

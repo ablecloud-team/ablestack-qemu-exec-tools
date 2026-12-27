@@ -72,6 +72,10 @@ def load_receipt(args, primary):
 def recover(args, primary):
     receipt = load_receipt(args, primary)
     disks = source_disks(receipt["definition"], primary.name, receipt["identity"]["uuid"])
+    # A clean libvirt restart after an early boot failure has ordinary
+    # libvirt disk nodes, not a released COLO graph. Do not attempt a pivot.
+    if not any(name.startswith("ftctl-primary-parent-") for name in named_nodes(primary)):
+        raise ReleaseError("ordinary primary requires cold initialization")
     args.definition.parent.mkdir(parents=True, exist_ok=True)
     replace_file(args.definition, receipt["definition"])
     for target, (path, driver, disk_type) in disks.items():
@@ -112,7 +116,7 @@ def trusted_disks(args, primary):
     if (not args.runtime.is_dir() or args.runtime.resolve() != args.runtime.absolute()
             or not args.runtime.name.startswith(f"protect-{primary.name}-")):
         raise ReleaseError("live FT overlay generation does not belong to this VM")
-    plans = [Disk(args.runtime, record, args.nbd_prefix) for record in args.volumes]
+    plans = [Disk(args.runtime, record, args.nbd_prefix, args.primary) for record in args.volumes]
     expected = {target: (item[0], item[1]) for target, item in stored.items()}
     if len(plans) != len(stored) or {d.target: (d.path, d.format) for d in plans} != expected:
         raise ReleaseError("live FT plan does not match every released Cloud volume")
@@ -146,10 +150,17 @@ def verify_released(args, primary):
         raise ReleaseError("the released FT VM is not running independently")
     if primary.qmp("query-jobs") or primary.qmp("query-block-jobs"):
         raise ReleaseError("the released FT VM has unfinished storage jobs")
-    if any(node.get("drv") in {"nbd", "quorum", "replication"} for node in named_nodes(primary).values()):
+    nodes = named_nodes(primary)
+    graph = primary.graph()
+    # Only validated krbd parents can keep their local transport after release.
+    local = {child for root in graph.roots if root.startswith("ftctl-primary-parent-")
+             for child in graph.children(root, "file")}
+    if any(node.get("drv") in {"quorum", "replication"} or
+           (node.get("drv") == "nbd" and name not in local)
+           for name, node in nodes.items()):
         raise ReleaseError("the released FT VM still has a replication graph")
     expected = source_disks(receipt["definition"], primary.name, receipt["identity"]["uuid"])
-    disks = [Disk(args.receipt.parent, f"{target}|{path}|{fmt}", args.nbd_prefix)
+    disks = [Disk(args.receipt.parent, f"{target}|{path}|{fmt}", args.nbd_prefix, args.primary)
              for target, (path, fmt, _) in expected.items()]
     verify_roots(primary, disks, receipt["definition"], clean=True)
 

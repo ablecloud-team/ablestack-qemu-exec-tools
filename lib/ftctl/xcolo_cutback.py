@@ -85,6 +85,48 @@ def incoming_definition(template, primary, uuid, disks):
     return ET.tostring(domain, encoding="unicode")
 
 
+def prepare_cutback_bridges(backup, incoming, net=Path("/sys/class/net")):
+    """Recreate Mold VLANs removed when the last VM was fenced."""
+    def bridges(xml):
+        return {node.get("bridge") for node in ET.fromstring(xml).findall(
+            "./devices/interface[@type='bridge']/source") if node.get("bridge")}
+
+    required = bridges(incoming)
+    if required != bridges(backup):
+        raise ReleaseError("cutback bridge differs from registered definition")
+    for bridge in sorted(required):
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}", bridge):
+            raise ReleaseError("invalid cutback bridge")
+        match = re.fullmatch(r"br([a-zA-Z0-9_][a-zA-Z0-9_.-]*)-([1-9][0-9]{0,3})", bridge)
+        root = net / bridge
+        if not match or bridge.startswith("brvx-"):
+            if not root.exists():
+                raise ReleaseError(f"unmanaged cutback bridge missing: {bridge}")
+            continue
+        parent, tag = match.groups()
+        if int(tag) > 4094 or not (net / parent).exists():
+            if root.exists() and not (root / "ifalias").read_text().startswith("cloudstack:vlan:"):
+                continue
+            raise ReleaseError(f"unresolved VLAN parent: {bridge}")
+        device = f"{parent}.{tag}"
+        identity = f"cloudstack:vlan:{parent}:{tag}"
+        if root.exists() and (root / "ifalias").read_text().strip() not in ("", identity):
+            raise ReleaseError(f"cutback bridge owner mismatch: {bridge}")
+        if not (root / "brif" / device).exists():
+            script = next((Path("/usr/share") / package / "scripts/vm/network/vnet/modifyvlan.sh"
+                           for package in ("mold-common", "cloudstack-common")
+                           if (Path("/usr/share") / package / "scripts/vm/network/vnet/modifyvlan.sh").is_file()), None)
+            if script is None:
+                raise ReleaseError("Mold VLAN helper unavailable")
+            subprocess.run([str(script), "-o", "add", "-v", tag, "-p", parent, "-b", bridge],
+                           check=True, timeout=30)
+            print(f"cutback_vlan_prepared={bridge}", flush=True)
+        if (not (root / "brif" / device).exists()
+                or (root / "ifalias").read_text().strip() not in ("", identity)
+                or not all(int((net / name / "flags").read_text(), 16) & 1 for name in (device, bridge))):
+            raise ReleaseError(f"VLAN not ready: {bridge}")
+
+
 def storage_nodes(domain, records, side):
     graph = domain.graph()
     nodes = domain.qmp("query-block")
@@ -106,7 +148,16 @@ def storage_nodes(domain, records, side):
         if name not in graph.roots or node.get("ro") is not False or node["image"]["virtual-size"] != int(size):
             raise ReleaseError(f"{side} disk {target}: invalid writable guest backend")
         if side == "original" or not name.startswith("ftctl-colo-"):
-            if node.get("drv") != fmt or image_path(node["image"]["filename"]) != image_path(path):
+            filename = node["image"]["filename"]
+            if (side == "original" and path.startswith("/dev/rbd/") and fmt == "raw"
+                    and node.get("drv") == fmt and name == f"ftctl-primary-parent-{target}"
+                    and filename.startswith("nbd+unix:")):
+                from xcolo_krbd import verify
+                try:
+                    verify(path, filename, domain.name)
+                except (ValueError, KeyError, OSError) as exc:
+                    raise ReleaseError(f"unverified krbd receiver for {target}: {exc}") from exc
+            elif node.get("drv") != fmt or image_path(filename) != image_path(path):
                 raise ReleaseError(f"{side} disk {target}: storage path or format differs")
         if name in selected.values():
             raise ReleaseError(f"{side} disk {target}: duplicate writable guest backend")
@@ -300,6 +351,7 @@ def main():
     ):
         raise ReleaseError("verified failback volumes differ from the original Cloud definition")
     replace_file(args.incoming, incoming_definition(args.template, args.primary, uuid, guest_disks))
+    prepare_cutback_bridges(backup, args.incoming.read_text())
     destination.virsh("create", str(args.incoming))
     if destination.uuid() != uuid:
         raise ReleaseError("destination startup returned an unexpected domain identity")

@@ -41,7 +41,7 @@ def disk_plan(args, vm):
     generation = args.current_generation
     if not generation.startswith(f"protect-{vm}-") or args.runtime.name != generation:
         raise ReleaseError("runtime directory does not belong to the current generation")
-    return [Disk(args.runtime, f"{target}|{path}|{fmt}", args.nbd_prefix)
+    return [Disk(args.runtime, f"{target}|{path}|{fmt}", args.nbd_prefix, vm)
             for target, (path, fmt) in values.items()]
 
 

@@ -50,3 +50,39 @@ for spec in unsupported:102 read:100 data:100 zero:100 normal:0; do
   ! compgen -G 'target.ftctl-seed.*' || exit 1
   sha256sum -c before
 done
+
+# A verified mismatch on a live GFS2 copy gets one full rewrite. A
+# persistent mismatch and unreadable images must leave the target intact.
+stat() {
+  if [[ "$1" == -f && "$3" == %t ]]; then echo 1161970; else command stat "$@"; fi
+}
+live_seed=yes
+mode=default
+fault=normal
+qemu-img() {
+  local image=${!#}
+  command qemu-img "$@" || return $?
+  if [[ $1 == convert ]]; then
+    echo "$*" >> attempts
+    if [[ "$*" != *"-S 0"* || "$fault" == persistent ]]; then
+      qemu-io -f qcow2 -c 'write -P 0 512 512' "$image" >/dev/null
+    fi
+  fi
+}
+for fault in normal persistent read; do
+  : >attempts
+  echo original >target
+  rc=0
+  ( set -e; ftctl_seed_file ) >result 2>error || rc=$?
+  case "$fault" in
+    normal) [[ $rc == 0 ]]; command qemu-img compare -f raw -F qcow2 source target ;;
+    *) [[ $rc == 100 ]]; grep -qx original target ;;
+  esac
+  if [[ $fault == read ]]; then
+    [[ $(wc -l <attempts) == 1 ]]
+  else
+    [[ $(wc -l <attempts) == 2 ]]
+    grep -q -- '-S 0' attempts
+  fi
+  ! compgen -G 'target.ftctl-seed.*' || exit 1
+done
