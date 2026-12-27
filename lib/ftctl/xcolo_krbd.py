@@ -148,7 +148,7 @@ def start(vm, generation, path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["start", "serve", "path"])
+    parser.add_argument("action", choices=["start", "serve", "path", "verify-promoted"])
     parser.add_argument("vm")
     parser.add_argument("generation")
     parser.add_argument("path")
@@ -159,6 +159,12 @@ if __name__ == "__main__":
                 re.fullmatch(r"[\w.-]+", args.generation), "invalid adapter owner")
         if args.action == "path":
             print(endpoint(args.path))
+        elif args.action == "verify-promoted":
+            sock = endpoint(args.path)
+            owner, _ = read_owner(sock)
+            require(owner["generation"] == args.generation, "wrong promoted generation")
+            verify(args.path, "nbd+unix:///krbd?socket=" + str(sock), args.vm)
+            print(sock)
         elif args.action == "start":
             start(args.vm, args.generation, args.path)
         else:

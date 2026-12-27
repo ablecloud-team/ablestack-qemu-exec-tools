@@ -9818,6 +9818,9 @@ ftctl_seed_file() {
   if [[ $mode == extended ]]; then
     options=(-o compat=1.1,cluster_size=65536,extended_l2=on)
   fi
+  if [[ "${full_retry:-no}" == yes ]]; then
+    options+=(-S 0)
+  fi
   qemu-img convert -f "$source_format" -O "$target_format" "${options[@]}" "$src_uri" "$tmp" || {
     echo "baseline_convert_failed:$target:rc=$? mode=$mode" >&2
     exit 102
@@ -9834,6 +9837,22 @@ ftctl_seed_file() {
     exit 96
   fi
   if ! ftctl_seed_verify "$tmp"; then
+    # Retry an observed live GFS2 content mismatch once. Never accept the
+    # failed image or weaken verification for a read or transport error.
+    local free
+    if [[ "${live_seed:-no}" == yes && "${full_retry:-no}" != yes &&
+          "$target_format" == qcow2 && "$mismatch" =~ rc=1[[:space:]]offset=[0-9]+ &&
+          "$expected_size" =~ ^[1-9][0-9]{0,15}$ &&
+          "$(stat -f -c %t -- "$tmp")" == 1161970 ]]; then
+      free=$(df -B1 --output=avail "$tmp" | tail -1 | tr -d ' ')
+      if [[ "$free" =~ ^[0-9]+$ ]] && (( free > expected_size + expected_size / 10 )); then
+        echo "$mismatch retry=full" >&2
+        rm -f -- "$tmp" || exit 100
+        full_retry=yes
+        ftctl_seed_file
+        return $?
+      fi
+    fi
     echo "$mismatch" >&2
     exit 100
   fi
@@ -9999,6 +10018,8 @@ source_format=${q_source_format}
 expected_size=${q_expected_size}
 provisioning_backend=${q_cloud_managed}
 verify_content=${verify_content}
+live_seed=${live_seed}
+full_retry=no
 export LC_ALL=C
 sample_key=$q_sample_key
 mode=default
@@ -15995,13 +16016,31 @@ ftctl_xcolo_resolve_promoted_disk_plan() {
     [[ "${rc}" == "0" && -n "${secondary_xml}" ]] || return 1
   fi
 
-  python3 - "${plan}" "${status}" "${blocks}" "${nodes}" "${primary_xml}" "${secondary_xml}" "${cold}" <<'PYTHON'
+  local validated="" host="" user="" out="" cmd="" entry target src fmt kind dst expected
+  local -a entries
+  if [[ "$cold" != yes && "$plan" == *"/dev/rbd/"* && "$nodes" == *"/run/ftctl-krbd-"* ]]; then
+    [[ "$overlay_generation" == "protect-$vm-"* ]] || return 1
+    ftctl_blockcopy_remote_target_host_user host user || return 1
+    IFS=';' read -ra entries <<< "$plan"
+    for entry in "${entries[@]}"; do
+      IFS='|' read -r target src fmt kind dst <<< "$entry"
+      ftctl_blockcopy_is_krbd_path "$dst" || continue
+      expected="$(python3 "$FTCTL_LIB_BASE/ftctl/xcolo_krbd.py" path "$vm" "$overlay_generation" "$dst")" || return 1
+      printf -v cmd 'python3 %q verify-promoted %q %q %q' "$FTCTL_LIB_BASE/ftctl/xcolo_krbd.py" "$vm" "$overlay_generation" "$dst"
+      ftctl_blockcopy_remote_exec "$host" "$user" out err rc "$cmd" || return 1
+      [[ "$rc" == 0 && "$out" == "$expected" ]] || return 1
+      validated+="$target=$expected;"
+    done
+  fi
+  FTCTL_VERIFIED_PARENTS="$validated" python3 - "${plan}" "${status}" "${blocks}" "${nodes}" "${primary_xml}" "${secondary_xml}" "${cold}" <<'PYTHON'
 import json
 import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import PurePosixPath
 
+import os
+verified = dict(pair.split("=", 1) for pair in os.environ.get("FTCTL_VERIFIED_PARENTS", "").split(";") if pair)
 plan, status, devices, nodes, primary_xml, secondary_xml, cold = sys.argv[1:]
 status = json.loads(status)["return"]
 if status.get("mode") != "none" or (cold != "yes" and status.get("last-mode") != "secondary"):
@@ -16084,7 +16123,13 @@ for entry in plan.split(";"):
     backend = backing.get("file", {})
     if secondary.startswith("/dev/rbd/"):
         components = secondary.removeprefix("/dev/rbd/").lstrip("/").split("/")
-        if len(components) != 2 or backend.get("driver") != "rbd" or [backend.get("pool"), backend.get("image")] != components:
+        if backend.get("driver") == "nbd":
+            if (target not in verified or backing.get("driver") != "raw"
+                    or layers.get("top-id") != "ftctl-colo-" + target
+                    or backend.get("export") != "krbd" or backend.get("server.type") != "unix"
+                    or backend.get("server.path") != verified[target]):
+                raise SystemExit(f"Unverified krbd parent for {target}")
+        elif len(components) != 2 or backend.get("driver") != "rbd" or [backend.get("pool"), backend.get("image")] != components:
             raise SystemExit(f"Promoted RBD disk {target} is not yet committed to its registered image")
         secondary_format = "raw"
     else:
@@ -17004,6 +17049,14 @@ ftctl_xcolo_failback_live() (
   ftctl_blockcopy_remote_target_host_user peer_host user || return 1
   ftctl_blockcopy_remote_nbd_host_only "${peer_host}" peer_host || return 1
   [[ "${original_host}" != "${peer_host}" && "${peer_host}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  # The fenced original lost its nonpersistent local NBD parents.
+  if grep -q '/run/ftctl-krbd-' "$template"; then
+    local target original fmt other peer_fmt bytes
+    while IFS='|' read -r target original fmt other peer_fmt bytes; do
+      ftctl_blockcopy_is_krbd_path "$original" || continue
+      python3 "$lib/xcolo_krbd.py" start "$vm" "$generation" "$original" >/dev/null || return 1
+    done <<< "$verified"
+  fi
   workdir="$(mktemp -d /var/tmp/ablestack-ftctl-live-cutback.XXXXXXXX)" || return 1
   clean_live_cutback() {
     rm -f -- "${workdir}/plan" "${workdir}/incoming.xml"
