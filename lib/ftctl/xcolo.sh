@@ -11419,7 +11419,13 @@ ftctl_xcolo_execute_handshake_with_disk_plan() {
     secondary_base_node="$(ftctl_state_get "${vm}" "xcolo_disk_${suffix}_secondary_base_node" 2>/dev/null || true)"
     export_node="${secondary_base_node}"
     [[ -n "${secondary_base_node}" ]] || return 1
-    ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
+    # A large, newly seeded GFS2 image can take longer to open on the
+    # peer. Bound this single mutating request rather than replaying it.
+    local export_timeout="${FTCTL_XCOLO_QMP_TIMEOUT_SEC:-3}"
+    if [[ "$live" == yes && "$primary_dtype" == file && "$export_timeout" =~ ^[1-9][0-9]*$ ]] && (( export_timeout < 30 )); then
+      export_timeout=30
+    fi
+    FTCTL_XCOLO_QMP_TIMEOUT_SEC="$export_timeout" ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
       "{\"execute\":\"nbd-server-add\",\"arguments\":{\"device\":\"${export_node}\",\"writable\":true}}" \
       "colo" "secondary.nbd_server_add.${suffix}" || return 1
     ftctl_state_set "${vm}" "xcolo_disk_${suffix}_secondary_export_node=${export_node}"
