@@ -170,7 +170,14 @@ def serial_rpc(path, request, deadline, limit):
     with socket.socket(socket.AF_UNIX) as conn:
         # Linux filesystem sockets support O_PATH but not flock. Lock the
         # root-owned per-domain guard separately from VM operation leases.
-        guard = '/run/' + os.path.basename(path) + '.lock'
+        # Share the clock service's RuntimeDirectory. ProtectSystem=strict
+        # intentionally keeps the rest of /run read-only in that namespace.
+        directory = '/run/mold-host-clock'
+        os.makedirs(directory, mode=0o755, exist_ok=True)
+        root = os.lstat(directory)
+        if not stat.S_ISDIR(root.st_mode) or root.st_uid or root.st_mode & 0o022:
+            raise PermissionError('Untrusted clock directory')
+        guard = os.path.join(directory, os.path.basename(path) + '.lock')
         fd = os.open(guard, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             while True:
@@ -185,7 +192,13 @@ def serial_rpc(path, request, deadline, limit):
             sync = dict(execute='guest-sync-delimited', arguments=dict(id=token))
             def exchange(command, prefix=b''):
                 conn.settimeout(remaining())
-                conn.sendall(prefix + dumps(command).encode() + b'\n')
+                data = prefix + dumps(command).encode() + b'\n'
+                # Bound bursts into the guest UART's input queues.
+                for pos in range(0, len(data), 1024):
+                    if pos:
+                        time.sleep(.045)
+                    conn.settimeout(remaining())
+                    conn.sendall(data[pos:pos+1024])
                 data = bytearray()
                 while len(data) <= limit:
                     conn.settimeout(remaining())
