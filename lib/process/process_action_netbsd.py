@@ -54,7 +54,7 @@ def validate(r):
     canonical(r['operationId']);canonical(r['snapshotId']);fields(r['identity'],'vmUuid bootId pid startTicks')
     i=r['identity']
     if i['vmUuid']!=r['authority']['vmUuid'] or not isinstance(i['bootId'],str) or not i['bootId'].startswith('netbsd:'):raise ValueError('identity')
-    canonical(i['bootId'][8:])
+    canonical(i['bootId'][len('netbsd:'):])
     if type(i['pid']) is not int or not 1<=i['pid']<=4294967295 or not isinstance(i['startTicks'],str) or not re.fullmatch('[0-9]{1,20}',i['startTicks']):raise ValueError('PID identity')
     if not isinstance(r['observedAt'],str) or not r['observedAt'].endswith('Z'):raise ValueError('time')
     dt.datetime.fromisoformat(r['observedAt'].replace('Z','+00:00'))

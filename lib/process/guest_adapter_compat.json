@@ -441,7 +441,7 @@
       "id": "netbsd-111-102-v1-action",
       "profile": "netbsd-action",
       "sha256": {
-        "process_action_netbsd.py": "74e26a0e633381643887bd9d4ca79e2ff8907f84ea638caea93a3ee9cfbd157c"
+        "process_action_netbsd.py": "70c451f5caef1f0eda906237861805a048749335010c8a96d29bf7c08222e3cb"
       }
     },
     {

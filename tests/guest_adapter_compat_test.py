@@ -15,6 +15,23 @@ from scripts.append_guest_adapter_compat import hashes
 
 
 class GuestAdapterCompatibilityTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Unix process adapter')
+    def test_netbsd_action_checks_complete_boot_uuid(self):
+        from unittest.mock import patch
+        with patch.dict(sys.modules, {"psutil": unittest.mock.Mock()}):
+            from process.process_action_netbsd import validate
+        uid = '5ddab1be-e96b-4ce1-b379-e4dd2f7562ef'
+        identity = dict(vmUuid=uid, bootId='netbsd:' + uid, pid=123, startTicks='456')
+        request = dict(schemaVersion='1.0', kind='actionRequest', requestId=uid,
+                       authority=dict(vmUuid=uid, hostUuid=uid, placementGeneration='1'),
+                       operationId=uid, action='process.terminate', identity=identity,
+                       snapshotId=uid, observedAt='2026-12-27T04:51:18Z', service=None, budgetMs=5000)
+        validate(request)
+        for bad in ('netbsd:x' + uid, 'netbsd:' + uid[1:], 'openbsd:' + uid):
+            identity['bootId'] = bad
+            with self.assertRaises(ValueError):
+                validate(request)
+
     def test_linux_multi_os_profile_matches_support_matrix(self):
         for family in ('rocky', 'rhel', 'almalinux', 'ol'):
             for version in ('8', '8.10', '9', '9.6', '9.8', '10', '10.2', '10.3'):
