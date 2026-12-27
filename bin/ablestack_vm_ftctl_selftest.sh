@@ -3534,6 +3534,12 @@ selftest_case_xcolo_baseline_seed_uses_primary_nbd_before_runtime_graph() (
     printf -v "$2" '%s' "root"
   }
   # shellcheck disable=SC2317
+  ftctl_xcolo_native_seed_uri() {
+    # This synthetic KRBD mapping has no sysfs allocation map.
+    [[ "$1" == /dev/rbd/rbd/root && "$2" == 12288 ]] || return 1
+    return 2
+  }
+  # shellcheck disable=SC2317
   ftctl_blockcopy_krbd_map_local() {
     printf 'MAP:%s\n' "$1" >> "${call_log}"
   }
@@ -3982,6 +3988,12 @@ selftest_case_xcolo_baseline_seed_retries_ssh_transport_failure() (
   ftctl_blockcopy_remote_target_host_user() {
     printf -v "$1" '%s' "10.0.0.2"
     printf -v "$2" '%s' "root"
+  }
+  # shellcheck disable=SC2317
+  ftctl_xcolo_native_seed_uri() {
+    # This synthetic KRBD mapping has no sysfs allocation map.
+    [[ "$1" == /dev/rbd/rbd/root && "$2" == 12288 ]] || return 1
+    return 2
   }
   # shellcheck disable=SC2317
   ftctl_blockcopy_krbd_map_local() {
