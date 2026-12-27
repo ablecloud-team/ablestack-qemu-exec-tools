@@ -69,13 +69,14 @@ qemu-img() {
     fi
   fi
 }
-for fault in normal persistent read; do
+for fault in normal persistent read cold; do
+  if [[ "$fault" == cold ]]; then live_seed=no; cold_gfs2=yes; fi
   : >attempts
   echo original >target
   rc=0
   ( set -e; ftctl_seed_file ) >result 2>error || rc=$?
   case "$fault" in
-    normal) [[ $rc == 0 ]]; command qemu-img compare -f raw -F qcow2 source target ;;
+    normal|cold) [[ $rc == 0 ]]; command qemu-img compare -f raw -F qcow2 source target ;;
     *) [[ $rc == 100 ]]; grep -qx original target ;;
   esac
   if [[ $fault == read ]]; then

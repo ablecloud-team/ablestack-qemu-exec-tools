@@ -9837,10 +9837,10 @@ ftctl_seed_file() {
     exit 96
   fi
   if ! ftctl_seed_verify "$tmp"; then
-    # Retry an observed live GFS2 content mismatch once. Never accept the
+    # Retry an observed GFS2 content mismatch once. Never accept the
     # failed image or weaken verification for a read or transport error.
     local free
-    if [[ "${live_seed:-no}" == yes && "${full_retry:-no}" != yes &&
+    if [[ ( "${live_seed:-no}" == yes || "${cold_gfs2:-no}" == yes ) && "${full_retry:-no}" != yes &&
           "$target_format" == qcow2 && "$mismatch" =~ rc=1[[:space:]]offset=[0-9]+ &&
           "$expected_size" =~ ^[1-9][0-9]{0,15}$ &&
           "$(stat -f -c %t -- "$tmp")" == 1161970 ]]; then
@@ -10086,10 +10086,15 @@ if [[ "\${dest}" == /dev/* ]]; then
   echo "\${info} bounded=1 mode=default"
 else
   mkdir -p "\$(dirname "\${dest}")"
-  if [[ $use_extended == 1 ]]; then
-    # GFS2_SUPER_MAGIC. Coreutils may print "gfs/gfs2" for %T.
-    fs_magic=\$(stat -f -c %t -- "\$(dirname "\$dest")")
-    if [[ "\$fs_magic" == 1161970 ]]; then mode=extended; fi
+  # GFS2_SUPER_MAGIC. Verify a cold QCOW2 replica before exporting it too.
+  fs_magic=\$(stat -f -c %t -- "\$(dirname "\$dest")")
+  cold_gfs2=no
+  if [[ "\$fs_magic" == 1161970 ]]; then
+    if [[ $use_extended == 1 ]]; then mode=extended; fi
+    if [[ "\$live_seed" == no && "\$provisioning_backend" == cloud-managed && "\$target_format" == qcow2 ]]; then
+      cold_gfs2=yes
+      verify_content=yes
+    fi
   fi
   ftctl_seed_file
 fi
@@ -11368,6 +11373,102 @@ ftctl_xcolo_execute_handshake_with_nodes() {
   ftctl_xcolo_activate_primary_filters_after_migrate "${vm}" "${secondary_vm}" || return 1
 }
 
+# A virsh timeout does not cancel the QMP command. Never infer absence from
+# a failed query. Earlier exports must still match this exact disk plan.
+ftctl_xcolo_export_observation() {
+  local secondary="$1" node="$2" prior="$3" answer="" code=1
+  ftctl_xcolo_qmp "$FTCTL_PROFILE_SECONDARY_URI" "$secondary" \
+    '{"execute":"query-block-exports"}' answer code || return 1
+  [[ "$code" == 0 ]] || return 1
+  jq -ser --arg node "$node" --arg prior "$prior" '
+    if length != 1 then error("unexpected response count") else .[0] end
+    | if type != "object" or has("error") or (.return | type) != "array"
+      then error("unavailable export list") else .return end
+    | ($prior | split(",") | sort) as $before
+    | if (all(.[]; .type == "nbd" and .["shutting-down"] == false
+                       and (.id | type) == "string" and .id == .["node-name"]) | not)
+        or ($before | index($node)) != null then "conflict"
+      elif (map(.id) | sort) == $before then "absent"
+      elif (map(.id) | sort) == ($before + [$node] | sort) then "present"
+      else "conflict" end' <<< "$answer" 2>/dev/null
+}
+
+ftctl_xcolo_register_file_export() {
+  local vm="$1" secondary="$2" node="$3" suffix="$4" prior="$5"
+  local primary_id peer_id reply="" code=1 attempt poll state payload reason="unconfirmed" status_name="" fence
+  local FTCTL_XCOLO_QMP_TIMEOUT_SEC="${FTCTL_XCOLO_QMP_TIMEOUT_SEC:-3}"
+  [[ "$FTCTL_XCOLO_QMP_TIMEOUT_SEC" =~ ^[1-9][0-9]*$ ]] || return 1
+  if (( FTCTL_XCOLO_QMP_TIMEOUT_SEC < 30 )); then FTCTL_XCOLO_QMP_TIMEOUT_SEC=30; fi
+  payload="$(jq -cn --arg dev "$node" '{execute:"nbd-server-add",arguments:{device:$dev,writable:true}}')" || return 1
+  fence="$(ftctl_state_get "$vm" fencing_state)" || return 1
+  if [[ "$fence" != clear ]]; then
+    [[ "$fence" == vm-fenced && "$(ftctl_state_get "$vm" xcolo_failback_stage)" == reprotect ]] || return 1
+  fi
+  primary_id="$(ftctl_xcolo_sample_identity "$vm" "$FTCTL_PROFILE_PRIMARY_URI" "$vm")" || return 1
+  peer_id="$(ftctl_xcolo_sample_identity "$vm" "$FTCTL_PROFILE_SECONDARY_URI" "$secondary")" || return 1
+  # nbd-server-start has succeeded under the VM lock. Do not adopt a
+  # pre-existing export: QMP inventory alone cannot prove write permission.
+  for poll in 1 2 3; do
+    if (( poll > 1 )); then sleep 1; fi
+    state="$(ftctl_xcolo_export_observation "$secondary" "$node" "$prior")" || state=unknown
+    [[ "$state" == unknown ]] || break
+  done
+  if [[ "$state" != absent ]]; then
+    ftctl_log_event colo xcolo.export.conflict fail "$vm" "" "target=$suffix phase=before_add observed=$state"
+    return 1
+  fi
+  for attempt in 1 2; do
+    if ! ftctl_xcolo_roles_match "$vm" "$secondary" "$primary_id" "$peer_id" ||
+       [[ "$(ftctl_state_get "$vm" fencing_state)" != "$fence" ]] ||
+       ! ftctl_xcolo_query_status_name "$FTCTL_PROFILE_SECONDARY_URI" "$secondary" status_name ||
+       [[ "$status_name" != inmigrate ]]; then
+      reason=identity_or_receiver_changed
+      break
+    fi
+    reply=""; code=1
+    ftctl_xcolo_qmp "$FTCTL_PROFILE_SECONDARY_URI" "$secondary" "$payload" reply code || code=1
+    if jq -se 'any(.[]; type=="object" and has("error"))' <<< "$reply" >/dev/null 2>&1; then
+      reason=qmp_rejected
+      break
+    fi
+    if [[ "$code" == 0 ]] && jq -se 'length==1 and .[0].return == {}' <<< "$reply" >/dev/null 2>&1; then
+      reason=acknowledged
+    else
+      reason=reply_unknown
+      ftctl_log_event colo xcolo.export.observe warn "$vm" "$code" "target=$suffix attempt=$attempt"
+    fi
+    local absent=0
+    for poll in 1 2 3; do
+      if (( poll > 1 )); then sleep 1; fi
+      state="$(ftctl_xcolo_export_observation "$secondary" "$node" "$prior")" || state=unknown
+      if ! ftctl_xcolo_roles_match "$vm" "$secondary" "$primary_id" "$peer_id" ||
+         [[ "$(ftctl_state_get "$vm" fencing_state)" != "$fence" ]]; then
+        reason=identity_or_fence_changed
+        break 2
+      fi
+      case "$state" in
+        present)
+          if [[ "$reason" == reply_unknown || "$attempt" == 2 ]]; then
+            ftctl_log_event colo xcolo.export.recovered ok "$vm" "" "target=$suffix attempt=$attempt reply=$reason"
+          fi
+          ftctl_log_event colo "secondary.nbd_server_add.$suffix" ok "$secondary" "" \
+            "target=$suffix attempt=$attempt verified=yes timeout=$FTCTL_XCOLO_QMP_TIMEOUT_SEC"
+          return 0 ;;
+        absent) absent=$((absent+1)) ;;
+        unknown) absent=0 ;;
+        *) reason=export_conflict; break 2 ;;
+      esac
+    done
+    if [[ "$reason" != reply_unknown || "$attempt" == 2 || "$absent" -lt 2 ]]; then
+      reason=unconfirmed
+      break
+    fi
+    ftctl_log_event colo xcolo.export.retry warn "$vm" "" "target=$suffix confirmed_absent=$absent"
+  done
+  ftctl_log_event colo "secondary.nbd_server_add.$suffix" fail "$secondary" "$code" "reason=$reason target=$suffix"
+  return 1
+}
+
 ftctl_xcolo_execute_handshake_with_disk_plan() {
   local xcolo_pair_receipt=""
   local vm="${1-}"
@@ -11377,7 +11478,7 @@ ftctl_xcolo_execute_handshake_with_disk_plan() {
   local suffix primary_base_node primary_qdev primary_overlay secondary_base_node nbd_node colo_node export_node
   local -a _ftctl_xcolo_plan_entries=()
 
-  local primary_status="" filter_status=on live=no
+  local primary_status="" filter_status=on live=no registered_exports=""
   if ftctl_xcolo_using_live_reprotection "${vm}"; then
     live=yes
     filter_status=off
@@ -11419,15 +11520,19 @@ ftctl_xcolo_execute_handshake_with_disk_plan() {
     secondary_base_node="$(ftctl_state_get "${vm}" "xcolo_disk_${suffix}_secondary_base_node" 2>/dev/null || true)"
     export_node="${secondary_base_node}"
     [[ -n "${secondary_base_node}" ]] || return 1
-    # A large, newly seeded GFS2 image can take longer to open on the
-    # peer. Bound this single mutating request rather than replaying it.
-    local export_timeout="${FTCTL_XCOLO_QMP_TIMEOUT_SEC:-3}"
-    if [[ "$live" == yes && "$primary_dtype" == file && "$export_timeout" =~ ^[1-9][0-9]*$ ]] && (( export_timeout < 30 )); then
-      export_timeout=30
+    if [[ "$FTCTL_DRY_RUN" != 1 && "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == cloud-managed &&
+          ( "$primary_dtype" == file || "$secondary_dest" == /mnt/* ) ]]; then
+      ftctl_xcolo_register_file_export "$vm" "$secondary_vm" "$export_node" "$suffix" "$registered_exports" || return 1
+    else
+      local legacy_timeout="${FTCTL_XCOLO_QMP_TIMEOUT_SEC:-3}"
+      if [[ "$live" == yes && "$primary_dtype" == file && "$legacy_timeout" =~ ^[1-9][0-9]*$ ]] && (( legacy_timeout < 30 )); then
+        legacy_timeout=30
+      fi
+      FTCTL_XCOLO_QMP_TIMEOUT_SEC="$legacy_timeout" ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
+        "{\"execute\":\"nbd-server-add\",\"arguments\":{\"device\":\"${export_node}\",\"writable\":true}}" \
+        "colo" "secondary.nbd_server_add.${suffix}" || return 1
     fi
-    FTCTL_XCOLO_QMP_TIMEOUT_SEC="$export_timeout" ftctl_xcolo_qmp_require_ok "${FTCTL_PROFILE_SECONDARY_URI}" "${secondary_vm}" \
-      "{\"execute\":\"nbd-server-add\",\"arguments\":{\"device\":\"${export_node}\",\"writable\":true}}" \
-      "colo" "secondary.nbd_server_add.${suffix}" || return 1
+    registered_exports+="${registered_exports:+,}$export_node"
     ftctl_state_set "${vm}" "xcolo_disk_${suffix}_secondary_export_node=${export_node}"
   done
 
