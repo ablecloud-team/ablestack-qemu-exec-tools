@@ -99,3 +99,36 @@ class CutbackTest(unittest.TestCase):
         with patch.object(k, 'verify') as checked:
             self.assertEqual(cut.storage_nodes(domain, records, 'original'), {'sda': name})
             checked.assert_called_once_with('/dev/rbd/pool/source', uri, 'vm')
+
+
+class CutbackReuseTest(unittest.TestCase):
+    records = "sda|/dev/rbd/p/a|raw|/dev/rbd/p/b|raw|4096\nsdb|/dev/rbd/p/c|raw|/dev/rbd/p/d|raw|4096"
+
+    def test_only_distinct_raw_mappings_and_exact_sizes(self):
+        with patch.object(k, 'reuse_identity', side_effect=lambda path: dict(path=path, size=4096)):
+            def check(rows):
+                return k.cutback_disks('vm', 'protect-vm-1', rows, 'local')
+            self.assertEqual(check(self.records)['sda']['path'], '/dev/rbd/p/a')
+            for invalid in ('', self.records.replace('4096', '8192'),
+                            self.records.replace('sdb', 'sda'), self.records.replace('raw', 'qcow2'),
+                            self.records.replace('/p/c', '/p/b'), self.records.replace('/dev/rbd/', '/mnt/')):
+                with self.assertRaises(ValueError):
+                    check(invalid)
+            with self.assertRaises(ValueError):
+                k.cutback_disks('vm', 'protect-other-1', self.records, 'local')
+
+    def test_promoted_adapter_must_belong_to_generation(self):
+        with patch.object(k, 'read_owner', return_value=({'generation': 'protect-vm-old'}, None)):
+            with self.assertRaisesRegex(ValueError, 'generation'):
+                k.cutback_disks('vm', 'protect-vm-now', self.records, 'promoted')
+
+    def test_replaced_image_rejected_at_adapter_start(self):
+        with patch.object(k, 'require_idle') as idle, patch.object(k, 'reuse_identity', return_value={'image': 'new'}):
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                k.verify_reuse_target('/dev/rbd/p/b', {'image': 'old'})
+            idle.assert_called_once_with('/dev/rbd/p/b')
+
+    def test_active_writer_blocks_reuse(self):
+        with patch.object(k, 'require_idle', side_effect=ValueError('busy')):
+            with self.assertRaisesRegex(ValueError, 'busy'):
+                k.cutback_disks('vm', 'protect-vm-1', self.records, 'idle')

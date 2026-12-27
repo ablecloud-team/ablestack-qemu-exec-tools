@@ -127,6 +127,7 @@ jobs:
           bash tests/ftctl_193_smoke.sh
           bash tests/ftctl_2350.sh
           bash tests/ftctl_nbd_registration.sh
+          bash tests/ftctl_cutback_reuse.sh
           python3 -m unittest tests.ftctl_xcolo_krbd_test
           bash tests/ftctl_dr_status_terminal_fallback_smoke.sh
           bash tests/ftctl_dr_reprotect_authority_contract_smoke.sh
