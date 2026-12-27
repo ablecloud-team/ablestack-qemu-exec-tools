@@ -214,6 +214,15 @@ def capture(primary, plan, plan_path, target_root, request, resolve_writers, rec
 
 
 
+def verify_restore_content(source, destination):
+    # A valid qcow2 structure does not establish guest-visible equality.
+    try:
+        command("qemu-img", "compare", "-q", "-f", "qcow2", "-F", "qcow2",
+                str(source), str(destination), timeout=600)
+    except (ReleaseError, subprocess.TimeoutExpired) as error:
+        raise ReleaseError("FT recovery copy failed logical content verification; do not import") from error
+
+
 def restore(root, request):
     operation = str(uuid.UUID(request["snapshot_id"]))
     restore_id = str(uuid.UUID(request["restore_id"]))
@@ -254,9 +263,9 @@ def restore(root, request):
     if destination.exists():
         if not existing or not destination.is_file():
             raise ReleaseError("the recovery destination is already in use")
+        verify_restore_content(source, destination)
         if existing.get("state") == "completed":
             return dict(existing, result="ok")
-        command("qemu-img", "compare", "-q", str(source), str(destination), timeout=600)
     else:
         write_record(receipt, dict(record, state="pending"))
         import tempfile
@@ -270,6 +279,7 @@ def restore(root, request):
             os.chown(temporary, owner.st_uid, owner.st_gid)
             with temporary.open("rb") as output:
                 os.fsync(output.fileno())
+            verify_restore_content(source, temporary)
             os.link(temporary, destination)
             parent = os.open(pool, os.O_DIRECTORY)
             try:

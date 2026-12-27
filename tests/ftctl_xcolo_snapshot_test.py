@@ -110,17 +110,30 @@ class SnapshotTest(unittest.TestCase):
             self.assertEqual(existing.read_bytes(), b"existing")
             existing.unlink()
 
+            mismatch = True
+
             def tool(program, operation, *args, timeout=20):
+                if operation == "compare" and mismatch:
+                    raise ReleaseError("mismatch")
                 if program == "virsh":
                     return storage
                 if operation == "convert":
                     Path(args[-1]).write_bytes(Path(args[-2]).read_bytes())
                 return ""
             snapshot.command.side_effect = tool
+            with self.assertRaisesRegex(ReleaseError, "do not import"):
+                snapshot.restore(self.outputs, request)
+            self.assertFalse(existing.exists())
+            self.assertEqual(list(pool.iterdir()), [])
+            mismatch = False
             first = snapshot.restore(self.outputs, request)
             self.assertEqual(first, snapshot.restore(self.outputs, request))
             self.assertEqual(existing.read_bytes(), (archive / "sda.qcow2").read_bytes())
             self.assertEqual(first["state"], "completed")
+            mismatch = True
+            with self.assertRaisesRegex(ReleaseError, "do not import"):
+                snapshot.restore(self.outputs, request)
+            self.assertTrue(existing.is_file())
 
     def test_selected_disk_must_be_an_actual_writer(self):
         with self.assertRaisesRegex(ReleaseError, "target is absent"):
