@@ -1058,6 +1058,8 @@ jobs:
           name: linux-process-launchers
           path: build/launchers
       - name: Build Mold guest installation media
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           commit=$(git rev-parse HEAD)

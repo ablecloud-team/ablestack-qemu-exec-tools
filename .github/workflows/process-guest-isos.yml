@@ -35,6 +35,8 @@ jobs:
       - name: Download signed OS packages into offline repos
         run: bash scripts/build-guest-packages.sh build/guest-packages
       - name: Assemble four family ISOs and manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version="process-${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}"

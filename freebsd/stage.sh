@@ -12,12 +12,20 @@ released_package() {
  local member=$1 file=$2
  if [[ ! -s "$cache/media.iso" ]]; then
   local url
-  url=$(curl --retry 3 -fsSL https://api.github.com/repos/ablecloud-team/ablestack-qemu-exec-tools/releases/tags/v0.11.1 |
+  # Avoid shared anonymous API quotas on hosted runners. Never send auth
+  # to the asset redirect. Each recovered package must match the lock.
+  local -a auth=()
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+   auth=(-H "Authorization: Bearer $GH_TOKEN")
+  fi
+  if ! url=$(curl "${auth[@]}" --retry 3 --max-time 45 -fsS https://api.github.com/repos/ablecloud-team/ablestack-qemu-exec-tools/releases/tags/v0.11.1 |
    python3 -c 'import json,sys,re
 urls = [a["browser_download_url"] for a in json.load(sys.stdin)["assets"]
         if re.fullmatch(r"ABLESTACK-Tools-freebsd-process-[0-9]+-[a-f0-9]+\.iso",a["name"])]
 url, = urls
-print(url)')
+print(url)'); then
+   url='https://github.com/ablecloud-team/ablestack-qemu-exec-tools/releases/download/v0.11.1/ABLESTACK-Tools-freebsd-process-342-5dce9b5.iso'
+  fi
   curl --retry 3 -fsSL "$url" -o "$cache/media.iso"
  fi
  isoinfo -R -i "$cache/media.iso" -x "/$member" >"$file"

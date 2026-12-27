@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+umask 077
+cd /usr/local/libexec/ablestack
+if [ ! -s /var/run/ablestack-boot-id ]; then
+ /usr/bin/uuidgen > /var/run/ablestack-boot-id
+fi
+exec ./qemu-ga -m isa-serial -p /dev/term/b -t /var/run -f /var/run/ablestack-ga.pid
