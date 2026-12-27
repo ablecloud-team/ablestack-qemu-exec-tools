@@ -436,6 +436,20 @@
       "sha256": {
         "process_list_openbsd.py": "c29e705defc0805c08aaed16ef02fdde80a320c1bf59cf59e8a2f78cac8b4946"
       }
+    },
+    {
+      "id": "netbsd-111-102-v1-action",
+      "profile": "netbsd-action",
+      "sha256": {
+        "process_action_netbsd.py": "70c451f5caef1f0eda906237861805a048749335010c8a96d29bf7c08222e3cb"
+      }
+    },
+    {
+      "id": "netbsd-111-102-v1-read",
+      "profile": "netbsd-read",
+      "sha256": {
+        "process_list_netbsd.py": "cae052e1e8498cd544ba36f13a9004d312a0f871596624fd4f1bc56cee43a316"
+      }
     }
   ]
 }

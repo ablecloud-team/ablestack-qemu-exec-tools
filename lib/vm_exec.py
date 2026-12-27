@@ -146,12 +146,17 @@ def bounded_process(argv, deadline, limit, slot_fd):
         proc.stderr.close()
 
 
-def openbsd_socket(vm):
+def bsd_socket(vm):
     import re
     if not re.fullmatch(r'i-[0-9]+-[0-9]+-VM', vm):
         return None
-    path = '/var/lib/libvirt/qemu/' + vm + '.openbsd-qga'
+    path = '/var/lib/libvirt/qemu/' + vm + '.netbsd-qga'
+    if not os.path.exists(path):
+        path = '/var/lib/libvirt/qemu/' + vm + '.openbsd-qga'
     return path if os.path.exists(path) else None
+
+
+openbsd_socket = bsd_socket  # Compatibility with hosts during rolling upgrades.
 
 
 def serial_rpc(path, request, deadline, limit):
@@ -194,11 +199,15 @@ def serial_rpc(path, request, deadline, limit):
                 conn.settimeout(remaining())
                 data = prefix + dumps(command).encode() + b'\n'
                 # Bound bursts into the guest UART's input queues.
-                for pos in range(0, len(data), 1024):
+                # NetBSD com(4) can drop part of a 1 KiB burst before
+                # userland drains it. Keep each write below its input limit.
+                netbsd = path.endswith('.netbsd-qga')
+                burst = 256 if netbsd else 1024
+                for pos in range(0, len(data), burst):
                     if pos:
-                        time.sleep(.045)
+                        time.sleep(.025 if netbsd else .045)
                     conn.settimeout(remaining())
-                    conn.sendall(data[pos:pos+1024])
+                    conn.sendall(data[pos:pos+burst])
                 data = bytearray()
                 while len(data) <= limit:
                     conn.settimeout(remaining())
@@ -220,9 +229,11 @@ def serial_rpc(path, request, deadline, limit):
             if request.get('execute') == 'guest-get-osinfo':
                 obj = result.get('return', {})
                 version = obj.get('kernel-release')
+                net = version in ('10.2', '11.1') and obj.get('kernel-version','').startswith('NetBSD '+version+' ')
+                family = 'NetBSD' if net else 'OpenBSD'
                 if (not obj.get('id') and obj.get('machine') == 'amd64'
-                        and version in ('7.9','8.0')
-                        and obj.get('kernel-version','').startswith('GENERIC.MP#')):
+                        and (net or (version in ('7.9','8.0')
+                        and obj.get('kernel-version','').startswith('GENERIC.MP#')))):
                     check = exchange(dict(execute='guest-exec', arguments={
                         'path':'/usr/bin/uname', 'arg':['-sr'], 'capture-output':True}))
                     pid = check['return']['pid']
@@ -231,8 +242,8 @@ def serial_rpc(path, request, deadline, limit):
                         if status.get('exited'):
                             break
                         time.sleep(.03)
-                    if status.get('exitcode') == 0 and base64.b64decode(status['out-data']) == ('OpenBSD '+version+'\n').encode():
-                        obj.update({'id':'openbsd','version-id':version})
+                    if status.get('exitcode') == 0 and base64.b64decode(status['out-data']) == (family+' '+version+'\n').encode():
+                        obj.update({'id':family.lower(),'version-id':version})
             return result
         finally:
             conn.close()
@@ -241,7 +252,7 @@ def serial_rpc(path, request, deadline, limit):
 
 def rpc(vm, request, deadline, rpc_timeout, slot_fd, max_output):
     rpc_deadline = min(deadline, time.monotonic() + rpc_timeout)
-    path = openbsd_socket(vm)
+    path = bsd_socket(vm)
     if path:
         try:
             result = serial_rpc(path, request, rpc_deadline, 2 * max_output + 65536)
