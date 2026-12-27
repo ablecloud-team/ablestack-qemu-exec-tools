@@ -71,7 +71,9 @@ genisoimage -quiet -r -J -V ABLESTACK-WINDOWS \
 
 bash "$repo/freebsd/stage.sh" "$stage/freebsd"
 genisoimage -quiet -r -J -V ABLESTACK-FREEBSD -o "$output/ABLESTACK-Tools-freebsd-$version.iso" "$stage/freebsd"
+bash "$repo/openbsd/stage.sh" "$stage/openbsd"
+genisoimage -quiet -r -J -V ABLESTACK-OPENBSD -o "$output/ABLESTACK-Tools-openbsd-$version.iso" "$stage/openbsd"
 
 for iso in "$output"/*.iso; do
-    isoinfo -i "$iso" -R -f | grep -q '/install-linux.sh\|/install.ps1\|/install-freebsd.sh'
+    isoinfo -i "$iso" -R -f | grep -q '/install-linux.sh\|/install.ps1\|/install-freebsd.sh\|/install-openbsd.sh'
 done

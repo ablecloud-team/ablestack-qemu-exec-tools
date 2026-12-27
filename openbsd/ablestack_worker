@@ -1,0 +1,7 @@
+#!/bin/ksh
+daemon="/usr/local/bin/python3"
+daemon_flags="-I -B /usr/local/libexec/ablestack/process/process_action_openbsd.py --supervise"
+. /etc/rc.d/rc.subr
+rc_bg=YES
+rc_reload=NO
+rc_cmd "$1"
