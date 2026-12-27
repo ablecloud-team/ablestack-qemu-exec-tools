@@ -133,10 +133,12 @@ class GuestAdapterCompatibilityTests(unittest.TestCase):
         self.assertTrue(approved("openbsd-read"))
         self.assertTrue(approved("netbsd-read"))
         self.assertTrue(approved("omnios-read"))
+        self.assertTrue(approved("solaris-read"))
         self.assertTrue(approved("freebsd-action"))
         self.assertTrue(approved("openbsd-action"))
         self.assertTrue(approved("netbsd-action"))
         self.assertTrue(approved("omnios-action"))
+        self.assertTrue(approved("solaris-action"))
         self.assertTrue(approved('linux-action'))
 
     def test_catalog_tamper_or_partial_file_set_fails_closed(self):

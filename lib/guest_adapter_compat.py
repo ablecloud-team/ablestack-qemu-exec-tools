@@ -18,10 +18,12 @@ FILES = {
     "openbsd-action": ("process_action_openbsd.py",),
     "netbsd-action": ("process_action_netbsd.py",),
     "omnios-action": ("process_action_omnios.py",),
+    "solaris-action": ("process_action_solaris.py",),
     "freebsd-read": ("process_list_freebsd.py",),
     "openbsd-read": ("process_list_openbsd.py",),
     "netbsd-read": ("process_list_netbsd.py",),
     "omnios-read": ("process_list_omnios.py",),
+    "solaris-read": ("process_list_solaris.py",),
     "ubuntu-read": ("process_list_linux.py",),
     "linux-action": ("process_action_linux.py", "process-action-launcher"),
 }
