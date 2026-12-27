@@ -13,6 +13,7 @@ TARGETS = {
     "freebsd": ["14.5", "15.2"],
     "openbsd": ["7.9", "8.0"],
     "netbsd": ["10.2", "11.1"],
+    "omnios": ["r151054r", "r151058", "r151060"],
     "centosstream": ["9", "10"],
     "oraclelinux": ["8.x", "9.x", "10.x"],
     "rocky": ["8.x", "9.x", "10.x"],

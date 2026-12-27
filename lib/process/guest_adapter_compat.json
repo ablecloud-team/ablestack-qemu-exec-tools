@@ -450,6 +450,20 @@
       "sha256": {
         "process_list_netbsd.py": "cae052e1e8498cd544ba36f13a9004d312a0f871596624fd4f1bc56cee43a316"
       }
+    },
+    {
+      "id": "omnios-54-58-60-v1-read",
+      "profile": "omnios-read",
+      "sha256": {
+        "process_list_omnios.py": "50d5762019d935ddb54216ea49c5893cdcedbd0ca89d63b530dc93369025bb04"
+      }
+    },
+    {
+      "id": "omnios-54-58-60-v1-action",
+      "profile": "omnios-action",
+      "sha256": {
+        "process_action_omnios.py": "f8d3acc1baeb2a348e500555a68aaba952dc40028b5e4a4a8b1f6bffdf4e57bf"
+      }
     }
   ]
 }

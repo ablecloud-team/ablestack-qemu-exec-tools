@@ -17,12 +17,13 @@ class ProcessGuestIsoManifestTest(unittest.TestCase):
             self.assertEqual(["14.5", "15.2"], TARGETS["freebsd"])
             self.assertEqual(["7.9", "8.0"], TARGETS["openbsd"])
             self.assertEqual(["10.2", "11.1"], TARGETS["netbsd"])
+            self.assertEqual(["r151054r", "r151058", "r151060"], TARGETS["omnios"])
             for family in TARGETS:
                 (root / ("ABLESTACK-Tools-%s-test.iso" % family)).write_bytes(family.encode())
             manifest = write_manifest(root, "a" * 40, "123", "test")
-            self.assertEqual(11, len(manifest["artifacts"]))
+            self.assertEqual(12, len(manifest["artifacts"]))
             self.assertEqual(["12", "13"], TARGETS["debian"])
-            self.assertEqual(11, len((root / "SHA256SUMS").read_text().splitlines()))
+            self.assertEqual(12, len((root / "SHA256SUMS").read_text().splitlines()))
             (root / "extra.iso").write_bytes(b"unexpected")
             with self.assertRaisesRegex(ValueError, "Unexpected ISO"):
                 write_manifest(root, "a" * 40, "123", "test")
