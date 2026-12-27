@@ -924,6 +924,21 @@ v2k_linux_bootstrap_lvm_activate_vg() {
   return 3
 }
 
+# LVM filters constrain discovery, not the global /dev/VG/LV symlinks.
+# Require every underlying disk to be this job's NBD before even a read-only
+# mount: XFS may write during journal recovery.
+v2k_linux_bootstrap_owned_device() {
+  local device="$1" nbd="$2" ancestry
+  [[ "$nbd" =~ ^/dev/nbd[0-9]+$ ]] || return 1
+  ancestry="$(lsblk -s -r -n -p -o NAME,TYPE -- "$device")" || return 1
+  awk -v expected="$nbd" '
+    NF != 2 { exit 1 }
+    $2 == "disk" { if ($1 != expected) exit 1; matched = 1 }
+    $2 != "disk" && $2 != "part" && $2 != "lvm" { exit 1 }
+    END { if (!matched) exit 1 }
+  ' <<< "$ancestry"
+}
+
 v2k_linux_bootstrap_try_mount_lvm() {
   local nbd_dev="$1" mnt="$2"
   v2k_has_lvm_tools || return 1
@@ -1031,6 +1046,10 @@ v2k_linux_bootstrap_try_mount_lvm() {
 
     v2k_linux_bootstrap_umount_robust "${mnt}" --recursive >/dev/null 2>&1 || true
 
+    if ! v2k_linux_bootstrap_owned_device "$lv" "$nbd_dev"; then
+      v2k_event ERROR "linux_bootstrap" "" "foreign_lv_rejected" "{}"
+      continue
+    fi
     local mout mrc
     v2k_linux_bootstrap_run_event "mount_try_lv" mout mrc -- \
       v2k_linux_bootstrap_mount_robust "${lv}" "${mnt}" "ro"
@@ -1513,6 +1532,11 @@ v2k_linux_bootstrap_one() {
 
   local rout rrc
   v2k_linux_bootstrap_wait_blockdev "${root_dev}" 5 || true
+  if ! v2k_linux_bootstrap_owned_device "$root_dev" "$nbd_dev"; then
+    v2k_event ERROR "linux_bootstrap" "" "foreign_root_rejected" "{}"
+    finish 80
+    return $?
+  fi
   v2k_linux_bootstrap_run_event "mount_root_rw" rout rrc -- \
     v2k_linux_bootstrap_mount_robust "${root_dev}" "${mnt}" "rw"
   if [[ "${rrc}" -ne 0 ]]; then
@@ -1544,6 +1568,11 @@ v2k_linux_bootstrap_one() {
       if [[ -b "${boot_src}" ]]; then
         local bout brc
         v2k_linux_bootstrap_wait_blockdev "${boot_src}" 5 || true
+        if ! v2k_linux_bootstrap_owned_device "$boot_src" "$nbd_dev"; then
+          v2k_event ERROR "linux_bootstrap" "" "foreign_boot_rejected" "{}"
+          finish 81
+          return $?
+        fi
         v2k_linux_bootstrap_run_event "mount_boot_rw" bout brc -- \
           v2k_linux_bootstrap_mount_robust "${boot_src}" "${mnt}/boot" "rw"
       else
