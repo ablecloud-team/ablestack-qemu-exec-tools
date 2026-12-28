@@ -80,6 +80,11 @@ genisoimage -quiet -r -J -V ABLESTACK-NETBSD -o "$output/ABLESTACK-Tools-netbsd-
 genisoimage -quiet -r -J -V ABLESTACK-OMNIOS -o "$output/ABLESTACK-Tools-omnios-$version.iso" "$stage/omnios"
 genisoimage -quiet -r -J -V ABLESTACK-SOLARIS -o "$output/ABLESTACK-Tools-solaris-$version.iso" "$stage/solaris"
 
+for family in unixware openserver; do
+    bash "$repo/xinuos/stage.sh" "$family" "$stage/$family"
+    genisoimage -quiet -r -J -V "ABLESTACK-${family^^}" -o "$output/ABLESTACK-Tools-$family-$version.iso" "$stage/$family"
+done
+
 for iso in "$output"/*.iso; do
-    isoinfo -i "$iso" -R -f | grep '/install-linux.sh\|/install.ps1\|/install-freebsd.sh\|/install-openbsd.sh\|/install-netbsd.sh\|/install-omnios.sh\|/install-solaris.sh' >/dev/null
+    isoinfo -i "$iso" -R -f | grep '/install-linux.sh\|/install.ps1\|/install-freebsd.sh\|/install-openbsd.sh\|/install-netbsd.sh\|/install-omnios.sh\|/install-solaris.sh\|/install-unixware.sh\|/install-openserver.sh' >/dev/null
 done
