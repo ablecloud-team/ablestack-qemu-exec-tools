@@ -20,7 +20,7 @@ FILE_CHECKPOINT_LOCK_WAIT_SECONDS = 60
 
 
 @contextlib.contextmanager
-def storage_lock(contract, *, wait_seconds=0):
+def storage_lock(contract, *, wait_seconds=0, rbd_wait_seconds=0):
     """One plan lock on the target storage, including across worker hosts."""
     from dr_checkpoint import digest, CheckpointError
     first = contract["disks"][0]
@@ -61,7 +61,20 @@ def storage_lock(contract, *, wait_seconds=0):
     acquired = False
     thread = None
     try:
-        io.lock_exclusive(key, "retention", cookie, duration=60)
+        # Publication and clone creation share this plan lock. Only wait at
+        # acquisition: never replay the protected operation, or steal a lease.
+        deadline = time.monotonic() + rbd_wait_seconds
+        while True:
+            try:
+                io.lock_exclusive(key, "retention", cookie, duration=60)
+                break
+            except rados.ObjectBusy as exc:
+                if not rbd_wait_seconds:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise CheckpointError("DR_CHECKPOINT_BUSY: RBD checkpoint lock wait expired") from exc
+                time.sleep(min(0.2, remaining))
         acquired = True
         thread = threading.Thread(target=renew, daemon=True)
         thread.start()

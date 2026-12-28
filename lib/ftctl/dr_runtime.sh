@@ -2874,8 +2874,11 @@ else:
             snap_spec = source_rbd + "@" + snapshot
             try:
                 sys.path.insert(0, os.path.dirname(checkpoint_tool))
+                from dr_checkpoint import CheckpointError
                 from dr_checkpoint_store import storage_lock
-                with storage_lock({"planUuid": str(session.get("planUuid")), "disks": [{"provider": "RBD", "canonicalLocator": locator}]}):
+                lock_contract = {"planUuid": str(session.get("planUuid")),
+                                 "disks": [{"provider": "RBD", "canonicalLocator": locator}]}
+                with storage_lock(lock_contract, rbd_wait_seconds=30) as check_lease:
                     source_identity = backing_identity(f"rbd:{source_rbd}")
                     proof_result = subprocess.run(["rbd", "image-meta", "get", source_rbd, snapshot], check=False,
                                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -2912,9 +2915,12 @@ else:
                         snapshots.read(source_rbd, snapshot, owned, actual)
                         if actual.get("protected") not in (True, "true", "True"):
                             subprocess.run(["rbd", "snap", "protect", snap_spec], check=True)
+                    check_lease()
                     subprocess.run(["rbd", "clone", snap_spec, clone_spec], check=True)
                     records[-1]["backingIdentity"] = backing_identity(f"rbd:{clone_spec}")
                     records[-1]["state"] = "CREATED"
+            except CheckpointError as exc:
+                fail(46, str(exc) if ":" in str(exc) else f"{exc}: checkpoint lease validation failed")
             except (SnapshotOwnershipError, subprocess.CalledProcessError) as exc:
                 stderr = getattr(exc, "stderr", None) or ""
                 fail(46, f"{'DR_TEST_SEALED_CHECKPOINT_MISSING' if existing_only else 'DR_TEST_MATERIALIZATION_FAILED'}: RBD test clone failed for {source_rbd}: {stderr or exc}")
@@ -6733,8 +6739,9 @@ ftctl_dr_runtime_action() {
           "updated_at=$(ftctl_now_iso8601)" || true
       fi
       if [[ "${rc}" != "0" ]]; then
-        error_code="DR_RESTORE_POINT_NOT_FOUND"
+        error_code="DR_TEST_PREPARATION_FAILED"
         error_message=""
+        [[ "${rc}" == "44" ]] && error_code="DR_RESTORE_POINT_NOT_FOUND"
         [[ "${rc}" == "45" ]] && error_code="DR_TARGET_NOT_READY"
         [[ "${rc}" == "46" ]] && error_code="DR_TEST_MATERIALIZATION_FAILED"
         [[ "${rc}" == "47" ]] && error_code="DR_GUEST_PREP_RUNTIME_UNAVAILABLE"
@@ -6769,7 +6776,8 @@ ftctl_dr_runtime_action() {
         if [[ "${rc}" == "49" ]]; then
           error_message="Guest preparation failed (exit $(ftctl_dr_runtime_state_get_from_path "${run_path}" guest_prep_exit_code)); diagnostic log: ${run_path}.guestprep.log"
         fi
-        local failed_step="test-session-restore-point-missing"
+        local failed_step="test-preparation-failed"
+        [[ "${rc}" == "44" || "${rc}" == "45" ]] && failed_step="test-session-restore-point-missing"
         [[ "${rc}" == "46" ]] && failed_step="test-materialization-failed"
         [[ "${rc}" -ge 47 ]] && failed_step="test-guest-preparation-failed"
         ftctl_dr_runtime_finalize_failed_test "${plan}" "${run}" "${run_path}" "${status_path}" \

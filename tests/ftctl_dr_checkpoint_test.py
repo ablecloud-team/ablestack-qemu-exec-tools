@@ -15,6 +15,79 @@ import dr_checkpoint as checkpoint
 from dr_checkpoint_store import storage_lock
 
 
+class RbdLockTest(unittest.TestCase):
+    class Busy(Exception):
+        pass
+
+    def setUp(self):
+        self.contract = {"planUuid": "plan", "disks": [{"provider": "RBD", "canonicalLocator": "rbd:pool/image"}]}
+        rados = mock.Mock(ObjectBusy=self.Busy)
+        self.cluster = rados.Rados.return_value
+        self.io = self.cluster.open_ioctx.return_value
+        modules = mock.patch.dict(sys.modules, rados=rados)
+        modules.start()
+        self.addCleanup(modules.stop)
+
+    def test_waits_for_publication_before_one_clone(self):
+        self.io.lock_exclusive.side_effect = [self.Busy(), self.Busy(), None]
+        clone = mock.Mock()
+        with mock.patch("dr_checkpoint_store.time.sleep") as sleep:
+            with storage_lock(self.contract, rbd_wait_seconds=30) as check:
+                check()
+                clone()
+        self.assertEqual(2, sleep.call_count)
+        clone.assert_called_once()
+        self.assertEqual(3, self.io.lock_exclusive.call_count)
+        first = self.io.lock_exclusive.call_args_list[0]
+        self.assertTrue(all(call == first for call in self.io.lock_exclusive.call_args_list))
+        self.io.unlock.assert_called_once_with(*first.args)
+
+    def test_timeout_does_not_unlock_another_owner(self):
+        self.io.lock_exclusive.side_effect = self.Busy()
+        with mock.patch("dr_checkpoint_store.time.monotonic", side_effect=[0, 30]):
+            with self.assertRaisesRegex(checkpoint.CheckpointError, "DR_CHECKPOINT_BUSY"):
+                with storage_lock(self.contract, rbd_wait_seconds=30):
+                    self.fail("entered while busy")
+        self.io.unlock.assert_not_called()
+        self.io.close.assert_called_once()
+        self.cluster.shutdown.assert_called_once()
+
+    def test_clone_timeout_is_reported_as_busy_for_selected_checkpoint(self):
+        runtime = Path(checkpoint.__file__).with_name("dr_runtime.sh").read_text()
+        body = runtime.split("ftctl_dr_runtime_materialize_test_artifacts() {", 1)[1]
+        script = body.split("<<'PY' || rc=$?\n", 1)[1].split("\nPY\n", 1)[0]
+        self.io.lock_exclusive.side_effect = self.Busy()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            session, spec, state = root / "session", root / "spec", root / "state"
+            ref = "ftctl:plan:producer:209"
+            session.write_text(json.dumps(dict(planUuid="plan", runUuid="run",
+                request=dict(checkpointExistingSealRequired=True),
+                restorePoint=dict(ref=ref, checkpointSequence=209))))
+            spec.write_text(json.dumps(dict(contractVersion=3, checkpointRef=ref, checkpointSequence=209,
+                disks=[dict(device="disk0", provider="RBD", canonicalLocator="rbd:pool/image")])))
+            args = ["-", str(session), str(root / "artifacts"), str(state), "now", str(spec), checkpoint.__file__]
+            with mock.patch.object(sys, "argv", args), mock.patch.object(sys, "path", sys.path.copy()), \
+                    mock.patch("shutil.which", return_value="/fake/rbd"), mock.patch("subprocess.run") as cmd, \
+                    mock.patch("dr_checkpoint_store.time.monotonic", side_effect=[0, 31]), \
+                    mock.patch("sys.stderr"), self.assertRaises(SystemExit) as exit_status:
+                exec(compile(script, "dr_runtime.sh:materialize", "exec"), {})
+            self.assertEqual(46, exit_status.exception.code)
+            self.assertIn("artifact_error_code=DR_CHECKPOINT_BUSY", state.read_text())
+            self.assertEqual(ref, json.loads(session.read_text())["restorePoint"]["ref"])
+            cmd.assert_not_called()
+            self.io.unlock.assert_not_called()
+
+    def test_default_and_non_contention_errors_are_immediate(self):
+        for exc, wait in [(self.Busy(), 0), (PermissionError(), 30)]:
+            self.io.lock_exclusive.side_effect = exc
+            with self.assertRaises(type(exc)):
+                with storage_lock(self.contract, rbd_wait_seconds=wait):
+                    self.fail("entered without ownership")
+        self.assertEqual(2, self.io.lock_exclusive.call_count)
+        self.io.unlock.assert_not_called()
+
+
 class SharedFileLockTest(unittest.TestCase):
     def test_checkpoint_waits_for_a_short_shared_storage_operation(self):
         with tempfile.TemporaryDirectory() as directory:

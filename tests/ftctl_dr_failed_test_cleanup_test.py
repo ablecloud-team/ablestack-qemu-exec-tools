@@ -20,7 +20,7 @@ class FailedTestCleanup(unittest.TestCase):
         self.sessions.mkdir(parents=True)
         self.path = self.sessions / 'test-run.json'
         self.session = {'planUuid': 'plan', 'runUuid': 'test-run', 'sessionId': 'plan:test-run',
-                        'testArtifacts': {'records': [{'type': 'rbd-clone',
+                        'testArtifacts': {'records': [{'type': 'rbd-clone', 'state': 'CREATED',
                          'clone': 'rbd:pool/base-ftctl-test-test-run', 'backing': 'rbd:pool/base',
                          'snapshot': 'retained', 'retainedCheckpoint': True}]}}
         self.path.write_text(json.dumps(self.session))
@@ -47,6 +47,13 @@ ftctl_dr_runtime_cleanup_test_session plan "$2" "$FTCTL_RUN_DIR/run.state" "$FTC
                               env={**os.environ, 'FTCTL_RUN_DIR': str(self.root),
                                    'PATH': str(self.bin) + ':' + os.environ['PATH']},
                               capture_output=True, text=True)
+
+    def test_lock_timeout_before_clone_never_removes_uncreated_artifact(self):
+        self.session['testArtifacts']['records'][0]['state'] = 'CREATING'
+        self.path.write_text(json.dumps(self.session))
+        result = self.cleanup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / 'calls').exists())
 
     def test_prepublication_failure_cleans_owned_clone(self):
         result = self.cleanup()
