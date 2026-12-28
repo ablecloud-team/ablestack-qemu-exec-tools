@@ -5166,7 +5166,11 @@ ftctl_dr_runtime_emit_state_json() {
     reconciliation_required="$([[ "${worker_identity_state}" == CONFLICT ]] && printf true || printf false)"
   fi
   scheduler_pid_alive="false"
-  if ftctl_dr_scheduler_active_worker_valid "${plan}" ""; then
+  # Recheck a transient read once for status only. All identity checks
+  # must still pass. Never use a cached heartbeat to assert liveness.
+  if ftctl_dr_scheduler_active_worker_valid "${plan}" "" ||
+      { [[ -f "$(ftctl_dr_scheduler_active_pid_path "${plan}")" ]] &&
+        sleep 0.05 && ftctl_dr_scheduler_active_worker_valid "${plan}" ""; }; then
     scheduler_pid_alive="true"
     scheduler_state="RUNNING"
     scheduler_health="HEALTHY"

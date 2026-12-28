@@ -723,6 +723,27 @@ ftctl_dr_scheduler_seed_relocated_baseline() {
   [[ "${checkpoint_state}" == "READY" || "${checkpoint_state}" == "TARGET_READY" ]] || return 2
   [[ -n "${checkpoint_ref}" && -n "${checkpoint_target_at}" ]] || return 2
 
+  # An automatic recovery may race a still-live worker. A verified NO_CHANGE
+  # cycle refers to an older physical seal. Keep its newer observation and
+  # avoid arming a second cycle. Never trust another worker's larger counter.
+  local observed_sequence
+  observed_sequence="$(ftctl_dr_runtime_state_get_from_path "${status_path}" latest_completed_checkpoint_sequence || true)"
+  if [[ "${observed_sequence}" =~ ^[1-9][0-9]*$ && "${observed_sequence}" -gt "${baseline}" &&
+        "$(ftctl_dr_runtime_state_get_from_path "${status_path}" scheduler_session_uuid)" == "${plan}" &&
+        -n "$(ftctl_dr_runtime_state_get_from_path "${status_path}" active_worker_run_uuid)" &&
+        "$(ftctl_dr_runtime_state_get_from_path "${status_path}" scheduler_lease_epoch)" =~ ^[1-9][0-9]*$ &&
+        "${checkpoint_ref}" == "ftctl:${plan}:"*":${baseline}" &&
+        "$(ftctl_dr_runtime_state_get_from_path "${status_path}" latest_completed_checkpoint_ref)" == "${checkpoint_ref}" &&
+        "$(ftctl_dr_runtime_state_get_from_path "${status_path}" latest_completed_checkpoint_publication)" == REUSED_VERIFIED &&
+        "$(ftctl_dr_runtime_state_get_from_path "${status_path}" latest_completed_effective_mode)" == NO_CHANGE &&
+        "$(ftctl_dr_runtime_state_get_from_path "${status_path}" latest_completed_checkpoint_state)" == READY &&
+        -n "$(ftctl_dr_runtime_state_get_from_path "${status_path}" latest_completed_target_durable_at)" ]] &&
+      ftctl_dr_scheduler_active_worker_valid "${plan}" "${plan}" &&
+      [[ "$(ftctl_dr_scheduler_active_value "${plan}" worker_run_uuid)" == "$(ftctl_dr_runtime_state_get_from_path "${status_path}" active_worker_run_uuid)" &&
+         "$(ftctl_dr_scheduler_active_value "${plan}" lease_epoch)" == "$(ftctl_dr_runtime_state_get_from_path "${status_path}" scheduler_lease_epoch)" ]]; then
+    return 0
+  fi
+
   ftctl_dr_scheduler_seed_resume_checkpoint "${plan}" "${baseline}" "${minimum}" \
     "$(ftctl_dr_runtime_state_get_from_path "${state_path}" run)" || return $?
 
@@ -773,6 +794,10 @@ ftctl_dr_scheduler_mark_resume_checkpoint_completed() {
 
 ftctl_dr_scheduler_write_heartbeat() {
   local plan="${1-}" session="${2-}" epoch="${3-}" run="${4-}" pid="${5-}" start_ticks="${6-}" now
+  # mktemp -t must use the destination filesystem. A cross-device mv
+  # from /tmp to /run can expose a partially copied PID or lease record.
+  local -x TMPDIR
+  TMPDIR="$(ftctl_dr_scheduler_dir "${plan}")" || return 1
   now="$(ftctl_now_iso8601)"
   ftctl_state_write_kv_all "$(ftctl_dr_scheduler_active_pid_path "${plan}")" \
     "pid=${pid}" \

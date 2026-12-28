@@ -91,3 +91,33 @@ jq '.request.password="private-value" | .request.accessToken="private-value"' "$
 ftctl_dr_runtime_redacted_profile_json "${tmp}/secret-profile.json" > "${tmp}/redacted.json"
 jq -e '.request.checkpointCycleToken == "plan-old:259" and .request.password == "REDACTED" and .request.accessToken == "REDACTED"' "${tmp}/redacted.json" >/dev/null
 echo 'relocated checkpoint identity and secret redaction: PASS'
+
+# Recovery of the same live owner must not rewind logical cycle 264 to seal 263.
+(
+  source "${ROOT}/lib/ftctl/dr_scheduler.sh"
+  source "${ROOT}/lib/ftctl/state.sh"
+  ftctl_dr_scheduler_active_worker_valid() { [[ "$2" == plan-live ]]; }
+  ftctl_dr_scheduler_active_value() {
+    case "$2" in worker_run_uuid) echo producer ;; lease_epoch) echo 3 ;; esac
+  }
+  ftctl_dr_scheduler_seed_resume_checkpoint() { touch "$tmp/seeded"; }
+  ftctl_dr_scheduler_update_state() { touch "$tmp/replaced"; }
+  jq '.request.checkpointRef="ftctl:plan-live:producer:263"' "${profile}" > "$tmp/live.json"
+  cat > "$tmp/live.state" <<'STATE'
+scheduler_session_uuid=plan-live
+scheduler_lease_epoch=3
+active_worker_run_uuid=producer
+latest_completed_checkpoint_sequence=264
+latest_completed_checkpoint_publication=REUSED_VERIFIED
+latest_completed_checkpoint_state=READY
+latest_completed_effective_mode=NO_CHANGE
+latest_completed_target_durable_at=2026-12-28T20:09:41+09:00
+latest_completed_checkpoint_ref=ftctl:plan-live:producer:263
+STATE
+  ftctl_dr_scheduler_seed_relocated_baseline plan-live "$tmp/live.json" "$state" "$tmp/live.state" 263 264
+  [[ ! -e "$tmp/seeded" && ! -e "$tmp/replaced" ]]
+  sed -i 's/scheduler_lease_epoch=3/scheduler_lease_epoch=2/' "$tmp/live.state"
+  ftctl_dr_scheduler_seed_relocated_baseline plan-live "$tmp/live.json" "$state" "$tmp/live.state" 263 264
+  [[ -f "$tmp/seeded" && -f "$tmp/replaced" ]]
+)
+echo 'ftctl DR verified reuse live recovery: PASS'
