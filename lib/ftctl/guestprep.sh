@@ -133,16 +133,9 @@ PY
 }
 
 ftctl_guestprep_inspect_nutanix_disk() (
-  local disk="$1" format="$2" mapped="" inspection
-  command -v virt-inspector >/dev/null || return 47
-  if [[ "$disk" == rbd:* ]]; then
-    mapped="$(rbd map --read-only "${disk#rbd:}")" || return 47
-    trap 'rbd unmap "$mapped" >/dev/null 2>&1 || true' EXIT
-    disk="$mapped"
-    format=raw
-  fi
-  [[ -b "$disk" || -f "$disk" ]] || return 48
-  inspection="$(LIBGUESTFS_BACKEND=direct timeout 180 virt-inspector --format="$format" -a "$disk")" || return 48
+  local disk="$1" format="$2" inspection
+  [[ "$disk" != rbd:* ]] || format=raw
+  inspection="$(ftctl_guestprep_isolated_disk inspect "$disk" "$format")" || return 48
   python3 -c '
 import json, sys
 from xml.etree import ElementTree
@@ -243,8 +236,71 @@ ftctl_guestprep_preflight_test_session() {
     "updated_at=$(ftctl_now_iso8601)"
 }
 
+# Never expose guest PVs to host udev/LVM. An inactive guest LV can have the
+# same /dev/VG/LV name as a live VM. Even a read-only XFS mount can replay a log.
+ftctl_guestprep_isolated_disk() (
+  local action="$1" disk="$2" format="$3" socket_dir="" server="" script attempt
+  local -a mode=()
+  umask 077
+  export LIBGUESTFS_BACKEND=direct
+  unset LIBGUESTFS_BACKEND_SETTINGS
+  case "$action" in
+    inspect) mode+=(--read-only) ;;
+    prepare) ;;
+    *) return 47 ;;
+  esac
+  if [[ "$disk" == rbd:* ]]; then
+    [[ "$format" == raw && "$disk" =~ ^rbd:[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+){1,2}$ ]] || return 63
+    socket_dir="$(mktemp -d /tmp/ftctl-guest.XXXXXXXX)" || return 47
+    trap 'if [[ -n "$server" ]]; then kill "$server" 2>/dev/null || :; wait "$server" 2>/dev/null || :; fi
+          rm -f -- "$socket_dir/disk.sock"; rmdir -- "$socket_dir" || :' EXIT
+    trap 'exit 47' HUP INT TERM
+    qemu-nbd --persistent --shared=2 --socket="$socket_dir/disk.sock" --format=raw --cache=none "${mode[@]}" "$disk" &
+    server=$!
+    for ((attempt=0;attempt<200;attempt++)); do
+      kill -0 "$server" 2>/dev/null || return 47
+      [[ ! -S "$socket_dir/disk.sock" ]] || break
+      sleep 0.1
+    done
+    [[ -S "$socket_dir/disk.sock" ]] || return 47
+    disk="nbd://?socket=$socket_dir/disk.sock"
+  else
+    [[ "$disk" == /* && -f "$disk" && ( "$format" == raw || "$format" == qcow2 ) ]] || return 63
+  fi
+  if [[ "$action" == inspect ]]; then
+    timeout -k 10 180 virt-inspector --format="$format" -a "$disk"
+  else
+    script="$(dirname "${BASH_SOURCE[0]}")/guestprep-initramfs.sh"
+    [[ -r "$script" ]] || return 47
+    # Only the fixed guest program is sent to the appliance, never a host path
+    # derived from the guest filesystem.
+    local program
+    program="$(cat "$script")" || return 47
+    [[ -n "$program" ]] || return 47
+    timeout -k 15 480 virt-customize --no-network --no-logfile --format "$format" -a "$disk" -m 2048 \
+      --run-command "FTCTL_IN_APPLIANCE=1 /bin/bash -se <<'FTCTL_GUEST_END'
+$program
+FTCTL_GUEST_END"
+  fi
+)
+
+ftctl_guestprep_linux() (
+  local manifest="$1" run_path="$2" purpose="$3" disk format run rc=0
+  umask 077
+  disk="$(jq -er '.disks[0].transfer.target_path' "$manifest")" || return 63
+  format="$(jq -er '.disks[0].storage.format // .target.format' "$manifest")" || return 63
+  if [[ "$purpose" == test && "$disk" == rbd:* ]]; then
+    run="$(jq -er '.runUuid | select(length > 0)' "$manifest")" || return 63
+    [[ "$disk" == *"-ftctl-test-$run" ]] || return 63
+  fi
+  # No host-mount fallback, including on inspection or appliance failure.
+  ftctl_guestprep_isolated_disk prepare "$disk" "$format" >>"${run_path}.guestprep.log" 2>&1 || rc=$?
+  printf 'isolated Linux guest preparation exit=%s\n' "$rc" >>"${run_path}.guestprep.log"
+  return "$rc"
+)
+
 ftctl_guestprep_detect_family() {
-  local manifest_path="${1-}" explicit family root_path storage_type mapped=""
+  local manifest_path="${1-}" explicit family root_path format
   explicit="$(jq -r '.source.vm.guestFamily // .source.vm.guestId // ""' "${manifest_path}" 2>/dev/null || true)"
   case "${explicit,,}" in
     *windows*) printf 'windows\n'; return 0 ;;
@@ -252,14 +308,10 @@ ftctl_guestprep_detect_family() {
   esac
 
   root_path="$(jq -r '.disks[0].transfer.target_path // ""' "${manifest_path}" 2>/dev/null || true)"
-  storage_type="$(jq -r '.target.storage.type // "file"' "${manifest_path}" 2>/dev/null || true)"
-  if [[ "${storage_type}" == "rbd" && "${root_path}" == rbd:* ]]; then
-    mapped="$(rbd map "${root_path#rbd:}" 2>/dev/null || true)"
-    [[ -n "${mapped}" ]] && root_path="${mapped}"
-  fi
+  format="$(jq -r '.disks[0].storage.format // .target.format // "qcow2"' "$manifest_path")"
   family=""
-  if command -v virt-inspector >/dev/null 2>&1 && [[ -n "${root_path}" ]]; then
-    family="$(virt-inspector -a "${root_path}" 2>/dev/null | python3 -c '
+  if [[ -n "$root_path" ]]; then
+    family="$(ftctl_guestprep_isolated_disk inspect "$root_path" "$format" 2>/dev/null | python3 -c '
 import sys, xml.etree.ElementTree as ET
 try:
     root = ET.parse(sys.stdin).getroot()
@@ -269,7 +321,6 @@ except Exception:
     print("")
 ' || true)"
   fi
-  [[ -n "${mapped}" ]] && rbd unmap "${mapped}" >/dev/null 2>&1 || true
   [[ -n "${family}" ]] || family="unknown"
   printf '%s\n' "${family}"
 }
@@ -380,8 +431,7 @@ PY
   (umask 077; : > "${run_path}.guestprep.log")
   case "${family}" in
     linux)
-      env V2K_LIB_DIR="${v2k_dir}" V2K_WORKDIR="${artifacts_dir}" V2K_MANIFEST="${manifest}" V2K_JSON_OUT=1 V2K_EVENTS_LOG="${run_path}.guestprep.log" \
-        bash -c 'source "$1/engine.sh"; v2k_linux_bootstrap_initramfs "$2"' _ "${v2k_dir}" "${manifest}" || rc=$?
+      ftctl_guestprep_linux "$manifest" "$run_path" test || rc=$?
       ;;
     windows)
       winpe_iso="$(ftctl_guestprep_resolve_winpe_iso "${v2k_dir}")" || return 47
@@ -445,8 +495,7 @@ ftctl_guestprep_prepare_and_start() {
   if ftctl_guestprep_conversion_required "${session_path}"; then
     case "${family}" in
       linux)
-        env V2K_LIB_DIR="${v2k_dir}" V2K_WORKDIR="${artifacts_dir}" V2K_MANIFEST="${manifest}" V2K_JSON_OUT=1 \
-          bash -c 'source "$1/engine.sh"; v2k_linux_bootstrap_initramfs "$2"' _ "${v2k_dir}" "${manifest}" || rc=$?
+        ftctl_guestprep_linux "$manifest" "$run_path" test || rc=$?
         ;;
       windows)
         winpe_iso="$(ftctl_guestprep_resolve_winpe_iso "${v2k_dir}")" || return 47
@@ -576,8 +625,7 @@ ftctl_guestprep_prepare_cutover_target() {
   family="$(ftctl_guestprep_detect_family "${manifest}")"
   case "${family}" in
     linux)
-      env V2K_LIB_DIR="${v2k_dir}" V2K_WORKDIR="${workdir}" V2K_MANIFEST="${manifest}" V2K_JSON_OUT=1 \
-        bash -c 'source "$1/engine.sh"; v2k_linux_bootstrap_initramfs "$2"' _ "${v2k_dir}" "${manifest}" || rc=$?
+      ftctl_guestprep_linux "$manifest" "$run_path" cutover || rc=$?
       ;;
     windows)
       winpe_iso="$(ftctl_guestprep_resolve_winpe_iso "${v2k_dir}")" || return 47
