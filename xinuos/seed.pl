@@ -41,6 +41,15 @@ my $name=read_value("$m/local-hostname.txt",255);
 for ($id,$name) {s/\r?\n\z//;}
 die "invalid instance\n" unless $id =~ /\A[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\z/;
 die "invalid hostname\n" unless $name =~ /\A[A-Za-z][A-Za-z0-9-]{0,62}\z/;
+# SCO_SV uname rejects nodenames longer than eight bytes. Use a stable
+# alias per instance rather than silently leaving the build VM name.
+if (length($name)>8 && read_value('FAMILY',32) =~ /^openserver/) {
+    require lib;
+    lib->import($base);
+    require Digest::SHA::PurePerl;
+    $name=substr($name,0,2).substr(Digest::SHA::PurePerl::sha256_hex("$id:$name"),0,6);
+    print "OpenServer short name=$name\n";
+}
 my $old=-f 'instance' ? read_value('instance',100) : '';
 die "different instance, provisioning disabled\n" if $old && $old ne $id;
 if (!$old) {
