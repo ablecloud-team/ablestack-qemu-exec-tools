@@ -29,6 +29,10 @@ awk -v idx="$slice" -v off="$start" -v size="$sectors" '
   $1 == 15 && $2 == "0xf" && $4 == off + size && $5 == 2048 {reserved=1}
   END {exit !(roots==1 && ok && (idx==2 || reserved))}' table || { echo 'Not the expanded reference VTOC'; exit 0; }
 capacity() {
+    if test "$slice" = 2; then
+        df -v / | awk '$1=="/" && $2=="/dev/root" {printf "%.0f\n", $3/2}'
+        return
+    fi
     df -k / | awk '$1=="/dev/root" && $NF=="/" {print $2}'
 }
 actual=`capacity`

@@ -22,7 +22,7 @@ case "${1:---check}" in
         chmod 500 "$dest/$name.new"
         mv -f "$dest/$name.new" "$dest/$name"
     done
-    if test "$os" = unixware; then
+    if test -d /etc/rc2.d; then
         hook=/etc/rc2.d/S98ablegrow
         if test -f "$hook" && ! grep -q '^# ABLESTACK Xinuos root growth$' "$hook"; then exit 1; fi
         echo '#!/bin/sh' > "$hook.new"
