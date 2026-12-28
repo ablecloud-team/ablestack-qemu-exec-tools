@@ -36,9 +36,25 @@ def read_file(path):
     return data
 
 
+def solaris10_media(inventory):
+    # A stale ATA node may stall the entire guest during a mount probe.
+    # Use only live QEMU optical drives and probe p0 once per drive.
+    # Size can be reported as zero after unmount even with media present.
+    for block in re.split(r'(?m)^(?=c[0-9]+t[0-9]+d[0-9]+\s+Soft Errors:)', inventory):
+        dev = re.match(r'(c[0-9]+t[0-9]+d[0-9]+)\s+Soft Errors:', block)
+        if dev and re.search(r'Product:\s+QEMU DVD-ROM\s', block):
+            yield '/dev/dsk/' + dev[1] + 'p0'
+
+
+def config_devices():
+    if os.uname().release == '5.10':
+        return solaris10_media(command('/usr/bin/iostat', '-En'))
+    return sorted(glob.glob('/dev/dsk/*p0') + glob.glob('/dev/dsk/*s2'))
+
+
 def config_drive():
     MOUNT.mkdir(exist_ok=True, mode=0o700)
-    for dev in sorted(glob.glob('/dev/dsk/*p0') + glob.glob('/dev/dsk/*s2')):
+    for dev in config_devices():
         try:
             command('/usr/sbin/mount', '-F', 'hsfs', '-o', 'ro,nosuid', dev, str(MOUNT))
         except sp.CalledProcessError:
