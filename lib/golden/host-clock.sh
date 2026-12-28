@@ -30,12 +30,16 @@ probe(){
 }
 restore(){
     [[ -f $dir/original ]] || die 'missing saved configuration'
-    cp -p "$dir/original" "$conf"
+    if [[ -f $dir/vendor-default ]];then
+        rm -f "$conf"
+    else
+        cp -p "$dir/original" "$conf"
+    fi
     rm -f "$drop" /dev/ablestack-kvm-clock
     systemctl daemon-reload
     if [[ -f $dir/inactive ]];then systemctl stop "$unit";else systemctl restart "$unit";fi
     if [[ -f $dir/disabled ]];then systemctl disable "$unit";fi
-    rm -f "$dir"/{inactive,disabled,original} "$helper"
+    rm -f "$dir"/{inactive,disabled,original,vendor-default} "$helper"
 }
 case ${1:-} in
     probe) probe; exit;;
@@ -53,7 +57,13 @@ case ${1:-} in
         ;;
     *) die 'use enable-step (allows backward steps), status or restore';;
 esac
-[[ -f $conf && ! -L $conf ]] || die 'install chrony first and check configuration'
+# SLES 16 reads the vendor file only while the local override is absent.
+source_conf=$conf
+if [[ $conf == /etc/chrony.conf && ! -e $conf && ! -L $conf ]] &&
+   grep -Eq '^ID="?sles"?$' /etc/os-release;then
+    source_conf=/usr/etc/chrony.conf
+fi
+[[ -f $source_conf && ! -L $source_conf ]] || die 'install chrony first and check configuration'
 for svc in systemd-timesyncd ntpd ntp ntpsec;do
     if systemctl is-active -q "$svc";then die "stop conflicting service $svc first";fi
 done
@@ -64,7 +74,8 @@ if [[ -f $dir/original ]];then
 else
     systemctl is-active -q "$unit" || touch "$dir/inactive"
     systemctl is-enabled -q "$unit" || touch "$dir/disabled"
-    cp -p "$conf" "$dir/original"
+    cp -p "$source_conf" "$dir/original"
+    if [[ $source_conf != "$conf" ]];then touch "$dir/vendor-default";fi
 fi
 trap 'trap - ERR; restore; exit 1' ERR
 if [[ ! $0 -ef $helper ]];then install -m 0755 "$0" "$helper";fi

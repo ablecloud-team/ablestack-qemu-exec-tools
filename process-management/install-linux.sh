@@ -79,4 +79,16 @@ fi
 if [[ -f "$SOURCE/install-actions-linux.sh" ]]; then
     PROCESS_PYTHON="$PYTHON" bash "$SOURCE/install-actions-linux.sh"
 fi
+# SLES 16 ships the default RPC filter in /usr/etc. The service reads the
+# local override second. Never edit the package file or overwrite a local file.
+vendor=/usr/etc/sysconfig/qemu-ga
+local_ga=/etc/sysconfig/qemu-ga
+if [[ $ID == sles && -f $vendor && ! -e $local_ga ]]; then
+    [[ ! -L $local_ga && ! -L $vendor && ! -L /etc/sysconfig ]] || fail 'Unsafe QGA sysconfig path'
+    unsafe=$(find "$vendor" /etc/sysconfig -maxdepth 0 \( ! -uid 0 -o -perm /022 \) -print) || fail 'Cannot inspect QGA sysconfig permissions'
+    [[ -d /etc/sysconfig && -z $unsafe ]] || fail 'Unsafe QGA sysconfig permissions'
+    systemctl cat qemu-guest-agent | grep -E '^EnvironmentFile=-?/etc/sysconfig/qemu-ga$' >/dev/null || fail 'Local QGA override is unsupported'
+    (set -C; umask 022; cat "$vendor" >"$local_ga") || fail 'Cannot initialize QGA override'
+    if command -v restorecon >/dev/null; then restorecon "$local_ga"; fi
+fi
 exec "$PYTHON" "$TARGET/process_policy.py" --policy process-management --apply --json
