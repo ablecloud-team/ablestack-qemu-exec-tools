@@ -11,18 +11,25 @@ mkdir -p "$output"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
-for family in rocky almalinux oraclelinux centosstream fedora ubuntu debian; do
+for family in rhel sles rocky almalinux oraclelinux centosstream fedora ubuntu debian; do
     root="$stage/$family"
     mkdir -p "$root/packages"
-    cp -a "$packages/$family/." "$root/packages/"
+    case "$family" in
+        rhel|sles) ;; # Use entitled repositories on the guest, never redistribute subscription content.
+        *) cp -a "$packages/$family/." "$root/packages/" ;;
+    esac
     bash "$repo/scripts/stage-process-repair.sh" "$root"
     install -m 0755 "$repo/scripts/install-guest-process-linux.sh" "$root/install-linux.sh"
     install -m 0755 "$repo/lib/golden/host-clock.sh" "$root/host-clock.sh"
     mkdir "$root/golden"
     install -m 0644 "$repo/lib/golden/"{configure.py,DataSourceCloudStack.py,lease.sh} "$root/golden/"
     printf '%s\n' "$family" > "$root/FAMILY"
-    printf 'ABLESTACK Tools offline guest installer for %s. Run: sudo bash install-linux.sh\n' "$family" > "$root/README.txt"
-    echo 'Fedora 44-45 / CentOS Stream 9-10 / Oracle Linux 8-10 / AlmaLinux 8-10 / Rocky 10 / Ubuntu 26.04 / Debian 13 image builders only: sudo bash install-linux.sh --golden-image' >> "$root/README.txt"
+    if [[ $family == rhel || $family == sles ]]; then
+        printf 'ABLESTACK Tools for %s. Configure signed vendor repositories or preinstall dependencies. Run sudo bash install-linux.sh\n' "$family" > "$root/README.txt"
+    else
+        printf 'ABLESTACK Tools offline guest installer for %s. Run: sudo bash install-linux.sh\n' "$family" > "$root/README.txt"
+    fi
+    echo 'RHEL 8-10 / SLES 15 SP7 and 16.0-16.1 / Fedora 44-45 / CentOS Stream 9-10 / Oracle Linux 8-10 / AlmaLinux 8-10 / Rocky 10 / Ubuntu 26.04 / Debian 13 image builders only: sudo bash install-linux.sh --golden-image' >> "$root/README.txt"
     echo "Mandatory dedicated KVM PHC mode requires chrony and ptp_kvm. Allows backward clock steps. Run sudo bash host-clock.sh enable-step, status or restore." >> "$root/README.txt"
     (cd "$root" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$stage/checksums-$family"
     mv "$stage/checksums-$family" "$root/SHA256SUMS"

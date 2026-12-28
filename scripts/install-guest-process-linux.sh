@@ -18,6 +18,10 @@ fi
 # shellcheck source=/dev/null
 source /etc/os-release
 case "${ID:-}:${VERSION_ID:-}" in
+    rhel:8.*|rhel:9.*|rhel:10.*)
+        [[ $VERSION_ID =~ ^(8|9|10)\.[0-9]+$ ]] || fail "Invalid RHEL version"
+        family=rhel; version=$VERSION_ID ;;
+    sles:15.7|sles:16.0|sles:16.1) family=sles; version=$VERSION_ID ;;
     fedora:44|fedora:45) family=fedora; version=$VERSION_ID ;;
     centos:9|centos:10)
         [[ ${NAME:-} == "CentOS Stream" ]] || fail 'Expected CentOS Stream'
@@ -38,14 +42,14 @@ esac
 [[ -f "$here/SHA256SUMS" ]] || fail 'ISO checksum manifest missing'
 (cd "$here" && sha256sum -c --status SHA256SUMS) || fail 'ISO payload checksum mismatch'
 [[ -r "$here/FAMILY" && $(cat "$here/FAMILY") == "$family" ]] || fail "Wrong Tools ISO for $family"
-if $golden && [[ $family != fedora && $family != centosstream && $family != oraclelinux && $family != almalinux && "$family:$version" != rocky:10 && "$family:$version" != ubuntu:26.04 && "$family:$version" != debian:13 ]]; then
-    fail 'Golden mode supports Fedora 44-45, CentOS Stream 9-10, Oracle Linux 8-10, AlmaLinux 8-10, Rocky 10, Ubuntu 26.04 and Debian 13 only'
+if $golden && [[ $family != rhel && $family != sles && $family != fedora && $family != centosstream && $family != oraclelinux && $family != almalinux && "$family:$version" != rocky:10 && "$family:$version" != ubuntu:26.04 && "$family:$version" != debian:13 ]]; then
+    fail 'Golden mode supports RHEL 8-10, SLES 15 SP7 and 16.0-16.1, Fedora 44-45, CentOS Stream 9-10, Oracle Linux 8-10, AlmaLinux 8-10, Rocky 10, Ubuntu 26.04 and Debian 13 only'
 fi
 repo="$here/packages/$version"
-[[ -d "$repo" ]] || fail "Offline payload missing for $family $version"
+[[ $family == rhel || $family == sles || -d "$repo" ]] || fail "Offline payload missing for $family $version"
 
 python_ready() {
-    for candidate in python3 python3.9; do
+    for candidate in python3 python3.9 python3.11; do
         if command -v "$candidate" >/dev/null && "$candidate" -c 'import sys; assert sys.version_info >= (3, 8)' 2>/dev/null; then
             return 0
         fi
@@ -53,7 +57,38 @@ python_ready() {
     return 1
 }
 need_qga=false
-if [[ "$family" == fedora || "$family" == rocky || "$family" == centosstream || "$family" == oraclelinux || "$family" == almalinux ]]; then
+if [[ $family == rhel || $family == sles ]]; then
+    packages=(qemu-guest-agent chrony)
+    if ! python_ready; then
+        case "$family:$version" in
+            rhel:8.*) packages+=(python39) ;;
+            sles:15.7) packages+=(python311) ;;
+            *) packages+=(python3) ;;
+        esac
+    fi
+    if $golden; then
+        packages+=(cloud-init wget)
+        if [[ $family == rhel ]]; then
+            packages+=(cloud-utils-growpart xfsprogs NetworkManager)
+        else
+            packages+=(growpart e2fsprogs)
+        fi
+    fi
+    if command -v getenforce >/dev/null && [[ $(getenforce) != Disabled ]]; then
+        packages+=(policycoreutils policycoreutils-python-utils)
+    fi
+    missing=()
+    for pkg in "${packages[@]}"; do
+        rpm -q "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+    done
+    if (( ${#missing[@]} )); then
+        if [[ $family == rhel ]]; then
+            dnf -y --setopt='*.gpgcheck=1' install "${missing[@]}" || fail 'Check signed RHEL BaseOS and AppStream repositories'
+        else
+            zypper --non-interactive install --no-recommends "${missing[@]}" || fail 'Check registered SLES modules and repositories'
+        fi
+    fi
+elif [[ "$family" == fedora || "$family" == rocky || "$family" == centosstream || "$family" == oraclelinux || "$family" == almalinux ]]; then
     rpm -q qemu-guest-agent >/dev/null 2>&1 || need_qga=true
     packages=()
     if $golden && [[ $family == fedora ]]; then

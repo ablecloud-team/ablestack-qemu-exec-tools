@@ -42,7 +42,8 @@ def plan(family, version, python_dir):
         cfg += "datasource:\n  CloudStack:\n    max_wait: 35\n    timeout: 5\n"
     elif (fedora or stream or
           (family == "rocky" and version.startswith("10.")) or
-          (family in ("almalinux", "ol") and version.startswith(("8.", "9.", "10.")))):
+          (family == "sles" and version in ("15.7", "16.0", "16.1")) or
+          (family in ("almalinux", "ol", "rhel") and version.startswith(("8.", "9.", "10.")))):
         # Fedora merges sbin into bin. Keep the no-symlink write policy.
         lease = Path("/usr/local/bin" if fedora else "/usr/local/sbin") / "ablestack-cloudstack-lease"
         files[lease] = (
@@ -52,7 +53,7 @@ def plan(family, version, python_dir):
             HEADER + DROPIN.replace("/usr/local/sbin/ablestack-cloudstack-lease", str(lease)), 0o644)
         cfg += "datasource:\n  CloudStack:\n    max_wait: 35\n    timeout: 5\n"
     elif (family, version) != ("ubuntu", "26.04"):
-        raise SystemExit("Golden mode supports Fedora 44-45, CentOS Stream 9-10, Oracle Linux 8-10, AlmaLinux 8-10, Rocky 10, Ubuntu 26.04 and Debian 13 only")
+        raise SystemExit("Golden mode supports RHEL 8-10, SLES 15 SP7 and 16.0-16.1, Fedora 44-45, CentOS Stream 9-10, Oracle Linux 8-10, AlmaLinux 8-10, Rocky 10, Ubuntu 26.04 and Debian 13 only")
     files[Path("/etc/cloud/ds-identify.cfg")] = ("policy: enabled\n", 0o644)
     files[Path("/etc/cloud/cloud.cfg.d/99-ablestack-golden.cfg")] = (HEADER + cfg, 0o644)
     return files
@@ -85,7 +86,7 @@ def main():
     required = ["cloud-init", "growpart", "wget"]
     if family == "fedora":
         required.extend(["nmcli", "curl", "btrfs"])
-    elif family in ("rocky", "almalinux", "ol", "centos"):
+    elif family in ("rocky", "almalinux", "ol", "centos", "rhel"):
         required.extend(["nmcli", "curl", "xfs_growfs"])
     else:
         required.append("resize2fs")

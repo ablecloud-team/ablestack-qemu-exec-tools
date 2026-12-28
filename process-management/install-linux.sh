@@ -13,6 +13,7 @@ command -v systemctl >/dev/null || fail 'OFFLINE_PREREQUISITE_MISSING: systemd'
 PYTHON=python3
 if ! command -v "$PYTHON" >/dev/null || ! "$PYTHON" -c 'import sys; assert sys.version_info >= (3, 8)' 2>/dev/null; then
     PYTHON=python3.9
+    if ! command -v "$PYTHON" >/dev/null; then PYTHON=python3.11; fi
     command -v "$PYTHON" >/dev/null || fail 'OFFLINE_PREREQUISITE_MISSING: Python 3.8+'
 fi
 [[ -r /etc/os-release ]] || fail 'OS identity unavailable'
@@ -21,7 +22,7 @@ fi
 source /etc/os-release
 if [[ ${ID:-} == centos && ${NAME:-} != "CentOS Stream" ]]; then exit 2; fi
 case "${ID:-}:${VERSION_ID:-}" in
-    fedora:44|fedora:45|centos:9|centos:10|ol:8.*|ol:9.*|ol:10.*|almalinux:8.*|almalinux:9.*|almalinux:10.*|rocky:8*|rocky:9*|rocky:10*|ubuntu:22.04|ubuntu:24.04|ubuntu:26.04|debian:12|debian:13) ;;
+    rhel:8.*|rhel:9.*|rhel:10.*|sles:15.7|sles:16.0|sles:16.1|fedora:44|fedora:45|centos:9|centos:10|ol:8.*|ol:9.*|ol:10.*|almalinux:8.*|almalinux:9.*|almalinux:10.*|rocky:8*|rocky:9*|rocky:10*|ubuntu:22.04|ubuntu:24.04|ubuntu:26.04|debian:12|debian:13) ;;
     *) fail 'Unsupported Linux repair target' ;;
 esac
 systemctl is-active --quiet qemu-guest-agent || fail 'QGA must already be installed and running; use distribution offline media first'

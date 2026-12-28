@@ -7,6 +7,17 @@ from lib.golden.configure import apply, plan
 
 
 class GoldenTests(unittest.TestCase):
+    def test_rhel_and_sles_configdrive_and_root_growth(self):
+        for family, versions in (("rhel", ("8.10", "9.9", "10.3")), ("sles", ("15.7", "16.0", "16.1"))):
+            for version in versions:
+                files = plan(family, version, Path("/test"))
+                cfg = files[Path("/etc/cloud/cloud.cfg.d/99-ablestack-golden.cfg")][0]
+                self.assertIn("ConfigDrive", cfg)
+                self.assertIn("resize_rootfs: true", cfg)
+        for family, version in (("rhel", "7.9"), ("sles", "15.6"), ("opensuse-leap", "16.1")):
+            with self.assertRaises(SystemExit):
+                plan(family, version, Path("/test"))
+
     def test_supported_profiles(self):
         ubuntu = plan("ubuntu", "26.04", Path("/test"))
         rocky = plan("rocky", "10.3", Path("/test"))
