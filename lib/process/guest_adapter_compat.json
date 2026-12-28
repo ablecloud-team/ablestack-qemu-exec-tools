@@ -483,7 +483,7 @@
       "id": "solaris-v2-action",
       "profile": "solaris-action",
       "sha256": {
-        "process_action_solaris.py": "f35ec0f3018270b879a05613c0c4a3cdd7bd1725200d40f237b4378c077aefb4"
+        "process_action_solaris.py": "4c5f3b2882a82641d08330c30ea203dbbc2e1a395c9dcc5ee8800211dc868360"
       }
     }
   ]
