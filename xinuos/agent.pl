@@ -65,13 +65,17 @@ sub snapshot {
     my @rows;
     my $trunc=$no;
     my $live=alive();
-    open(my $f,'ps -e -o pid,ppid,uid,comm |') or die;
+    my $ps=$family eq 'openserver' ? 'ps -e -o pid,ppid,uid,comm |' : 'ps -e -o pid,ppid,user,comm |';
+    open(my $f,$ps) or die;
     while (<$f>) {
         next unless /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(?:\S*\/)?([A-Za-z0-9_.+-]+)/;
         my ($p,$parent,$owner,$name)=(0+$1,0+$2,"$3","$4");
         next if !$p;
-        my $account = getpwuid($owner);
-        $owner = defined($account) ? "$account" : "$owner";
+        if ($family eq 'openserver') {
+            next unless $owner =~ /^\d+$/;
+            my $account = getpwuid($owner);
+            $owner = defined($account) ? "$account" : "$owner";
+        }
         if (@rows>=350) {$trunc=$yes;next}
         my $mine=$live && $worker==$p && $parent==$$ && $name eq 'sleep';
         # COM2 is rate limited. Carry shared identity fields once per response.

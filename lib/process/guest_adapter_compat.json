@@ -538,17 +538,17 @@
       }
     },
     {
-      "id": "xinuos-b96526c8a72b-read",
+      "id": "xinuos-edc4d499f276-read",
       "profile": "xinuos-read",
       "sha256": {
-        "agent.pl": "b96526c8a72b3d1328ca2c0e3c21349fe8faa89e716f806b7485936e4a4d91e5"
+        "agent.pl": "edc4d499f2762546fb69d2139001d7240351069c3999ab9b7998ffc72ae2276d"
       }
     },
     {
-      "id": "xinuos-b96526c8a72b-action",
+      "id": "xinuos-edc4d499f276-action",
       "profile": "xinuos-action",
       "sha256": {
-        "agent.pl": "b96526c8a72b3d1328ca2c0e3c21349fe8faa89e716f806b7485936e4a4d91e5"
+        "agent.pl": "edc4d499f2762546fb69d2139001d7240351069c3999ab9b7998ffc72ae2276d"
       }
     }
   ]

@@ -16,7 +16,9 @@ case "${1:---check}" in
   --install)
     test "`id -u`" = 0 || exit 1
     # OpenServer does not always provision a non-login nobody account.
-    if test "$os" = openserver && ! id nobody >/dev/null 2>&1; then
+    if id nobody >/dev/null 2>&1; then
+        :
+    elif test "$os" = openserver; then
         test -x /bin/false
         useradd -d /nonexistent -s /bin/false nobody
         passwd -l nobody
