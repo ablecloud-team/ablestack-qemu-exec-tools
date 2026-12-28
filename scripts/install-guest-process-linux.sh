@@ -59,7 +59,7 @@ python_ready() {
 need_qga=false
 if [[ $family == rhel || $family == sles ]]; then
     packages=(qemu-guest-agent chrony)
-    if ! python_ready; then
+    if ! python_ready || [[ $family:$version == sles:15.7 && ! -x /usr/bin/python3.11 ]]; then
         case "$family:$version" in
             rhel:8.*) packages+=(python39) ;;
             sles:15.7) packages+=(python311) ;;

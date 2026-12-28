@@ -59,6 +59,10 @@ if command -v getenforce >/dev/null && [[ "$(getenforce)" != Disabled ]]; then
     fi
     restorecon -R /var/lib/qemu-ga/ablestack-process-probe || fail 'SELinux probe labeling failed'
 fi
+if [[ $ID:$VERSION_ID == sles:15.7 ]]; then
+    PYTHON=/usr/bin/python3.11
+    "$PYTHON" -I -c 'import signal; assert hasattr(signal, "pidfd_send_signal")' || fail 'SLES 15 SP7 requires python311'
+fi
 collector="$SOURCE/process_list_linux.py"
 [[ -f "$collector" ]] || collector="$SOURCE/../lib/process/process_list_linux.py"
 [[ -f "$collector" ]] || fail 'Linux process collector missing'
@@ -78,6 +82,13 @@ else
 fi
 if [[ -f "$SOURCE/install-actions-linux.sh" ]]; then
     PROCESS_PYTHON="$PYTHON" bash "$SOURCE/install-actions-linux.sh"
+fi
+flag=/usr/libexec/ablestack-qemu-exec-tools/process/use-python311
+[[ ! -L $flag ]] || fail 'Symlinked interpreter flag'
+if [[ $ID:$VERSION_ID == sles:15.7 ]]; then
+    install -o root -g root -m 0644 /dev/null "$flag"
+else
+    rm -f -- "$flag"
 fi
 # SLES 16 ships the default RPC filter in /usr/etc. The service reads the
 # local override second. Never edit the package file or overwrite a local file.
