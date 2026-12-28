@@ -550,6 +550,34 @@
       "sha256": {
         "agent.pl": "edc4d499f2762546fb69d2139001d7240351069c3999ab9b7998ffc72ae2276d"
       }
+    },
+    {
+      "id": "host-696121b258ac-52311063032-windows-read",
+      "profile": "windows-read",
+      "sha256": {
+        "ProcessList.ps1": "b64869b5fe0ca9084100c80eea91ed72ab2944f5f8a4b87ec9358b18aefe7c3e",
+        "AbleProcessIdentity.dll": "a3c93f5fb4749ed3cb2a6b28ca075ec528b86bc42322e1da50bc1fbd098d5ec8"
+      }
+    },
+    {
+      "id": "host-696121b258ac-52311063032-windows-action",
+      "profile": "windows-action",
+      "sha256": {
+        "ProcessAction.ps1": "aff47d621639be6aa6d766e9fdd4990459c21155d56a016eabac068c3a1207af",
+        "AbleProcessAction.dll": "b13e75efa4a988954c20fe0cb78b739bb5eae5d492341abdc55f01adaf89960d",
+        "AbleProcessIdentity.dll": "a3c93f5fb4749ed3cb2a6b28ca075ec528b86bc42322e1da50bc1fbd098d5ec8"
+      }
+    },
+    {
+      "id": "host-696121b258ac-52311063032-windows-profile",
+      "profile": "windows-profile",
+      "sha256": {
+        "ProcessAction.ps1": "aff47d621639be6aa6d766e9fdd4990459c21155d56a016eabac068c3a1207af",
+        "AbleProcessAction.dll": "b13e75efa4a988954c20fe0cb78b739bb5eae5d492341abdc55f01adaf89960d",
+        "AbleProcessIdentity.dll": "a3c93f5fb4749ed3cb2a6b28ca075ec528b86bc42322e1da50bc1fbd098d5ec8",
+        "ProcessProfile.ps1": "0f6daca21256d0061e6671c763ecaaaff85846bfc18d84ad863c52eb4d999899",
+        "Start-ProcessProfile.ps1": "fc751ec17f4009cb73d3aa2927688df9291a84785842e1a31aa50620f8697f82"
+      }
     }
   ]
 }
