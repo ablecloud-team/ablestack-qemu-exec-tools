@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   windows-payload:
     uses: ./.github/workflows/windows-process-repair.yml
@@ -34,7 +35,7 @@ jobs:
           python3 -m unittest discover -s tests -p process_guest_iso_manifest_test.py -v
       - name: Download signed OS packages into offline repos
         run: bash scripts/build-guest-packages.sh build/guest-packages
-      - name: Assemble four family ISOs and manifest
+      - name: Assemble family ISOs and manifest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
