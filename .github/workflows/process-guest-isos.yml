@@ -3,10 +3,50 @@ on:
   push:
     branches: [codex/issue-79-multi-os-guest-iso]
   workflow_dispatch:
+    inputs:
+      xinuos_preflight:
+        description: "Build only Xinuos evaluation and disk inspection artifacts"
+        required: false
+        type: boolean
+        default: false
 permissions:
   contents: read
+  actions: read
 jobs:
+  xinuos-preflight:
+    if: inputs.xinuos_preflight
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y genisoimage
+          python3 -m unittest discover -s tests -p xinuos_layout_test.py
+          python3 -m unittest discover -s tests -p process_guest_iso_manifest_test.py
+          perl -c xinuos/seed.pl
+          perl xinuos/process.pl test | grep -F 'process-test OK'
+          mkdir -p build/xinuos
+          tar -C xinuos -cf build/xinuos/layout.tar layout.py expand_offline.py
+          for family in unixware openserver; do
+            bash xinuos/stage.sh "$family" "build/$family"
+            iso="build/xinuos/ABLESTACK-Tools-$family-process-${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}.iso"
+            genisoimage -quiet -r -J -V "ABLESTACK-${family^^}" -o "$iso" "build/$family"
+            test "$(isoinfo -R -i "$iso" -x /FAMILY)" = "$family"
+            isoinfo -R -i "$iso" -f | grep -Fx "/install-$family.sh"
+            for guide in README.create README.usage; do
+              isoinfo -R -i "$iso" -x "/$guide" | cmp - "xinuos/$family/$guide"
+            done
+            (cd "build/$family" && sha256sum -c SHA256SUMS)
+          done
+          (cd build/xinuos && sha256sum *.iso layout.tar > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xinuos-preflight
+          path: build/xinuos/
+          retention-days: 7
   windows-payload:
+    if: ${{ !inputs.xinuos_preflight }}
     uses: ./.github/workflows/windows-process-repair.yml
     with:
       source_ref: ${{ github.sha }}
@@ -34,7 +74,7 @@ jobs:
           python3 -m unittest discover -s tests -p process_guest_iso_manifest_test.py -v
       - name: Download signed OS packages into offline repos
         run: bash scripts/build-guest-packages.sh build/guest-packages
-      - name: Assemble four family ISOs and manifest
+      - name: Assemble family ISOs and manifest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

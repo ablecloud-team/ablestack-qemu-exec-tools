@@ -35,7 +35,7 @@ def validate_snapshot(result, request):
     if result['status'] not in ('OK','PARTIAL') or type(result['truncated']) is not bool: raise ValueError('invalid status')
     if result['truncated'] and result['status'] != 'PARTIAL': raise ValueError('truncation without partial')
     if not isinstance(result['processes'],list) or len(result['processes']) > 10000: raise ValueError('invalid rows')
-    if not isinstance(result['bootId'],str) or not re.fullmatch(r'((?:linux|freebsd|openbsd|netbsd|omnios|solaris):[0-9a-f-]{36}|windows:[0-9]{1,20})',result['bootId']): raise ValueError('invalid boot identity')
+    if not isinstance(result['bootId'],str) or not re.fullmatch(r'((?:linux|freebsd|openbsd|netbsd|omnios|solaris|unixware|openserver):[0-9a-f-]{36}|windows:[0-9]{1,20})',result['bootId']): raise ValueError('invalid boot identity')
     seen=set()
     for row in result['processes']:
         if set(row) != {'identity','ppid','name','owner','state','memoryBytes','cpuPercent','services','allowedActions'}: raise ValueError('unexpected row fields')
@@ -129,6 +129,25 @@ def execute_with_read_lease(request, transport, domain, command, options, cloud_
             marker.unlink()
 
 
+def expand_xinuos(snapshot):
+    # Older signed adapters send the full schema. Validate both formats below.
+    if 'xinuosRows' not in snapshot:
+        return
+    rows = snapshot.pop('xinuosRows')
+    if 'processes' in snapshot or not isinstance(rows, list) or len(rows) > 350:
+        raise ValueError('invalid Xinuos snapshot')
+    items = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 6:
+            raise ValueError('invalid Xinuos process')
+        pid, parent, owner, name, ticks, services = row
+        identity = dict(vmUuid=snapshot['authority']['vmUuid'], bootId=snapshot['bootId'],
+                        pid=pid, startTicks=ticks)
+        items.append(dict(identity=identity, ppid=parent, owner=owner, name=name, state='unknown',
+                          memoryBytes=None, cpuPercent=None, services=services, allowedActions=[]))
+    snapshot['processes'] = items
+
+
 def run(request, transport, cloud_guard=None):
     if os.geteuid()!=0: return failure(request,'HOST_TOOL_MISSING','Root process collector required')
     deadline=time.monotonic()+min(5,request['budgetMs']/1000)
@@ -158,11 +177,12 @@ def run(request, transport, cloud_guard=None):
             osinfo=transport.rpc(domain,{'execute':'guest-get-osinfo'},deadline,3,slot.fd,65536)
         family=osinfo.get('id',''); version=osinfo.get('version-id',''); arch=osinfo.get('machine','')
         profile=linux_read_profile(osinfo)
+        xinuos = (family,version,arch) in {('unixware','7.1.4','i386'),('openserver','6.0.0','i386')} and request['schemaVersion']=='1.0'
         bsd=((family=='freebsd' and version in ('14.5','15.2')) or (family=='openbsd' and version in ('7.9','8.0')) or (family=='solaris' and version in ('10','11.4.90')) or (family=='omnios' and version in ('r151054r','r151060','r151058')) or (family=='netbsd' and version in ('10.2','11.1')))
         if bsd: profile=family+'-read'
         linux=profile is not None
         windows=supported_windows(osinfo)
-        if arch not in ('x86_64','x86-64','amd64') or not (linux or windows): return failure(request,'TOOLS_REQUIRED','OS adapter unsupported')
+        if not xinuos and (arch not in ('x86_64','x86-64','amd64') or not (linux or windows)): return failure(request,'TOOLS_REQUIRED','OS adapter unsupported')
         if cloud_guard is not None:
             parent_alive()
             rates=root/'read-rate';rates.mkdir(mode=0o700,exist_ok=True)
@@ -179,7 +199,10 @@ def run(request, transport, cloud_guard=None):
         if remaining<0.5: return failure(request,'CHECK_FAILED','Observation budget exhausted')
         guest=dict(request,budgetMs=max(1,min(3000,int((remaining-0.3)*1000))))
         encoded=base64.b64encode(transport.dumps(guest).encode()).decode()
-        if linux:
+        if xinuos:
+            hashes=','.join(h for h, in approved('xinuos-read'))
+            command=['/opt/ablestack/xinuos/agent.pl','list',encoded,hashes]
+        elif linux:
             bundles=approved(profile)
             script="import hashlib,runpy,sys,os;p='/usr/libexec/ablestack-qemu-exec-tools/process/process_list_linux.py';h=hashlib.sha256(open(p,'rb').read()).hexdigest();"
             if bsd:
@@ -203,6 +226,8 @@ def run(request, transport, cloud_guard=None):
         if result['state']!='SUCCEEDED' or result['exit_code']!=0 or result['encoding_loss'] or result['out_truncated']:
             return failure(request,'CHECK_FAILED','Guest adapter execution failed, unavailable or incomplete')
         snapshot=transport.strict_json(result['stdout_raw'])
+        if xinuos:
+            expand_xinuos(snapshot)
         validate_snapshot(snapshot,request)
         if host('domuuid',domain)!=vm or host('domstate',domain)!='running': return failure(request,'STALE_AUTHORITY','Domain changed during observation')
         if snapshot['kind']=='snapshot':
