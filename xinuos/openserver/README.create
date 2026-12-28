@@ -1,14 +1,14 @@
 # OpenServer 6 수동 제작 안내 초안
 
 1. Mold UI의 이미지 → ISO에서 사용권이 있는 원본을 비공개로 등록합니다. VM 추가에서 OpenServer 6 (32-bit), 레거시 BIOS, SCSI 루트, VirtIO 네트워크를 선택합니다. 사용량을 고려해 루트 크기를 미리 지정합니다.
-2. 콘솔에서 설치를 진행합니다. LSI 컨트롤러와 VxFS 루트, VirtIO 네트워크와 DHCP를 확인합니다. 설치 후 콘솔에서 scoadmin의 계정 관리 기능으로 일반 사용자 labuser를 만들고 홈 디렉터리와 콘솔 암호를 설정합니다. 계정은 전용 일반 계정으로 준비합니다. 개인키나 공통 암호를 이미지에 넣지 마세요.
-3. DVD 분리 후 루트 디스크로 부팅합니다. Mold UI에서 이 OS용 Tools ISO를 연결하고 콘솔에서 관리자로 다음을 실행합니다.
+2. 콘솔에서 설치를 진행합니다. 시각은 GMT 또는 UTC로 설정합니다. LSI 컨트롤러와 VxFS 루트, VirtIO 네트워크와 DHCP를 확인합니다. 설치 후 콘솔에서 scoadmin의 계정 관리 기능으로 일반 사용자 labuser를 만들고 홈 디렉터리와 콘솔 암호를 설정합니다. 그래픽 콘솔에서 Ctrl+Alt+F1로 문자 콘솔로 전환할 수 있습니다. Tools는 nobody 계정이 없으면 로그인할 수 없는 계정을 자동으로 만듭니다. 계정은 전용 일반 계정으로 준비합니다. 개인키나 공통 암호를 이미지에 넣지 마세요.
+3. 설치 완료 화면에서 Mold UI의 VM 상세 → ISO 분리로 설치 DVD를 제거합니다. 첫 번째 드라이브가 빈 상태에서 콘솔의 Enter를 눌러 SCSI 루트 디스크로 부팅합니다. ConfigDrive는 두 번째 드라이브에 유지합니다. Mold UI에서 이 OS용 Tools ISO를 연결하고 콘솔에서 관리자로 다음을 실행합니다.
 
     mount -r -f CDFS /dev/cdrom/cdrom0 /mnt
     sh /mnt/install-openserver.sh --install labuser
     umount /mnt
 
-4. Tools ISO를 분리합니다. 다음 부팅 전에 신뢰할 수 있는 ConfigDrive만 연결합니다. /opt/ablestack/xinuos/config.log와 일반 계정의 키, hostname, /opt/ablestack/xinuos/user-data를 확인합니다. 프로세스 확인은 /usr/bin/perl /opt/ablestack/xinuos/process.pl list 로 수행합니다.
+4. Tools ISO를 분리합니다. 다음 부팅 전에 신뢰할 수 있는 ConfigDrive만 연결합니다. /opt/ablestack/xinuos/config.log와 일반 계정의 키, hostname, /opt/ablestack/xinuos/user-data를 확인합니다. 게스트의 COM2는 전용 에이전트가 사용합니다. 외부 NTP를 켜지 말고 호스트 시각 자동 보정을 유지하세요. Mold VM 상세에서 프로세스 목록을 새로 고칩니다. 관리 작업은 Tools가 직접 실행한 ablestack-worker에만 허용합니다.
 5. 초기화된 시험 VM을 그대로 템플릿으로 만들지 마세요. 사용권 및 템플릿별 초기화·호스트 키 재생성·인증정보 제거 절차가 준비되기 전에는 복제·배포하지 마세요.
 
 ## 루트 파일시스템 확장은 수동 작업입니다

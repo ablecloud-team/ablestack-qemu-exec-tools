@@ -129,6 +129,25 @@ def execute_with_read_lease(request, transport, domain, command, options, cloud_
             marker.unlink()
 
 
+def expand_xinuos(snapshot):
+    # Older signed adapters send the full schema. Validate both formats below.
+    if 'xinuosRows' not in snapshot:
+        return
+    rows = snapshot.pop('xinuosRows')
+    if 'processes' in snapshot or not isinstance(rows, list) or len(rows) > 350:
+        raise ValueError('invalid Xinuos snapshot')
+    items = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 6:
+            raise ValueError('invalid Xinuos process')
+        pid, parent, owner, name, ticks, services = row
+        identity = dict(vmUuid=snapshot['authority']['vmUuid'], bootId=snapshot['bootId'],
+                        pid=pid, startTicks=ticks)
+        items.append(dict(identity=identity, ppid=parent, owner=owner, name=name, state='unknown',
+                          memoryBytes=None, cpuPercent=None, services=services, allowedActions=[]))
+    snapshot['processes'] = items
+
+
 def run(request, transport, cloud_guard=None):
     if os.geteuid()!=0: return failure(request,'HOST_TOOL_MISSING','Root process collector required')
     deadline=time.monotonic()+min(5,request['budgetMs']/1000)
@@ -207,6 +226,8 @@ def run(request, transport, cloud_guard=None):
         if result['state']!='SUCCEEDED' or result['exit_code']!=0 or result['encoding_loss'] or result['out_truncated']:
             return failure(request,'CHECK_FAILED','Guest adapter execution failed, unavailable or incomplete')
         snapshot=transport.strict_json(result['stdout_raw'])
+        if xinuos:
+            expand_xinuos(snapshot)
         validate_snapshot(snapshot,request)
         if host('domuuid',domain)!=vm or host('domstate',domain)!='running': return failure(request,'STALE_AUTHORITY','Domain changed during observation')
         if snapshot['kind']=='snapshot':

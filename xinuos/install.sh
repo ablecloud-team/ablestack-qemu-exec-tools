@@ -15,6 +15,13 @@ case "${1:---check}" in
   --check) exec sh ./inspect.sh ;;
   --install)
     test "`id -u`" = 0 || exit 1
+    # OpenServer does not always provision a non-login nobody account.
+    if test "$os" = openserver && ! id nobody >/dev/null 2>&1; then
+        test -x /bin/false
+        useradd -d /nonexistent -s /bin/false nobody
+        passwd -l nobody
+    fi
+    /usr/bin/perl -e 'my @u=getpwnam("nobody"); exit((@u && $u[2]>0) ? 0 : 1)'
     dest=/opt/ablestack/xinuos
     mkdir -p "$dest"
     mkdir -p "$dest/JSON/PP" "$dest/Digest/SHA"

@@ -536,6 +536,20 @@
         "process-action-launcher": "853e8989208afb57766d9b5389f9a51ba8922b8d207062fbc699497df6a73e17",
         "process_profile_linux.py": "be95bc1c350304c3fe27221cc943242e952d8661ff1e2107cebdf16b63b54eb1"
       }
+    },
+    {
+      "id": "xinuos-b96526c8a72b-read",
+      "profile": "xinuos-read",
+      "sha256": {
+        "agent.pl": "b96526c8a72b3d1328ca2c0e3c21349fe8faa89e716f806b7485936e4a4d91e5"
+      }
+    },
+    {
+      "id": "xinuos-b96526c8a72b-action",
+      "profile": "xinuos-action",
+      "sha256": {
+        "agent.pl": "b96526c8a72b3d1328ca2c0e3c21349fe8faa89e716f806b7485936e4a4d91e5"
+      }
     }
   ]
 }

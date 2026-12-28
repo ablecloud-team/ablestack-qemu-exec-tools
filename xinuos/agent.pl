@@ -65,21 +65,22 @@ sub snapshot {
     my @rows;
     my $trunc=$no;
     my $live=alive();
-    open(my $f,'ps -e -o pid,ppid,user,comm |') or die;
+    open(my $f,'ps -e -o pid,ppid,uid,comm |') or die;
     while (<$f>) {
         next unless /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(?:\S*\/)?([A-Za-z0-9_.+-]+)/;
         my ($p,$parent,$owner,$name)=(0+$1,0+$2,"$3","$4");
         next if !$p;
+        my $account = getpwuid($owner);
+        $owner = defined($account) ? "$account" : "$owner";
         if (@rows>=350) {$trunc=$yes;next}
         my $mine=$live && $worker==$p && $parent==$$ && $name eq 'sleep';
-        my $id={vmUuid=>$r->{authority}{vmUuid},bootId=>$boot,pid=>$p,startTicks=>($mine?"$ticks":'0')};
-        push @rows,{identity=>$id,ppid=>$parent,name=>$name,owner=>$owner,state=>'unknown',memoryBytes=>undef,cpuPercent=>undef,
-             services=>($mine?[$service]:[]),allowedActions=>[]};
+        # COM2 is rate limited. Carry shared identity fields once per response.
+        push @rows,[$p,$parent,$owner,$name,($mine?"$ticks":'0'),($mine?[$service]:[])];
     }
     close($f) && @rows or die;
     return {schemaVersion=>'1.0',kind=>'snapshot',requestId=>$r->{requestId},authority=>$r->{authority},
         snapshotId=>uuid(),bootId=>$boot,observedAt=>stamp(),expiresAt=>stamp(10),status=>($trunc?'PARTIAL':'OK'),
-        truncated=>$trunc,totalKnown=>($trunc?undef:scalar @rows),processes=>\@rows};
+        truncated=>$trunc,totalKnown=>($trunc?undef:scalar @rows),xinuosRows=>\@rows};
 }
 sub action {
     my ($r)=@_;

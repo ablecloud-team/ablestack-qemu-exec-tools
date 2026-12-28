@@ -26,6 +26,23 @@ def proc_stat(pid=42,ticks='9007199254740993',name='worker (한글)',cpu_ticks=0
     fields[11]=str(cpu_ticks)
     return str(pid)+' ('+name+') '+' '.join(fields)
 
+class XinuosTransport(unittest.TestCase):
+    def test_expand(self):
+        value = dict(authority=REQUEST['authority'], bootId=BOOT,
+                     xinuosRows=[[12, 1, 'nobody', 'sleep', '99', []]])
+        host.expand_xinuos(value)
+        row, = value['processes']
+        self.assertEqual(row['identity'], dict(vmUuid=REQUEST['authority']['vmUuid'],
+                                              bootId=BOOT, pid=12, startTicks='99'))
+        self.assertEqual(row['owner'], 'nobody')
+        host.expand_xinuos(value)
+        for invalid in ([], [[1]] * 351, 'text'):
+            with self.assertRaises(ValueError):
+                host.expand_xinuos(dict(value, xinuosRows=invalid))
+        with self.assertRaises(ValueError):
+            host.expand_xinuos(dict(xinuosRows=[[1]]))
+
+
 class CollectorTests(unittest.TestCase):
     def test_service_map_selects_units_instead_of_manager_properties(self):
         original=subprocess.Popen
