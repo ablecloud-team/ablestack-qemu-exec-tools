@@ -485,6 +485,20 @@
       "sha256": {
         "process_action_solaris.py": "4c5f3b2882a82641d08330c30ea203dbbc2e1a395c9dcc5ee8800211dc868360"
       }
+    },
+    {
+      "id": "xinuos-dc984f91c3ec-read",
+      "profile": "xinuos-read",
+      "sha256": {
+        "agent.pl": "dc984f91c3ece26109d739c70692e4ca4828c916818b1d2c916cf91bce25d729"
+      }
+    },
+    {
+      "id": "xinuos-dc984f91c3ec-action",
+      "profile": "xinuos-action",
+      "sha256": {
+        "agent.pl": "dc984f91c3ece26109d739c70692e4ca4828c916818b1d2c916cf91bce25d729"
+      }
     }
   ]
 }
