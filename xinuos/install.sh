@@ -17,17 +17,24 @@ case "${1:---check}" in
     test "`id -u`" = 0 || exit 1
     dest=/opt/ablestack/xinuos
     mkdir -p "$dest"
-    for name in inspect.sh FAMILY grow-root; do
+    for name in inspect.sh FAMILY process.pl seed.pl configure; do
         cp "$name" "$dest/$name.new"
         chmod 500 "$dest/$name.new"
         mv -f "$dest/$name.new" "$dest/$name"
     done
-    if test -d /etc/rc2.d; then
-        hook=/etc/rc2.d/S98ablegrow
-        if test -f "$hook" && ! grep -q '^# ABLESTACK Xinuos root growth$' "$hook"; then exit 1; fi
+    legacy=/etc/rc2.d/S98ablegrow
+    if test -f "$legacy" && grep -q '^# ABLESTACK Xinuos root growth$' "$legacy"; then
+        rm -f "$legacy"
+    fi
+    if test -n "${2:-}"; then
+        case "$2" in *[!a-z0-9]*|root) exit 2 ;; esac
+        test -x /usr/bin/perl || exit 1
+        hook=/etc/rc2.d/S98ablecfg
+        if test -f "$hook" && ! grep -q '^# ABLESTACK Xinuos config$' "$hook"; then exit 1; fi
+        echo "$2" > "$dest/account"
         echo '#!/bin/sh' > "$hook.new"
-        echo '# ABLESTACK Xinuos root growth' >> "$hook.new"
-        echo 'exec /opt/ablestack/xinuos/grow-root "$@"' >> "$hook.new"
+        echo '# ABLESTACK Xinuos config' >> "$hook.new"
+        echo 'exec /opt/ablestack/xinuos/configure "$@"' >> "$hook.new"
         chmod 500 "$hook.new"
         mv -f "$hook.new" "$hook"
     fi

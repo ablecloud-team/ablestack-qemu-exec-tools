@@ -1,0 +1,29 @@
+#!/bin/sh
+# Copyright 2026 ABLECLOUD. Apache-2.0.
+set -eu
+umask 077
+PATH=/sbin:/usr/sbin:/bin:/usr/bin:/etc
+export PATH
+case "${1:-start}" in start|apply) ;; *) exit 0 ;; esac
+cd /opt/ablestack/xinuos
+if test "${1:-start}" = start; then
+    exec >>config.log 2>&1
+    date
+fi
+test -f account || exit 0
+if test -f instance && test "${1:-start}" = start; then
+    hostname "`cat hostname`"
+    echo 'retained local instance'
+    exit 0
+fi
+test ! -d media || test ! -d media/cloudstack || exit 1
+test -d media || mkdir -m 700 media
+dir=/opt/ablestack/xinuos/media
+case "`cat FAMILY`:`uname -s`" in
+    unixware:UnixWare) mount -F cdfs -r /dev/cdrom/cdrom1 "$dir" ;;
+    openserver:SCO_SV) mount -r -f CDFS /dev/cdrom/cdrom0 "$dir" ;;
+    *) exit 1 ;;
+esac
+trap 'umount "$dir"' 0
+test -d media/cloudstack/metadata || { echo "no CloudStack metadata"; exit 0; }
+/usr/bin/perl ./seed.pl
