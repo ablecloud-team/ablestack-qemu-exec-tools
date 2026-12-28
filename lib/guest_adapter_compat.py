@@ -43,6 +43,8 @@ def linux_read_profile(osinfo):
     version = osinfo.get("version-id")
     if not isinstance(version, str):
         return None
+    if family == "sles" and version in ("15.7", "16.0", "16.1"):
+        return "rocky-read"
     if family == "fedora" and version in ("44", "45"):
         return "rocky-read"
     if family == "centos" and version in ("9", "10") and osinfo.get("name") == "CentOS Stream":

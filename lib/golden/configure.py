@@ -25,6 +25,17 @@ ExecStartPost=-/usr/bin/rm -f /run/systemd/netif/leases/ablestack-cloudstack
 """
 
 
+# The SLES CloudStack datasource calls dhcpcd --dumplease if DOMAINNAME
+# is absent. Its NetworkManager uses an internal client instead.
+SLES_DOMAIN = r"""
+domain=$(nmcli -t -f DHCP4.OPTION dev show "$iface" | awk -F ' = ' '/:domain_name = /{print $2;exit}')
+if [[ ! $domain =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ || ${#domain} -gt 253 || $domain == *..* ]]; then
+    domain=localdomain
+fi
+printf 'DOMAINNAME=%s\n' "$domain" >> "$path"
+"""
+
+
 def plan(family, version, python_dir):
     files = {}
     cfg = CFG
@@ -42,17 +53,20 @@ def plan(family, version, python_dir):
         cfg += "datasource:\n  CloudStack:\n    max_wait: 35\n    timeout: 5\n"
     elif (fedora or stream or
           (family == "rocky" and version.startswith("10.")) or
-          (family in ("almalinux", "ol") and version.startswith(("8.", "9.", "10.")))):
+          (family == "sles" and version in ("15.7", "16.0", "16.1")) or
+          (family in ("almalinux", "ol", "rhel") and version.startswith(("8.", "9.", "10.")))):
         # Fedora merges sbin into bin. Keep the no-symlink write policy.
         lease = Path("/usr/local/bin" if fedora else "/usr/local/sbin") / "ablestack-cloudstack-lease"
-        files[lease] = (
-            (PAYLOAD / "lease.sh").read_text(), 0o755)
+        helper = (PAYLOAD / "lease.sh").read_text()
+        if family == "sles":
+            helper += SLES_DOMAIN
+        files[lease] = (helper, 0o755)
         unit = "cloud-init-network" if fedora else "cloud-init"
         files[Path(f"/etc/systemd/system/{unit}.service.d/20-ablestack.conf")] = (
             HEADER + DROPIN.replace("/usr/local/sbin/ablestack-cloudstack-lease", str(lease)), 0o644)
         cfg += "datasource:\n  CloudStack:\n    max_wait: 35\n    timeout: 5\n"
     elif (family, version) != ("ubuntu", "26.04"):
-        raise SystemExit("Golden mode supports Fedora 44-45, CentOS Stream 9-10, Oracle Linux 8-10, AlmaLinux 8-10, Rocky 10, Ubuntu 26.04 and Debian 13 only")
+        raise SystemExit("Golden mode supports RHEL 8-10, SLES 15 SP7 and 16.0-16.1, Fedora 44-45, CentOS Stream 9-10, Oracle Linux 8-10, AlmaLinux 8-10, Rocky 10, Ubuntu 26.04 and Debian 13 only")
     files[Path("/etc/cloud/ds-identify.cfg")] = ("policy: enabled\n", 0o644)
     files[Path("/etc/cloud/cloud.cfg.d/99-ablestack-golden.cfg")] = (HEADER + cfg, 0o644)
     return files
@@ -85,7 +99,7 @@ def main():
     required = ["cloud-init", "growpart", "wget"]
     if family == "fedora":
         required.extend(["nmcli", "curl", "btrfs"])
-    elif family in ("rocky", "almalinux", "ol", "centos"):
+    elif family in ("rocky", "almalinux", "ol", "centos", "rhel"):
         required.extend(["nmcli", "curl", "xfs_growfs"])
     else:
         required.append("resize2fs")

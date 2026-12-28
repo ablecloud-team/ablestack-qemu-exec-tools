@@ -12,7 +12,7 @@ detect_guest_os() {
     OS_ID_LIKE="${ID_LIKE:-}"
     OS_VERSION="${VERSION_ID:-unknown}"
     case " $OS_ID $OS_ID_LIKE " in
-        *" rhel "*|*" rocky "*|*" centos "*|*" almalinux "*|*" ol "*|*" fedora "*)
+        *" sles "*|*" rhel "*|*" rocky "*|*" centos "*|*" almalinux "*|*" ol "*|*" fedora "*)
             OS_FAMILY="rpm"
             QGA_CONFIG_CANDIDATES="/etc/sysconfig/qemu-ga"
             ;;

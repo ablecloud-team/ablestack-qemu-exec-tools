@@ -13,6 +13,7 @@ command -v systemctl >/dev/null || fail 'OFFLINE_PREREQUISITE_MISSING: systemd'
 PYTHON=python3
 if ! command -v "$PYTHON" >/dev/null || ! "$PYTHON" -c 'import sys; assert sys.version_info >= (3, 8)' 2>/dev/null; then
     PYTHON=python3.9
+    if ! command -v "$PYTHON" >/dev/null; then PYTHON=python3.11; fi
     command -v "$PYTHON" >/dev/null || fail 'OFFLINE_PREREQUISITE_MISSING: Python 3.8+'
 fi
 [[ -r /etc/os-release ]] || fail 'OS identity unavailable'
@@ -21,7 +22,7 @@ fi
 source /etc/os-release
 if [[ ${ID:-} == centos && ${NAME:-} != "CentOS Stream" ]]; then exit 2; fi
 case "${ID:-}:${VERSION_ID:-}" in
-    fedora:44|fedora:45|centos:9|centos:10|ol:8.*|ol:9.*|ol:10.*|almalinux:8.*|almalinux:9.*|almalinux:10.*|rocky:8*|rocky:9*|rocky:10*|ubuntu:22.04|ubuntu:24.04|ubuntu:26.04|debian:12|debian:13) ;;
+    rhel:8.*|rhel:9.*|rhel:10.*|sles:15.7|sles:16.0|sles:16.1|fedora:44|fedora:45|centos:9|centos:10|ol:8.*|ol:9.*|ol:10.*|almalinux:8.*|almalinux:9.*|almalinux:10.*|rocky:8*|rocky:9*|rocky:10*|ubuntu:22.04|ubuntu:24.04|ubuntu:26.04|debian:12|debian:13) ;;
     *) fail 'Unsupported Linux repair target' ;;
 esac
 systemctl is-active --quiet qemu-guest-agent || fail 'QGA must already be installed and running; use distribution offline media first'
@@ -58,6 +59,10 @@ if command -v getenforce >/dev/null && [[ "$(getenforce)" != Disabled ]]; then
     fi
     restorecon -R /var/lib/qemu-ga/ablestack-process-probe || fail 'SELinux probe labeling failed'
 fi
+if [[ $ID:$VERSION_ID == sles:15.7 ]]; then
+    PYTHON=/usr/bin/python3.11
+    "$PYTHON" -I -c 'import signal; assert hasattr(signal, "pidfd_send_signal")' || fail 'SLES 15 SP7 requires python311'
+fi
 collector="$SOURCE/process_list_linux.py"
 [[ -f "$collector" ]] || collector="$SOURCE/../lib/process/process_list_linux.py"
 [[ -f "$collector" ]] || fail 'Linux process collector missing'
@@ -77,5 +82,24 @@ else
 fi
 if [[ -f "$SOURCE/install-actions-linux.sh" ]]; then
     PROCESS_PYTHON="$PYTHON" bash "$SOURCE/install-actions-linux.sh"
+fi
+flag=/usr/libexec/ablestack-qemu-exec-tools/process/use-python311
+[[ ! -L $flag ]] || fail 'Symlinked interpreter flag'
+if [[ $ID:$VERSION_ID == sles:15.7 ]]; then
+    install -o root -g root -m 0644 /dev/null "$flag"
+else
+    rm -f -- "$flag"
+fi
+# SLES 16 ships the default RPC filter in /usr/etc. The service reads the
+# local override second. Never edit the package file or overwrite a local file.
+vendor=/usr/etc/sysconfig/qemu-ga
+local_ga=/etc/sysconfig/qemu-ga
+if [[ $ID == sles && -f $vendor && ! -e $local_ga ]]; then
+    [[ ! -L $local_ga && ! -L $vendor && ! -L /etc/sysconfig ]] || fail 'Unsafe QGA sysconfig path'
+    unsafe=$(find "$vendor" /etc/sysconfig -maxdepth 0 \( ! -uid 0 -o -perm /022 \) -print) || fail 'Cannot inspect QGA sysconfig permissions'
+    [[ -d /etc/sysconfig && -z $unsafe ]] || fail 'Unsafe QGA sysconfig permissions'
+    systemctl cat qemu-guest-agent | grep -E '^EnvironmentFile=-?/etc/sysconfig/qemu-ga$' >/dev/null || fail 'Local QGA override is unsupported'
+    (set -C; umask 022; cat "$vendor" >"$local_ga") || fail 'Cannot initialize QGA override'
+    if command -v restorecon >/dev/null; then restorecon "$local_ga"; fi
 fi
 exec "$PYTHON" "$TARGET/process_policy.py" --policy process-management --apply --json

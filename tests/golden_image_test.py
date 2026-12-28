@@ -7,6 +7,36 @@ from lib.golden.configure import apply, plan
 
 
 class GoldenTests(unittest.TestCase):
+    def test_sles_network_manager_lease(self):
+        import subprocess
+        for family, version in (("sles", "16.1"), ("sles", "15.7"), ("rhel", "10.3")):
+            path = Path("/usr/local/sbin/ablestack-cloudstack-lease")
+            script = plan(family, version, Path("/test"))[path][0]
+            self.assertEqual("DOMAINNAME=" in script, family == "sles")
+            if family != "sles":
+                continue
+            for domain, expected in (("example.internal", "example.internal"), ("", "localdomain"), ("bad/host", "localdomain")):
+                with TemporaryDirectory() as tmp:
+                    lease = Path(tmp) / "lease"
+                    prefix = """ip(){ echo "default via 192.0.2.1 dev eth0"; }
+nmcli(){ echo "DHCP4.OPTION[1]:dhcp_server_identifier = 192.0.2.1"; echo "DHCP4.OPTION[2]:domain_name = $1domain"; }
+curl(){ :; }
+""".replace("$1domain", domain)
+                    body = script.replace("/run/systemd/netif/leases/ablestack-cloudstack", str(lease)).replace("/run/systemd/netif/leases", tmp)
+                    subprocess.run(["bash", "-c", prefix + body], check=True)
+                    self.assertEqual(lease.read_text().splitlines(), ["SERVER_ADDRESS=192.0.2.1", "DOMAINNAME=" + expected])
+
+    def test_rhel_and_sles_configdrive_and_root_growth(self):
+        for family, versions in (("rhel", ("8.10", "9.9", "10.3")), ("sles", ("15.7", "16.0", "16.1"))):
+            for version in versions:
+                files = plan(family, version, Path("/test"))
+                cfg = files[Path("/etc/cloud/cloud.cfg.d/99-ablestack-golden.cfg")][0]
+                self.assertIn("ConfigDrive", cfg)
+                self.assertIn("resize_rootfs: true", cfg)
+        for family, version in (("rhel", "7.9"), ("sles", "15.6"), ("opensuse-leap", "16.1")):
+            with self.assertRaises(SystemExit):
+                plan(family, version, Path("/test"))
+
     def test_supported_profiles(self):
         ubuntu = plan("ubuntu", "26.04", Path("/test"))
         rocky = plan("rocky", "10.3", Path("/test"))

@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 
 TARGETS = {
+    "rhel": ["8.x", "9.x", "10.x"],
+    "sles": ["15.7", "16.0", "16.1"],
     "unixware": ["7"],
     "openserver": ["6"],
     "almalinux": ["8.x", "9.x", "10.x"],
