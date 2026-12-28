@@ -10,12 +10,13 @@ my $worker;
 sub snapshot {
     my $seen=0;
     my $total=0;
-    open(PS, 'ps -e |') or die "ps unavailable\n";
+    open(PS, 'ps -e -o pid,comm |') or die "ps unavailable\n";
     while (<PS>) {
-        next unless /^\s*(\d+)\s+\S+\s+\S+\s+([a-zA-Z0-9._+-]+)/;
+        next unless /^\s*(\d+)\s+(?:\S*\/)?([a-zA-Z0-9._+-]+)/;
         my ($pid,$name)=($1,$2);
         $total++;
         if ($worker && $pid == $worker) {
+            die "unexpected child name: $name\n" unless $name eq 'sleep';
             $seen=1;
             print "worker pid=$pid name=$name\n";
         } elsif ($total <= 6) {
