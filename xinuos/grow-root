@@ -1,0 +1,40 @@
+#!/bin/sh
+# Copyright 2026 ABLECLOUD. Apache-2.0.
+# Only accept the exact 32 -> 40 GiB lab transition, never shrink.
+set -eu
+PATH=/sbin:/usr/sbin:/bin:/usr/bin:/etc
+export PATH
+LC_ALL=C
+export LC_ALL
+umask 077
+case "${1:-start}" in start) ;; *) exit 0 ;; esac
+cd /opt/ablestack/xinuos
+exec >>growth.log 2>&1
+date
+case "`cat FAMILY`:`uname -s`:`uname -v`" in
+  unixware:UnixWare:7.1.4)
+    dev=/dev/rdsk/c0b0t0d0s0
+    slice=1 start=3240093 old=31928320 sectors=80628500 ;;
+  openserver:SCO_SV:6.0.0)
+    dev=/dev/rdsk/c0b0t0d0s7
+    slice=2 start=3269951 old=31916774 sectors=80605408 ;;
+  *) exit 1 ;;
+esac
+test -c "$dev" || exit 1
+test -x /usr/lib/fs/vxfs/fsadm || exit 1
+prtvtoc -f table.new "$dev"
+mv table.new table
+awk -v idx="$slice" -v off="$start" -v size="$sectors" '
+  $2 == "0x2" {roots++; if ($1 == idx && $3 == "0x200" && $4 == off && $5 == size) ok=1}
+  $1 == 15 && $2 == "0xf" && $4 == off + size && $5 == 2048 {reserved=1}
+  END {exit !(roots==1 && ok && (idx==2 || reserved))}' table || { echo 'Not the expanded reference VTOC'; exit 0; }
+capacity() {
+    df -k / | awk '$1=="/dev/root" && $NF=="/" {print $2}'
+}
+actual=`capacity`
+goal=`expr "$sectors" / 2`
+test "$actual" != "$goal" || { echo 'Already expanded'; exit 0; }
+test "$actual" = "$old" || { echo 'Unexpected root capacity'; exit 1; }
+/usr/lib/fs/vxfs/fsadm -b "$sectors" /
+test "`capacity`" = "$goal"
+echo "Expanded root to $goal KiB"
