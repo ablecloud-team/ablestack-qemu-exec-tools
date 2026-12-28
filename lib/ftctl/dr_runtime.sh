@@ -2179,7 +2179,9 @@ def matches(record, selector):
 
 def controller_checkpoint(profile, request, selector, artifact_spec):
     direction = str(profile.get("direction") or "").upper()
-    if direction != "KVM_TO_KVM" and not (direction == "NUTANIX_TO_KVM"
+    if direction != "KVM_TO_KVM" and not (direction == "VMWARE_TO_KVM"
+            and request.get("liveSealedTest") is True
+            and request.get("checkpointExistingSealRequired") is True) and not (direction == "NUTANIX_TO_KVM"
             and request.get("schedulerTransitionScope") == "TARGET_CHECKPOINT"
             and request.get("checkpointExistingSealRequired") is True):
         return None
@@ -6378,6 +6380,23 @@ ftctl_dr_runtime_action() {
       "authority_sequence_floor_invalid" "authority sequence floor must be a non-negative integer" 2
     return 2
   fi
+  local live_sealed_test=0
+  if [[ ( "${action}" == dr-test-prepare || "${action}" == dr-test-artifact-cleanup ) &&
+        -s "${profile_file}" ]] && jq -e '.request.liveSealedTest == true' "${profile_file}" >/dev/null; then
+    if [[ "${action}" == dr-test-prepare ]]; then
+      jq -e '.request | .checkpointExistingSealRequired == true and .checkpointState == "READY"
+        and (.networkMode == "ISOLATED_NETWORK" or .networkMode == "ISOLATED" or .networkMode == "NIC_DISABLED")' "${profile_file}" >/dev/null || return 53
+      jq -e --arg plan "${plan}" --arg run "${run}" '.planUuid == $plan and .runUuid == $run
+        and (.disks | length > 0 and all(.[]; .provider == "RBD"))' "${artifact_spec_file}" >/dev/null || return 53
+    else
+      jq -e '.request.testOwnerRunUuid | type == "string" and length > 0' "${profile_file}" >/dev/null || return 53
+    fi
+    live_sealed_test=1
+    operation_only=1
+    operation_run="${run}"
+    operation_profile="$(ftctl_dr_runtime_run_path "${plan}" "${run}").profile.json"
+    authority_sequence_floor=""
+  fi
   canonical_profile="$(ftctl_dr_runtime_profile_path "${plan}")"
   if [[ ( "${action}" == dr-sync-pause || "${action}" == dr-sync-resume ) && -f "${canonical_profile}" ]] &&
       declare -F ftctl_dr_nutanix_profile_matches >/dev/null && ftctl_dr_nutanix_profile_matches "${canonical_profile}"; then
@@ -6440,6 +6459,10 @@ ftctl_dr_runtime_action() {
   external_ref="${run}"
   run_path="$(ftctl_dr_runtime_run_path "${plan}" "${run}")"
   status_path="$(ftctl_dr_runtime_status_path "${plan}")"
+  # Run-scoped status must never replace the replication worker's authority.
+  if [[ "${live_sealed_test}" == 1 ]]; then
+    status_path="${run_path}.test-status"
+  fi
   worker_projection_path="${status_path}"
   [[ "${nutanix_control}" != 1 ]] || worker_projection_path=""
   if [[ "${operation_only}" == 1 ]] || ftctl_dr_runtime_remote_source_transition "${canonical_profile}"; then
@@ -6560,7 +6583,7 @@ ftctl_dr_runtime_action() {
       chmod 0644 "${worker_projection_path}" 2>/dev/null || true
     fi
     command -v ftctl_lock_release >/dev/null 2>&1 && ftctl_lock_release || true
-    ftctl_dr_runtime_start_background_worker "${action}" "${plan}" "${run}" "${role}" "${mode}" "${restore_point}" "${force}" "${dry_run}" "${persisted_artifact_spec}" "${persisted_authority_spec}" "${nutanix_control}" "$([[ "${operation_only}" != 1 ]] || printf %s "${operation_profile}")"
+    ftctl_dr_runtime_start_background_worker "${action}" "${plan}" "${run}" "${role}" "${mode}" "${restore_point}" "${force}" "${dry_run}" "${persisted_artifact_spec}" "${persisted_authority_spec}" "$((nutanix_control || live_sealed_test))" "$([[ "${operation_only}" != 1 ]] || printf %s "${operation_profile}")"
     ftctl_log_event "dr-runtime" "dr.action.accepted" "ok" "" "" \
       "plan=${plan} run=${run} action=${action} role=${role:-} mode=${mode:-} restore_point=${restore_point:-} force=${force} dry_run=${dry_run} wait=${wait_value:-} delegated=1"
     if [[ "${json}" == "1" ]]; then
@@ -8880,7 +8903,7 @@ PY
       first="0"
       printf '"%s"' "$(ftctl__json_escape "${command}")"
     done
-    printf '],"supported_features":["async-run","status-projection","status-scope-v2","target-materialized-notify","target-materialized-idempotent","target-materialization-manifest-v2","target-resource-ownership-generation-v1","hardware-contract-projection","control-protocol-v2","control-protocol-v3","control-protocol-v4","dr-site-agent-rbd-transport-v1","dr-target-disaster-promote-v1","dr-source-independent-test-v1","dr-cloud-test-recovery-v1","dr-reverse-site-agent-rbd-transport-v1","dr-remote-source-failback-commit-v1","dr-scheduler-singleton-v1","dr-scheduler-self-owner-repair-v1","dr-scheduler-systemd-unit-v1","dr-sync-recover-v1","dr-local-reconcile-fence-v1","dr-checkpoint-producer-v1","dr-nbd-deterministic-drain-v1","dr-nbd-cleanup-recovery-v1","dr-plan-authority-snapshot-v1","dr-failover-authority-snapshot-v1","dr-completed-cycle-evidence-v2","dr-failover-abort-v1","dr-failover-cutover-reverse-baseline-v1","dr-transition-preflight-v1","dr-transition-preflight-v2","dr-source-migration-v1","dr-reverse-preflight-v2","dr-reverse-evidence-publication-v1","dr-reverse-rbd-snapshot-readonly-v1","dr-terminal-causality-v1","dr-requested-cycle-terminal-v1","dr-failback-resume-terminal-v1","dr-worker-journal-v1","dr-live-transfer-progress-v1","dr-runtime-reconciliation-v1","dr-release-tombstone-v1","plan-scoped-locks","cycle-scoped-lock","quiesce-before-test-failover","checkpoint-lease","file-checkpoint-invariance-v1","dr-file-planned-failover-qmp-quiesce-v1","dr-file-planned-failover-runtime-quiesce-v2","guest-preparation-v1","guest-preparation-v2","test-domain-lifecycle-v1","test-artifact-lifecycle-v2","cloud-managed-test-vm-v1","cutover-ready-v1","cutover-manifest-v2","cutover-preflight-v1","cloud-cutover-commit-v1","cloud-cutover-commit-envelope-v2","cloud-cutover-commit-journal-v2","cloud-cutover-commit-status-v1","cloud-failback-lifecycle-v1","dr-failback-commit-journal-v1","dr-failback-commit-journal-v2","dr-failback-commit-envelope-v1","dr-failback-commit-journal-v3","dr-failback-late-ack-reconcile-v1","dr-failback-rollback-fence-v1"%s]}\n' "${nutanix_feature}"
+    printf '],"supported_features":["async-run","status-projection","status-scope-v2","target-materialized-notify","target-materialized-idempotent","target-materialization-manifest-v2","target-resource-ownership-generation-v1","hardware-contract-projection","control-protocol-v2","control-protocol-v3","control-protocol-v4","dr-site-agent-rbd-transport-v1","dr-target-disaster-promote-v1","dr-source-independent-test-v1","dr-cloud-test-recovery-v1","dr-live-sealed-test-v1","dr-reverse-site-agent-rbd-transport-v1","dr-remote-source-failback-commit-v1","dr-scheduler-singleton-v1","dr-scheduler-self-owner-repair-v1","dr-scheduler-systemd-unit-v1","dr-sync-recover-v1","dr-local-reconcile-fence-v1","dr-checkpoint-producer-v1","dr-nbd-deterministic-drain-v1","dr-nbd-cleanup-recovery-v1","dr-plan-authority-snapshot-v1","dr-failover-authority-snapshot-v1","dr-completed-cycle-evidence-v2","dr-failover-abort-v1","dr-failover-cutover-reverse-baseline-v1","dr-transition-preflight-v1","dr-transition-preflight-v2","dr-source-migration-v1","dr-reverse-preflight-v2","dr-reverse-evidence-publication-v1","dr-reverse-rbd-snapshot-readonly-v1","dr-terminal-causality-v1","dr-requested-cycle-terminal-v1","dr-failback-resume-terminal-v1","dr-worker-journal-v1","dr-live-transfer-progress-v1","dr-runtime-reconciliation-v1","dr-release-tombstone-v1","plan-scoped-locks","cycle-scoped-lock","quiesce-before-test-failover","checkpoint-lease","file-checkpoint-invariance-v1","dr-file-planned-failover-qmp-quiesce-v1","dr-file-planned-failover-runtime-quiesce-v2","guest-preparation-v1","guest-preparation-v2","test-domain-lifecycle-v1","test-artifact-lifecycle-v2","cloud-managed-test-vm-v1","cutover-ready-v1","cutover-manifest-v2","cutover-preflight-v1","cloud-cutover-commit-v1","cloud-cutover-commit-envelope-v2","cloud-cutover-commit-journal-v2","cloud-cutover-commit-status-v1","cloud-failback-lifecycle-v1","dr-failback-commit-journal-v1","dr-failback-commit-journal-v2","dr-failback-commit-envelope-v1","dr-failback-commit-journal-v3","dr-failback-late-ack-reconcile-v1","dr-failback-rollback-fence-v1"%s]}\n' "${nutanix_feature}"
     return 0
   fi
 

@@ -60,3 +60,23 @@ rc=0
 ftctl_dr_scheduler_wait_for_ack 'test-plan' '7' 'RUNNING' '5' || rc=$?
 [[ "$rc" == 21 && $((SECONDS - started)) -lt 3 ]]
 echo 'ftctl DR scheduler superseded acknowledgement smoke: PASS'
+
+# Duplicate deliveries of the same pause must share a generation.
+ftctl_dr_scheduler_control_path() { echo "$TMP/control"; }
+ftctl_ensure_dir() { :; }
+ftctl_dr_scheduler_lock_acquire() { :; }
+ftctl_dr_scheduler_lock_release() { :; }
+ftctl_dr_scheduler_control_value() {
+  case "$2" in
+    command) echo pause ;;
+    reason) echo dr-sync-pause ;;
+    owner_run) echo original ;;
+  esac
+}
+ftctl_state_write_kv_all() { touch "$TMP/changed"; }
+ftctl_now_iso8601() { echo 2026-12-28T00:00:00Z; }
+[[ "$(ftctl_dr_scheduler_control_set plan pause dr-sync-pause original)" == 8 ]]
+[[ ! -e "$TMP/changed" ]]
+[[ "$(ftctl_dr_scheduler_control_set plan pause dr-sync-pause another)" == 9 ]]
+[[ -e "$TMP/changed" ]]
+echo 'ftctl DR pause retry ownership smoke: PASS'
