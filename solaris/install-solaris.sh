@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/bash
 set -eu
 PATH=/usr/bin:/usr/sbin
 export PATH
@@ -7,10 +7,16 @@ cd "$(dirname "$0")"
 test "$(id -u)" = 0
 test "$(zonename)" = global
 test "$(isainfo -k)" = amd64
-test "$(uname -s) $(uname -v)" = "SunOS 11.4.90.212.0"
+case "$(uname -s) $(uname -r) $(uname -v)" in
+ "SunOS 5.10 "*) test -x /usr/bin/python3 ;;
+ "SunOS 5.11 11.4.90.212.0") ;;
+ *) echo "Unsupported Solaris release" >&2; exit 1 ;;
+esac
 test -c /dev/term/b
 /usr/bin/python3 -I - <<'PY'
-import hashlib,pathlib
+import hashlib,pathlib,sys,struct,termios,zlib
+if sys.version_info < (3, 9) or struct.calcsize('P') != 8:
+    raise SystemExit('64-bit Python 3.9 or later required')
 for record in pathlib.Path('SHA256SUMS').read_text().splitlines():
     digest, path = record.split(None, 1)
     if hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest() != digest:
@@ -26,7 +32,7 @@ for svc in worker agent;do
   svcadm disable -st application/ablestack-$svc
  fi
 done
-cp ablestack-start ablestack-init.py ablestack-agent.py "$root/"
+cp ablestack-grow10.py ablestack-start ablestack-init.py ablestack-agent.py "$root/"
 cp ablestack-clock "$root/../"
 cp process_*_solaris.py "$root/process/"
 chmod 555 "$root/ablestack-agent.py" "$root/ablestack-start" "$root/../ablestack-clock" "$root"/process/*.py

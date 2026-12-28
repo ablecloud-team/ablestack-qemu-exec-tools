@@ -19,6 +19,9 @@ def command(*args):
 
 
 def grow():
+    if os.uname().release == '5.10':
+        command('/usr/bin/python3', '-I', '-B', '/usr/local/libexec/ablestack/ablestack-grow10.py')
+        return
     pool = command('/usr/sbin/zpool', 'status', 'rpool')
     leaves = re.findall(r'^\s+(c\d+t\d+d\d+)\s+ONLINE\b', pool, re.M)
     if len(leaves) == 1 and re.search(r'^\s+rpool\s+ONLINE\b', pool, re.M):
@@ -87,6 +90,8 @@ def apply(meta, data):
     if not valid and not data:
         raise ValueError('missing provisioning input')
     command('/usr/bin/hostname', name)
+    if os.uname().release == '5.10':
+        Path('/etc/nodename').write_text(name+'\n')
     if valid:
         import pwd
         user = pwd.getpwnam('solaris')
@@ -121,7 +126,7 @@ if __name__ == '__main__':
     if ARM.is_file():
         # A captured DHCP lease must not leak into a clone on a different VLAN.
         # A freshly sealed image has a persistent net0 but no DHCP object yet.
-        if 'net0/v4' not in command('/usr/sbin/ipadm', 'show-addr', '-p', '-o', 'addrobj').splitlines():
+        if os.uname().release != '5.10' and 'net0/v4' not in command('/usr/sbin/ipadm', 'show-addr', '-p', '-o', 'addrobj').splitlines():
             sp.run(['/usr/sbin/ipadm', 'create-addr', '-T', 'dhcp', '-w', '0', 'net0/v4'],
                    timeout=15, check=False)
         for attempt in range(40):

@@ -158,7 +158,7 @@ def run(request, transport, cloud_guard=None):
             osinfo=transport.rpc(domain,{'execute':'guest-get-osinfo'},deadline,3,slot.fd,65536)
         family=osinfo.get('id',''); version=osinfo.get('version-id',''); arch=osinfo.get('machine','')
         profile=linux_read_profile(osinfo)
-        bsd=((family=='freebsd' and version in ('14.5','15.2')) or (family=='openbsd' and version in ('7.9','8.0')) or (family=='solaris' and version=='11.4.90') or (family=='omnios' and version in ('r151054r','r151060','r151058')) or (family=='netbsd' and version in ('10.2','11.1')))
+        bsd=((family=='freebsd' and version in ('14.5','15.2')) or (family=='openbsd' and version in ('7.9','8.0')) or (family=='solaris' and version in ('10','11.4.90')) or (family=='omnios' and version in ('r151054r','r151060','r151058')) or (family=='netbsd' and version in ('10.2','11.1')))
         if bsd: profile=family+'-read'
         linux=profile is not None
         windows=supported_windows(osinfo)

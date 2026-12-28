@@ -18,7 +18,7 @@ class ProcessGuestIsoManifestTest(unittest.TestCase):
             self.assertEqual(["7.9", "8.0"], TARGETS["openbsd"])
             self.assertEqual(["10.2", "11.1"], TARGETS["netbsd"])
             self.assertEqual(["r151054r", "r151058", "r151060"], TARGETS["omnios"])
-            self.assertEqual(["11.4.90"], TARGETS["solaris"])
+            self.assertEqual(["11.4.90", "10"], TARGETS["solaris"])
             for family in TARGETS:
                 (root / ("ABLESTACK-Tools-%s-test.iso" % family)).write_bytes(family.encode())
             manifest = write_manifest(root, "a" * 40, "123", "test")

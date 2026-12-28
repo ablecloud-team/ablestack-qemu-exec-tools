@@ -125,7 +125,7 @@ def run(request,transport,reservation=None):
         guest=dict(request,budgetMs=max(1,int((deadline-time.monotonic())*1000)-300))
         encoded=base64.b64encode(transport.dumps(guest).encode()).decode()
         family=osinfo.get('id');version=osinfo.get('version-id');arch=osinfo.get('machine')
-        bsd=((family=='freebsd' and version in ('14.5','15.2')) or (family=='openbsd' and version in ('7.9','8.0')) or (family=='solaris' and version=='11.4.90') or (family=='omnios' and version in ('r151054r','r151060','r151058')) or (family=='netbsd' and version in ('10.2','11.1'))) and request['schemaVersion']=='1.0'
+        bsd=((family=='freebsd' and version in ('14.5','15.2')) or (family=='openbsd' and version in ('7.9','8.0')) or (family=='solaris' and version in ('10','11.4.90')) or (family=='omnios' and version in ('r151054r','r151060','r151058')) or (family=='netbsd' and version in ('10.2','11.1'))) and request['schemaVersion']=='1.0'
         linux=linux_read_profile(osinfo) is not None
         windows=supported_windows(osinfo)
         if arch not in ('x86_64','x86-64','amd64') or not (linux or windows or bsd):return failure(request,'TOOLS_REQUIRED','OS unsupported')
