@@ -220,7 +220,7 @@ def supervise():
         while not worker.exited(0):
             try:
                 client, _ = listener.accept()
-            except TimeoutError:
+            except (TimeoutError, socket.timeout):
                 continue
             with client:
                 client.settimeout(2)
@@ -231,7 +231,7 @@ def supervise():
                     client.sendall(compact(result).encode())
                     if result == 'OK' and message['action'] != 'service.restart':
                         return 0
-                except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
                     continue
                 except (ValueError, KeyError, OSError):
                     return 1
