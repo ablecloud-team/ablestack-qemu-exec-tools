@@ -499,6 +499,43 @@
       "sha256": {
         "agent.pl": "dc984f91c3ece26109d739c70692e4ca4828c916818b1d2c916cf91bce25d729"
       }
+    },
+    {
+      "id": "host-d149c990e6c5-52233705084-windows-read",
+      "profile": "windows-read",
+      "sha256": {
+        "ProcessList.ps1": "b64869b5fe0ca9084100c80eea91ed72ab2944f5f8a4b87ec9358b18aefe7c3e",
+        "AbleProcessIdentity.dll": "c75cb6c35b0f32d0d6a331de9e360f6c4206ef944ec0056878e3523b338b15cf"
+      }
+    },
+    {
+      "id": "host-d149c990e6c5-52233705084-windows-action",
+      "profile": "windows-action",
+      "sha256": {
+        "ProcessAction.ps1": "aff47d621639be6aa6d766e9fdd4990459c21155d56a016eabac068c3a1207af",
+        "AbleProcessAction.dll": "1e0f31df701f1f0e55b3ba4bd974177303851d4e2408b6bd5fc37bd98f770148",
+        "AbleProcessIdentity.dll": "c75cb6c35b0f32d0d6a331de9e360f6c4206ef944ec0056878e3523b338b15cf"
+      }
+    },
+    {
+      "id": "host-d149c990e6c5-52233705084-windows-profile",
+      "profile": "windows-profile",
+      "sha256": {
+        "ProcessAction.ps1": "aff47d621639be6aa6d766e9fdd4990459c21155d56a016eabac068c3a1207af",
+        "AbleProcessAction.dll": "1e0f31df701f1f0e55b3ba4bd974177303851d4e2408b6bd5fc37bd98f770148",
+        "AbleProcessIdentity.dll": "c75cb6c35b0f32d0d6a331de9e360f6c4206ef944ec0056878e3523b338b15cf",
+        "ProcessProfile.ps1": "0f6daca21256d0061e6671c763ecaaaff85846bfc18d84ad863c52eb4d999899",
+        "Start-ProcessProfile.ps1": "fc751ec17f4009cb73d3aa2927688df9291a84785842e1a31aa50620f8697f82"
+      }
+    },
+    {
+      "id": "host-d149c990e6c5-52233705084-linux-profile",
+      "profile": "linux-profile",
+      "sha256": {
+        "process_action_linux.py": "bac87f7dbf341e93b8f321de83ccc35d0e968262e36c0eb505f8b070229918a7",
+        "process-action-launcher": "853e8989208afb57766d9b5389f9a51ba8922b8d207062fbc699497df6a73e17",
+        "process_profile_linux.py": "be95bc1c350304c3fe27221cc943242e952d8661ff1e2107cebdf16b63b54eb1"
+      }
     }
   ]
 }
