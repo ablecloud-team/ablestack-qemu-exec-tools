@@ -25,6 +25,17 @@ ExecStartPost=-/usr/bin/rm -f /run/systemd/netif/leases/ablestack-cloudstack
 """
 
 
+# The SLES CloudStack datasource calls dhcpcd --dumplease if DOMAINNAME
+# is absent. Its NetworkManager uses an internal client instead.
+SLES_DOMAIN = r"""
+domain=$(nmcli -t -f DHCP4.OPTION dev show "$iface" | awk -F ' = ' '/:domain_name = /{print $2;exit}')
+if [[ ! $domain =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ || ${#domain} -gt 253 || $domain == *..* ]]; then
+    domain=localdomain
+fi
+printf 'DOMAINNAME=%s\n' "$domain" >> "$path"
+"""
+
+
 def plan(family, version, python_dir):
     files = {}
     cfg = CFG
@@ -46,8 +57,10 @@ def plan(family, version, python_dir):
           (family in ("almalinux", "ol", "rhel") and version.startswith(("8.", "9.", "10.")))):
         # Fedora merges sbin into bin. Keep the no-symlink write policy.
         lease = Path("/usr/local/bin" if fedora else "/usr/local/sbin") / "ablestack-cloudstack-lease"
-        files[lease] = (
-            (PAYLOAD / "lease.sh").read_text(), 0o755)
+        helper = (PAYLOAD / "lease.sh").read_text()
+        if family == "sles":
+            helper += SLES_DOMAIN
+        files[lease] = (helper, 0o755)
         unit = "cloud-init-network" if fedora else "cloud-init"
         files[Path(f"/etc/systemd/system/{unit}.service.d/20-ablestack.conf")] = (
             HEADER + DROPIN.replace("/usr/local/sbin/ablestack-cloudstack-lease", str(lease)), 0o644)

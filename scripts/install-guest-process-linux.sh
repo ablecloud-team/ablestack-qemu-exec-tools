@@ -198,6 +198,17 @@ systemctl start qemu-guest-agent || fail "QGA service failed to start"
 systemctl is-active --quiet qemu-guest-agent || fail 'QGA service is not running'
 if $golden; then
     /usr/bin/python3 -I "$here/golden/configure.py" "$ID" "$VERSION_ID"
+    if [[ $family == sles ]]; then
+        # SLES 15 presets disable every cloud-init stage. SLES 16 also
+        # provides static units that are pulled in by the generator.
+        for unit in cloud-init-local cloud-init cloud-config cloud-final; do
+            case $(systemctl is-enabled "$unit.service" 2>/dev/null || :) in
+                enabled|static|indirect) ;;
+                disabled) systemctl enable "$unit.service" || fail "Cannot enable $unit" ;;
+                *) fail "Check unavailable or masked $unit.service" ;;
+            esac
+        done
+    fi
 fi
 bash "$here/host-clock.sh" enable-step || fail "Mandatory KVM host clock setup failed"
 exec bash "$here/process-management/install-linux.sh"
