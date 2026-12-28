@@ -1,11 +1,12 @@
 #!/usr/bin/bash
+[ -n "${BASH_VERSION:-}" ] || exec /usr/bin/bash "$0" "$@"
 set -eu
 PATH=/usr/bin:/usr/sbin
 export PATH
 umask 022
 cd "$(dirname "$0")"
-test "$(id -u)" = 0
-test "$(zonename)" = global
+test "$EUID" = 0
+test "$(ps -p $$ -o zone= | tr -d ' ')" = global
 test "$(isainfo -k)" = amd64
 case "$(uname -s) $(uname -r) $(uname -v)" in
  "SunOS 5.10 "*) test -x /usr/bin/python3 ;;

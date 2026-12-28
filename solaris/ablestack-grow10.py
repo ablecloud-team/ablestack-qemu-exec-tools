@@ -92,7 +92,16 @@ def main():
                 require(read(sector) == saved[sector])
                 device.seek(sector*BLOCK)
                 require(device.write(data) == BLOCK and read(sector) == data)
+    # Solaris 10 caches the in-core label. Reopen the backup slice to
+    # refresh the driver's view before asking ZFS to reopen its vdev.
+    table = output('/usr/sbin/prtvtoc', '/dev/rdsk/'+disk+'s2')
+    rows = re.findall(r'^\s*0\s+2\s+00\s+(\d+)\s+(\d+)\s+', table, re.M)
+    require(rows == [(str(CYL), str((capacity // CYL - 4)*CYL))])
     output('/usr/sbin/zpool', 'online', '-e', 'rpool', leaf)
+    size = output('/usr/sbin/zpool', 'list', '-H', '-o', 'size', 'rpool').strip()
+    require(size[-1] in 'GT')
+    actual = float(size[:-1]) * (1024**3 if size[-1] == 'G' else 1024**4)
+    require(actual >= (capacity // CYL - 4)*CYL*BLOCK * 0.99 - 256*1024*1024)
 
 
 if __name__ == '__main__':
