@@ -1,0 +1,11 @@
+#!/bin/sh
+# ABLESTACK Xinuos agent
+# Copyright 2026 ABLECLOUD. Apache-2.0.
+umask 077
+cd /opt/ablestack/xinuos || exit 1
+case "$1" in
+start)
+    /usr/bin/perl ./agent.pl </dev/null >agent.log 2>&1 &
+    echo $! >agent.pid
+    ;;
+esac

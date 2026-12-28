@@ -17,13 +17,20 @@ case "${1:---check}" in
     test "`id -u`" = 0 || exit 1
     dest=/opt/ablestack/xinuos
     mkdir -p "$dest"
-    for name in inspect.sh FAMILY process.pl seed.pl configure; do
+    mkdir -p "$dest/JSON/PP" "$dest/Digest/SHA"
+    for name in inspect.sh FAMILY process.pl seed.pl configure JSON/PP.pm JSON/PP/Boolean.pm Digest/SHA/PurePerl.pm agent.pl clock start-agent; do
         cp "$name" "$dest/$name.new"
         chmod 500 "$dest/$name.new"
         mv -f "$dest/$name.new" "$dest/$name"
     done
     /usr/bin/perl -c "$dest/seed.pl"
     /usr/bin/perl -c "$dest/process.pl"
+    /usr/bin/perl -c "$dest/agent.pl"
+    if test -f /etc/rc2.d/S99ablega; then
+        grep '^# ABLESTACK Xinuos agent$' /etc/rc2.d/S99ablega >/dev/null || exit 1
+    fi
+    cp "$dest/start-agent" /etc/rc2.d/S99ablega
+    chmod 500 /etc/rc2.d/S99ablega
     legacy=/etc/rc2.d/S98ablegrow
     if test -f "$legacy" && grep '^# ABLESTACK Xinuos root growth$' "$legacy" >/dev/null; then
         rm -f "$legacy"
