@@ -25,14 +25,16 @@ case "${1:---check}" in
     /usr/bin/perl -c "$dest/seed.pl"
     /usr/bin/perl -c "$dest/process.pl"
     legacy=/etc/rc2.d/S98ablegrow
-    if test -f "$legacy" && grep -q '^# ABLESTACK Xinuos root growth$' "$legacy"; then
+    if test -f "$legacy" && grep '^# ABLESTACK Xinuos root growth$' "$legacy" >/dev/null; then
         rm -f "$legacy"
     fi
     if test -n "${2:-}"; then
         case "$2" in *[!a-z0-9]*|root) exit 2 ;; esac
         test -x /usr/bin/perl || exit 1
         hook=/etc/rc2.d/S98ablecfg
-        if test -f "$hook" && ! grep -q '^# ABLESTACK Xinuos config$' "$hook"; then exit 1; fi
+        if test -f "$hook"; then
+            grep '^# ABLESTACK Xinuos config$' "$hook" >/dev/null || exit 1
+        fi
         echo "$2" > "$dest/account"
         echo '#!/bin/sh' > "$hook.new"
         echo '# ABLESTACK Xinuos config' >> "$hook.new"
