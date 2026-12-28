@@ -22,6 +22,8 @@ case "${1:---check}" in
         chmod 500 "$dest/$name.new"
         mv -f "$dest/$name.new" "$dest/$name"
     done
+    /usr/bin/perl -c "$dest/seed.pl"
+    /usr/bin/perl -c "$dest/process.pl"
     legacy=/etc/rc2.d/S98ablegrow
     if test -f "$legacy" && grep -q '^# ABLESTACK Xinuos root growth$' "$legacy"; then
         rm -f "$legacy"

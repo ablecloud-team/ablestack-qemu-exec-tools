@@ -3,6 +3,7 @@
 # Consume only CloudStack metadata from an operator-selected read-only CD.
 # Never execute user data or trust a guest account name from metadata.
 use strict;
+use POSIX ();
 use Fcntl qw(O_WRONLY O_CREAT O_EXCL);
 $ENV{PATH}='/usr/bin:/bin:/usr/sbin:/sbin:/etc';
 $ENV{LC_ALL}='C';
@@ -55,7 +56,9 @@ if (!$old) {
     my $ud= -e "$root/userdata/user_data.txt" ? read_value("$root/userdata/user_data.txt",1048576) : '';
     my $pid=fork(); die "fork\n" unless defined $pid;
     if (!$pid) {
-        $(=$pw[3]; $)="$pw[3] $pw[3]"; $>=$pw[2]; $<=$pw[2];
+        $) = "$pw[3] $pw[3]";
+        POSIX::setgid($pw[3]) == 0 or die "gid\n";
+        POSIX::setuid($pw[2]) == 0 or die "uid\n";
         die "uid\n" if $< != $pw[2] || $> != $pw[2];
         chdir($pw[7]) or die "home\n";
         mkdir('.ssh',0700) unless -e '.ssh';

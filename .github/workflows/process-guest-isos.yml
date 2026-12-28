@@ -24,6 +24,8 @@ jobs:
           sudo apt-get install -y genisoimage
           python3 -m unittest discover -s tests -p xinuos_layout_test.py
           python3 -m unittest discover -s tests -p process_guest_iso_manifest_test.py
+          perl -c xinuos/seed.pl
+          perl xinuos/process.pl test | grep -F 'process-test OK'
           mkdir -p build/xinuos
           tar -C xinuos -cf build/xinuos/layout.tar layout.py expand_offline.py
           for family in unixware openserver; do
@@ -32,6 +34,10 @@ jobs:
             genisoimage -quiet -r -J -V "ABLESTACK-${family^^}" -o "$iso" "build/$family"
             test "$(isoinfo -R -i "$iso" -x /FAMILY)" = "$family"
             isoinfo -R -i "$iso" -f | grep -Fx "/install-$family.sh"
+            for guide in README.create README.usage; do
+              isoinfo -R -i "$iso" -x "/$guide" | cmp - "xinuos/$family/$guide"
+            done
+            (cd "build/$family" && sha256sum -c SHA256SUMS)
           done
           (cd build/xinuos && sha256sum *.iso layout.tar > SHA256SUMS)
       - uses: actions/upload-artifact@v4
