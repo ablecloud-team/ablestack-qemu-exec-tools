@@ -148,7 +148,16 @@ if path and os.path.exists(path):
     with open(path, "r", encoding="utf-8") as fh:
         for line in fh:
             try:
-                value = json.loads(line).get("schedulerDurationSeconds")
+                point = json.loads(line)
+                value = point.get("schedulerDurationSeconds")
+                # A publish retry may report only its last attempt. Include transfer
+                # and publication, plus time for the controller to observe the seal.
+                if point.get("recordedAt") and point.get("sourceCheckpointAt"):
+                    from datetime import datetime
+                    def stamp(key):
+                        return datetime.fromisoformat(point[key].replace("Z", "+00:00"))
+                    elapsed = (stamp("recordedAt") - stamp("sourceCheckpointAt")).total_seconds()
+                    value = max(int(value or 0), math.ceil(elapsed) + 20, min(60, rpo // 5))
             except (TypeError, ValueError):
                 continue
             if isinstance(value, int) and not isinstance(value, bool) and value > 0:
@@ -936,6 +945,17 @@ ftctl_dr_scheduler_control_set() {
   if [[ -n "${expected_generation}" && "${generation}" != "${expected_generation}" ]]; then
     ftctl_dr_scheduler_lock_release "${plan}" "plan" 204
     return 120
+  fi
+  # A retried pause must wait on the original generation. Replacing it
+  # invalidates the first waiter while a pending checkpoint is publishing.
+  if [[ "${command}" == pause && "${reason}" == dr-sync-pause && -n "${owner_run}" &&
+        "${generation}" =~ ^[1-9][0-9]*$ &&
+        "$(ftctl_dr_scheduler_control_value "${plan}" command)" == pause &&
+        "$(ftctl_dr_scheduler_control_value "${plan}" reason)" == "${reason}" &&
+        "$(ftctl_dr_scheduler_control_value "${plan}" owner_run)" == "${owner_run}" ]]; then
+    ftctl_dr_scheduler_lock_release "${plan}" "plan" 204
+    printf '%s\n' "${generation}"
+    return 0
   fi
   generation=$((generation + 1))
   if ! ftctl_state_write_kv_all "${control_path}" \

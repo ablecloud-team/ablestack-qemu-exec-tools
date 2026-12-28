@@ -64,3 +64,7 @@ grep -q 'ftctl_dr_runtime_json_number_field "latest_completed_cycle_sequence"' "
 grep -q 'ftctl_dr_runtime_json_string_field "scheduler_next_run_at"' "${ROOT}/lib/ftctl/dr_runtime.sh"
 
 echo "ftctl DR RPO deadline smoke: PASS"
+
+# Completed publication can take substantially longer than the final retry.
+echo '{"schedulerDurationSeconds":1,"sourceCheckpointAt":"2026-08-21T00:00:00Z","recordedAt":"2026-08-21T00:01:10Z"}' > "${restore_points}"
+[[ "$(ftctl_dr_scheduler_execution_budget_seconds "${restore_points}" 300)" == "90" ]]
