@@ -1,11 +1,11 @@
 # ABLESTACK Tools for Oracle Solaris
 
-This single OS-family ISO targets Solaris 11.4.90.212.0 CBE amd64, global zone.
-It contains no Oracle binaries. Use Q35, Mold SMBIOS, Modern VirtIO networking
+This single OS-family ISO targets Solaris 10 1/13 and 11.4.90.212.0 CBE amd64 global zones.
+It contains no Oracle binaries. For 11.4 use Q35, Mold SMBIOS, Modern VirtIO networking
 and a dedicated COM2 connected only to the trusted hypervisor. Treat access
 to that socket as guest root access. Do not expose it over the network.
 After verifying the release digest mount the ISO read-only
-with Rock Ridge and run /bin/sh ./install-solaris.sh as root.
+with Rock Ridge and run /usr/bin/bash ./install-solaris.sh as root.
 Check svcs -p application/ablestack-agent. The native SMF service implements
 the Mold subset of the QGA protocol, not the upstream qemu-ga binary.
 File operations are confined to /var/run/ablestack-transfer.
@@ -25,3 +25,9 @@ Before capture, release the provisioning lease with ipadm delete-addr -r net0/v4
 Keep the net0 interface itself. The first boot starts a new DHCP request.
 For a static-only ConfigDrive network, remove net0/v4 before configuring
 the address in user-data. The first-boot service waits for local ZFS mounts.
+
+Solaris 10 requires an amd64 Python 3.9+ runtime at /usr/bin/python3 and
+a trusted COM2 serial socket. Use i440FX/SeaBIOS, E1000 and ICH9 AHCI at
+PCI slot 4. Only the verified single-vdev whole Solaris partition with a
+standard 512-byte SMI label is eligible for automatic root expansion.
+Keep a backup before increasing the virtual disk size.

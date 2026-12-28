@@ -84,7 +84,14 @@ def save(path,value):
     try:
         with os.fdopen(fd,'wb') as out:out.write(data);out.flush();os.fsync(out.fileno())
         os.replace(name,path)
-        parent=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY);os.fsync(parent);os.close(parent)
+        # SunOS 5.10 has O_NOFOLLOW but no O_DIRECTORY.
+        parent = os.open(path.parent, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            if not stat.S_ISDIR(os.fstat(parent).st_mode):
+                raise NotADirectoryError(path.parent)
+            os.fsync(parent)
+        finally:
+            os.close(parent)
     finally:
         if os.path.exists(name):os.unlink(name)
 
@@ -220,7 +227,7 @@ def supervise():
         while not worker.exited(0):
             try:
                 client, _ = listener.accept()
-            except TimeoutError:
+            except (TimeoutError, socket.timeout):
                 continue
             with client:
                 client.settimeout(2)
@@ -231,7 +238,7 @@ def supervise():
                     client.sendall(compact(result).encode())
                     if result == 'OK' and message['action'] != 'service.restart':
                         return 0
-                except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
                     continue
                 except (ValueError, KeyError, OSError):
                     return 1

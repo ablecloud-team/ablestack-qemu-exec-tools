@@ -478,6 +478,13 @@
       "sha256": {
         "process_action_solaris.py": "00610c774cb7271646d28e069dfbc5bd56fb42062e6e87b9387d1a5412f6917e"
       }
+    },
+    {
+      "id": "solaris-v2-action",
+      "profile": "solaris-action",
+      "sha256": {
+        "process_action_solaris.py": "4c5f3b2882a82641d08330c30ea203dbbc2e1a395c9dcc5ee8800211dc868360"
+      }
     }
   ]
 }

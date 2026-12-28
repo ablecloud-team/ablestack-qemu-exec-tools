@@ -72,9 +72,9 @@ def invoke(cmd, args):
     if cmd == 'guest-ping':
         return {}
     if cmd == 'guest-get-osinfo':
-        return {'id': 'solaris', 'version-id': '11.4.90', 'name': 'Oracle Solaris',
+        return {'id': 'solaris', 'version-id': '10' if os.uname().release == '5.10' else '11.4.90', 'name': 'Oracle Solaris',
                 'kernel-version': os.uname().version, 'kernel-release': os.uname().release,
-                'machine': 'x86_64', 'pretty-name': 'Oracle Solaris 11.4.90 CBE'}
+                'machine': 'x86_64', 'pretty-name': 'Oracle Solaris 10' if os.uname().release == '5.10' else 'Oracle Solaris 11.4.90 CBE'}
     if cmd == 'guest-get-time':
         return time.time_ns()
     if cmd == 'guest-set-time':
@@ -110,7 +110,7 @@ def invoke(cmd, args):
 
 
 def main():
-    if os.uname().version != '11.4.90.212.0':
+    if os.uname().version != '11.4.90.212.0' and os.uname().release != '5.10':
         raise SystemExit('Unsupported Solaris release')
     Path('/var/run/ablestack-transfer').mkdir(mode=0o700, exist_ok=True)
     boot = Path('/var/run/ablestack-boot-id')
