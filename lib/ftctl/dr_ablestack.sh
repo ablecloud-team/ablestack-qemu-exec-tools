@@ -2909,6 +2909,18 @@ ftctl_dr_ablestack_initialize_source_baselines() {
   done < <(ftctl_dr_ablestack_disk_rows "${disk_map}")
 }
 
+# A capacity wait must precede the transfer journal. A leftover journal is
+# evidence of a possible partial write and correctly forces a full seed.
+ftctl_dr_ablestack_check_incremental_capacity() {
+  local disk_map="$1" cycle_type="$2" capacity
+  ftctl_dr_ablestack_cycle_incremental_capable "$cycle_type" || return 0
+  ftctl_dr_ablestack_qcow2_push_provider "$disk_map" && return 0
+  # The shared capacity probe loads nbd on cold hosts. RBD extent copy needs
+  # distinct source and target devices; recheck under the attach lock as usual.
+  capacity="$(ftctl_dr_nbd_capacity_json)" || return 97
+  jq -e '.configured == true and .freeDeviceCount >= 2' <<< "$capacity" >/dev/null || return 97
+}
+
 ftctl_dr_ablestack_acquire_nbd_device() {
   local out_var="${1}" idx dev
   for ((idx=${FTCTL_DR_NBD_DEVICE_START:-16}; idx<=${FTCTL_DR_NBD_DEVICE_END:-31}; idx++)); do
@@ -3208,6 +3220,9 @@ ftctl_dr_ablestack_replication_cycle() {
   fi
   if ftctl_dr_checkpoint_enabled "${profile_file}" && ftctl_dr_ablestack_site_agent_transport_load "${disk_map}"; then
     disk_shape_journal="$(dirname "$(ftctl_dr_checkpoint_pending_path "${plan}")")/disk-shape-transfer.json"
+    if [[ ! -f "$disk_shape_journal" ]]; then
+      ftctl_dr_ablestack_check_incremental_capacity "$disk_map" "$normalized_cycle_type" || return $?
+    fi
     disk_shape_epoch="$(awk -F= '$1=="epoch" {print $2}' <<< "${dr_write_snapshot:-}")"
     disk_shape_epoch="${disk_shape_epoch:-0}"
     shape_state="$(python3 "${BASH_SOURCE[0]%/*}/dr_disk_shape.py" begin "${disk_map}" "${disk_shape_journal}" \
@@ -3218,8 +3233,12 @@ ftctl_dr_ablestack_replication_cycle() {
     fi
   fi
   if [[ "${shape_state}" == "reseed" ]]; then
+    local requested_mode=FULL_SEED
+    if ftctl_dr_ablestack_cycle_incremental_capable "$normalized_cycle_type"; then
+      requested_mode=CBT_INCREMENTAL
+    fi
     ftctl_dr_ablestack_full_seed_once "${plan}" "${cycle_run}" "${profile_file}" "${disk_map}" \
-      "${manifest_path}" "${checkpoint_path}" FULL_SEED FULL_SEED incomplete_disk_set "${sequence}" || return $?
+      "${manifest_path}" "${checkpoint_path}" "$requested_mode" FULL_SEED incomplete_disk_set "${sequence}" || return $?
   elif ftctl_dr_ablestack_cycle_incremental_capable "${normalized_cycle_type}" &&
      { ftctl_dr_ablestack_site_agent_transport_load "${disk_map}" 2>/dev/null ||
        ftctl_dr_ablestack_remote_transport_load "${disk_map}" 2>/dev/null; }; then
