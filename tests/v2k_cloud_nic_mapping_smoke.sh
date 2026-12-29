@@ -173,7 +173,7 @@ static_cfg="$(v2k_cloud_target_required_config_json "$static_manifest")"
 v2k_cloud_target_nic_request_params_json "$static_cfg" | jq -e '
   .["iptonetworklist[0].ip"] == "10.1.1.210" and
   .["iptonetworklist[0].networkid"] == "network-b" and
-  (has("iptonetworklist[1].ip") | not)
+  .["iptonetworklist[1].ip"] == "10.1.1.211"
 ' >/dev/null
 
 actual_static_vm='{"nic":[
@@ -184,9 +184,10 @@ v2k_cloud_target_verify_vm_nics_json "$static_cfg" "$actual_static_vm" | jq -e '
 wrong_ip_vm="$(jq '.nic[0].ipaddress = "10.1.1.250"' <<<"$actual_static_vm")"
 v2k_cloud_target_verify_vm_nics_json "$static_cfg" "$wrong_ip_vm" | jq -e '.matched == false' >/dev/null
 v2k_cloud_target_ensure_manifest_nic_mappings "$static_manifest"
+# The second network still has an explicit managed IP. The first is now L2.
 fixture_network_type=L2
 v2k_cloud_target_prepare_static_ipv4 "$static_manifest" endpoint key secret
-jq -e '.target.cloud.nic_mappings | all(.ipv4 == null)' "$static_manifest" >/dev/null
+jq -e '.target.cloud.nic_mappings | .[0].ipv4 == null and .[1].ipv4 == "10.1.1.211"' "$static_manifest" >/dev/null
 
 inventory_json="$(jq -c '{vm:{nics:.source.vm.nics}}' "${manifest}")"
 choices=$'network-a\tNetwork A\tL2\nnetwork-b\tNetwork B\tL2'

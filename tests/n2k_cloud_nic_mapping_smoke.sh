@@ -103,6 +103,18 @@ jq -e '
   and .["iptonetworklist[1].mac"] == "52:54:00:65:43:20"
 ' <<<"${nic_params}" >/dev/null
 
+# Only the explicitly addressed destination receives an IP, even after resume.
+explicit_manifest="${WORK_DIR}/explicit.json"
+cp "$manifest" "$explicit_manifest"
+N2K_CLOUD_IPV4_BY_NETWORK='{"network-b":"192.0.2.12"}' n2k_cloud_target_apply_manifest_config "$explicit_manifest" ablestack-cloud '{}'
+explicit_cfg="$(n2k_cloud_target_required_config_json "$explicit_manifest")"
+n2k_cloud_target_nic_request_params_json "$explicit_cfg" | jq -e '
+  (has("iptonetworklist[0].ip") | not) and .["iptonetworklist[1].ip"] == "192.0.2.12"
+' >/dev/null
+if N2K_CLOUD_IPV4_BY_NETWORK='{"network-b":"192.0.2.13"}' n2k_cloud_target_apply_manifest_config "$explicit_manifest" ablestack-cloud '{}' 2>/dev/null; then
+  exit 1
+fi
+
 source_params="$(n2k_cloud_target_source_deploy_params_json "${manifest}")"
 deploy_params="$(n2k_cloud_target_deploy_params_json \
   "${cfg}" "root-volume-1" "false" \
@@ -136,6 +148,10 @@ actual_vm='{
 }'
 verification="$(n2k_cloud_target_verify_vm_nics_json "${cfg}" "${actual_vm}")"
 jq -e '.matched == true and (.checks | all(.matched))' <<<"${verification}" >/dev/null
+
+matched_ip_vm="$(jq '.nic[1].ipaddress = "192.0.2.12"' <<<"$actual_vm")"
+n2k_cloud_target_verify_vm_nics_json "$explicit_cfg" "$matched_ip_vm" | jq -e '.matched' >/dev/null
+n2k_cloud_target_verify_vm_nics_json "$explicit_cfg" "$actual_vm" | jq -e '.matched == false' >/dev/null
 
 bad_actual_vm="$(jq '.nic[1].macaddress = "52:54:00:ff:ff:fe"' <<<"${actual_vm}")"
 bad_verification="$(n2k_cloud_target_verify_vm_nics_json "${cfg}" "${bad_actual_vm}")"

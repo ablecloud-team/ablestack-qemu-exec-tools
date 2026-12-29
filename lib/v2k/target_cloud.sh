@@ -98,7 +98,11 @@ v2k_cloud_target_build_nic_mappings_json() {
                 default: ($entry.key == 0)
               }
               | ($selected.ip4Address // $selected.ip4address // "" | ascii_downcase) as $requested
-              | if $requested != "" and $requested != "auto" then . + {explicit_ipv4:true} else . end
+              | if $requested != "" and $requested != "auto" then
+                  if ($requested | split(".") | length == 4 and all(.[]; test("^(0|[1-9][0-9]{0,2})$") and tonumber <= 255))
+                  then . + {explicit_ipv4:true, ipv4:$requested}
+                  else error("Invalid explicit IPv4 for the selected destination network") end
+                else . end
             end
         ]
         | if ((map(.mac) | unique | length) != length) then
