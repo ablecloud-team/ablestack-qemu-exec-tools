@@ -13716,6 +13716,7 @@ ftctl_xcolo_rollback_block_primary_create_failure() {
   ftctl_xcolo_unmap_secondary_runtime_rbd "${vm}" || {
     ftctl_log_event "colo" "block_conversion.rollback.secondary_rbd_unmap" "warn" "${vm}" "" "cause=${reason}"
   }
+  ftctl_xcolo_check_media "$vm" "$(ftctl_state_get "$vm" primary_xml_backup)" before_restore primary || return 1
   "${restore_cmd}" "${vm}" "${reason}" || {
     ftctl_xcolo_end_primary_krbd_shutdown_guard "${vm}" "rollback_restore_failed" || true
     ftctl_state_set "${vm}" \
@@ -14718,6 +14719,34 @@ ftctl_xcolo_validate_cutback_reuse() {
   [[ -n "$current" && "$current" == "$reuse_proof" ]]
 }
 
+# Check before taking down a working primary, then recheck across the cold
+# conversion. Never eject an ISO or assume that the peer mounts the same NFS.
+ftctl_xcolo_check_media() {
+  local vm="$1" xml="$2" stage="$3" side="$4"
+  local helper="${FTCTL_LIB_BASE}/ftctl/xcolo_media.py" expected peer user remote out="" err="" rc=0
+  [[ "${FTCTL_PROFILE_PROVISIONING_BACKEND:-}" == cloud-managed && "${FTCTL_PROFILE_MODE:-}" == ft ]] || return 0
+  [[ "${FTCTL_DRY_RUN:-0}" != 1 ]] || return 0
+  if ! expected="$(timeout 12 python3 "$helper" local "$vm" "$xml" 2>&1)"; then
+    err="${expected:-media_probe_timeout}"
+  elif [[ "$expected" == "[]" ]]; then
+    return 0
+  elif [[ "$side" == primary ]]; then
+    return 0
+  elif ! ftctl_blockcopy_remote_target_host_user peer user; then
+    err="missing_peer"
+  else
+    printf -v remote 'timeout 12 python3 %q peer %q %q' "$helper" "$vm" "$expected"
+    if ftctl_blockcopy_remote_exec "$peer" "$user" out err rc "$remote" && [[ "$rc" == 0 ]]; then
+      ftctl_log_event colo xcolo.media_check ok "$vm" "" "phase=$stage side=$side pool=${out:-unchanged}"
+      return 0
+    fi
+    err="${err:-peer_media_unavailable}"
+  fi
+  ftctl_log_event colo xcolo.media_check fail "$vm" "" "phase=$stage side=$side error=$(ftctl_xcolo_compact_log_value "$err")"
+  ftctl_state_set "$vm" "last_error=xcolo_media_unavailable:$stage:$side"
+  return 1
+}
+
 ftctl_xcolo_execute_block_cold_conversion() {
   local vm="${1-}"
   local primary_generated_xml standby_generated_xml primary_source secondary_dest
@@ -14757,6 +14786,7 @@ ftctl_xcolo_execute_block_cold_conversion() {
     ftctl_state_set "${vm}" "xcolo_live_primary_attached=yes" "conversion_stage=live_primary_attached"
     ftctl_xcolo_live_primary_graph "${vm}" resume "${disk_plan}" || return 1
   else
+    ftctl_xcolo_check_media "$vm" "$primary_generated_xml" before_shutdown both || return 1
     ftctl_xcolo_begin_primary_krbd_shutdown_guard "${vm}" "${primary_generated_xml}" "before_primary_shutdown" || {
       local guard_error
       guard_error="$(ftctl_state_get "${vm}" "last_error" 2>/dev/null || true)"
@@ -15095,7 +15125,9 @@ ftctl_xcolo_execute_block_cold_conversion() {
 
       ftctl_log_event "colo" "block_conversion.primary_create" "ok" "${vm}" "" \
         "path=${primary_generated_xml} generation=${bootstrap_attempt}"
-      if ! ftctl_xcolo_start_primary_generated_async "${vm}" "${primary_generated_xml}" primary_create_handle; then
+      if ! ftctl_xcolo_check_media "$vm" "$primary_generated_xml" before_create both; then
+        bootstrap_error="xcolo_media_unavailable:before_create"
+      elif ! ftctl_xcolo_start_primary_generated_async "${vm}" "${primary_generated_xml}" primary_create_handle; then
         bootstrap_error="xcolo_block_primary_create_failed"
         ftctl_log_event "colo" "block_conversion.primary_create" "fail" "${vm}" "" \
           "path=${primary_generated_xml} generation=${bootstrap_attempt}"
@@ -15117,7 +15149,9 @@ ftctl_xcolo_execute_block_cold_conversion() {
           else
             ftctl_log_event "colo" "block_conversion.secondary_create" "ok" "${vm}" "" \
               "path=${standby_generated_xml} generation=${bootstrap_attempt}"
-            if ! ftctl_standby_activate "${vm}"; then
+            if ! ftctl_xcolo_check_media "$vm" "$standby_generated_xml" before_standby both; then
+              bootstrap_error="xcolo_media_unavailable:before_standby"
+            elif ! ftctl_standby_activate "${vm}"; then
               bootstrap_error="xcolo_block_secondary_create_failed"
               ftctl_log_event "colo" "block_conversion.secondary_create" "fail" "${vm}" "" \
                 "path=${standby_generated_xml} generation=${bootstrap_attempt}"
@@ -15143,7 +15177,7 @@ ftctl_xcolo_execute_block_cold_conversion() {
       ftctl_state_set "${vm}" \
         "xcolo_bootstrap_generation_last_error=${bootstrap_error}" \
         "conversion_stage=bootstrap_generation_failed"
-      if (( bootstrap_attempt < bootstrap_max )); then
+      if [[ "$bootstrap_error" != xcolo_media_unavailable:* ]] && (( bootstrap_attempt < bootstrap_max )); then
         ftctl_xcolo_teardown_bootstrap_generation "${vm}" "${primary_create_handle}" "${secondary_vm}" "${bootstrap_error}" "${bootstrap_attempt}" || true
         ftctl_log_event "colo" "bootstrap_generation.retry" "warn" "${vm}" "" \
           "failed_generation=${bootstrap_attempt} next_generation=$((bootstrap_attempt + 1)) reason=${bootstrap_error}"
@@ -17171,6 +17205,20 @@ ftctl_xcolo_recover_promoted_failback_authority() {
     "xcolo_runtime_recovery_required=false" "fencing_state=${fence_state}"
 }
 
+# A planned stop can retire the primary's transient ConfigDrive pool.
+# Derive the expected export from the running, promoted VM only.
+ftctl_xcolo_cutback_media() {
+  local vm="$1" xml="$2" secondary="$3" host="$4" user="$5"
+  local helper="$FTCTL_LIB_BASE/ftctl/xcolo_media.py" request remote out="" err="" rc=0
+  request="$(python3 "$helper" request "$vm" "$xml" "$secondary")" || return 1
+  [[ -n "$request" ]] || return 0
+  printf -v remote 'timeout 12 python3 %q attest %q %q' "$helper" "$vm" "$request"
+  ftctl_blockcopy_remote_exec "$host" "$user" out err rc "$remote" || return 1
+  [[ "$rc" == 0 && -n "$out" ]] || return 1
+  timeout 15 python3 "$helper" restore "$vm" "$out" "$xml" || return 1
+  ftctl_log_event colo xcolo.media_check ok "$vm" "" "phase=before_cutback side=primary"
+}
+
 ftctl_xcolo_failback_live() (
   local vm="${1}" policy="block-ft-live-cutback"
   local secondary generation disk_plan verified primary_xml template original_host peer_host user
@@ -17239,6 +17287,10 @@ ftctl_xcolo_failback_live() (
   ftctl_blockcopy_remote_target_host_user peer_host user || return 1
   ftctl_blockcopy_remote_nbd_host_only "${peer_host}" peer_host || return 1
   [[ "${original_host}" != "${peer_host}" && "${peer_host}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  if ! ftctl_xcolo_cutback_media "$vm" "$primary_xml" "$secondary" "$peer_host" "$user"; then
+    ftctl_xcolo_failback_record_state "$vm" "$policy" prepare-failed colo_failover xcolo_cutback_media_unavailable cutback
+    return 1
+  fi
   # The fenced original lost its nonpersistent local NBD parents.
   if grep -q '/run/ftctl-krbd-' "$template"; then
     local target original fmt other peer_fmt bytes

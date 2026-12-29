@@ -128,9 +128,11 @@ def verify_cold_rollback(store, gen):
     state = store.runtime_state()
     required = dict(active_side="primary", fencing_state="clear", protection_state="error",
                     transport_state="failed", protect_job_state="failed",
-                    last_error="xcolo_primary_create_failed_before_listener",
                     conversion_stage="rollback_after_primary_create_failed",
                     xcolo_primary_restore_graph="clean", xcolo_overlay_generation=gen)
+    require(state.get("last_error") in ("xcolo_primary_create_failed_before_listener",
+                                        "xcolo_media_unavailable:before_create"),
+            "unverified pre-listener failure")
     require(all(state.get(k) == v for k, v in required.items()), "not a verified cold rollback")
     row = store.read(gen)
     require(row and row["role"] == "primary" and not row["retired"] and not row["terminal"]
