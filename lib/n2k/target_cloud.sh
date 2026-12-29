@@ -209,7 +209,19 @@ n2k_cloud_target_apply_manifest_config() {
   if [[ -z "${cloud_json}" ]]; then
     cloud_json="{}"
   fi
-  cloud_compact="$(printf '%s' "${cloud_json}" | jq -c .)"
+  # Keep explicitly requested addresses across the split execution and retries.
+  cloud_compact="$(printf '%s' "${cloud_json}" | jq -c .)" || return 2
+  if [[ -n "${N2K_CLOUD_IPV4_BY_NETWORK:-}" ]]; then
+    cloud_compact="$(jq -c --argjson ips "$N2K_CLOUD_IPV4_BY_NETWORK" \
+      '. + {ipv4_by_network:$ips}' <<<"$cloud_compact")" || return 2
+  fi
+  jq -e --argjson cfg "$cloud_compact" '
+    .target.cloud.ipv4_by_network == null or $cfg.ipv4_by_network == null
+      or .target.cloud.ipv4_by_network == $cfg.ipv4_by_network
+  ' "$manifest" >/dev/null || {
+    echo "Refusing to change recorded N2K IP assignments during resume" >&2
+    return 2
+  }
   tmp="$(mktemp)"
   jq \
     --arg provider "${provider}" \
@@ -256,12 +268,27 @@ n2k_cloud_target_resolve_runtime_json() {
 
 n2k_cloud_target_required_config_json() {
   local manifest="$1"
-  jq -c '
+  # Match by destination network UUID, never by iteration order or guest-reported IP.
+  local requested="${N2K_CLOUD_IPV4_BY_NETWORK:-}"
+  [[ -n "$requested" ]] || requested="$(jq -c '.target.cloud.ipv4_by_network // {}' "$manifest")" || return 2
+  jq -c --argjson requested "$requested" '
+    def valid_ipv4:
+      type == "string" and (split(".") | length == 4 and
+        all(.[]; test("^(0|[1-9][0-9]{0,2})$") and tonumber <= 255));
+    (.target.cloud.nic_mappings // []) as $nics
+    | if ($requested | type) != "object" or
+         ($requested | any(.[]; valid_ipv4 | not)) or
+         ((($requested | keys) - ($nics | map(.network_id))) | length > 0)
+      then error("Invalid N2K IPv4 assignment or unknown destination network")
+      else . end
+    |
     {
       zone_id: (.target.cloud.zone_id // ""),
       service_offering_id: (.target.cloud.service_offering_id // ""),
       network_ids: (.target.cloud.network_ids // []),
-      nic_mappings: (.target.cloud.nic_mappings // []),
+      nic_mappings: ($nics | map(
+        if $requested[.network_id] then . + {ipv4:$requested[.network_id]} else . end
+      )),
       network_fallback: (.target.cloud.network_fallback // {}),
       storage_id: (.target.cloud.storage_id // ""),
       disk_offering_id: (.target.cloud.disk_offering_id // ""),
@@ -279,7 +306,7 @@ n2k_cloud_target_required_config_json() {
 n2k_cloud_target_validate_config() {
   local manifest="$1" runtime_json="$2"
   local cfg endpoint api_key secret_key network_count mapping_count
-  cfg="$(n2k_cloud_target_required_config_json "${manifest}")"
+  cfg="$(n2k_cloud_target_required_config_json "${manifest}")" || return $?
   endpoint="$(jq -r '.endpoint // ""' <<<"${runtime_json}")"
   api_key="$(jq -r '.api_key // ""' <<<"${runtime_json}")"
   secret_key="$(jq -r '.secret_key // ""' <<<"${runtime_json}")"
@@ -669,6 +696,9 @@ n2k_cloud_target_nic_request_params_json() {
           ("iptonetworklist[" + ($entry.key | tostring) + "].mac"):
             ($entry.value.mac | tostring | ascii_downcase)
         } else {} end)
+      + (if $entry.value.ipv4 then {
+          ("iptonetworklist[" + ($entry.key | tostring) + "].ip"): $entry.value.ipv4
+        } else {} end)
     )
   ' <<<"${cfg}"
 }
@@ -985,7 +1015,7 @@ n2k_cloud_target_resolve_file_storage_for_manifest() {
   endpoint="$(jq -r '.endpoint // ""' <<<"${runtime}")"
   api_key="$(jq -r '.api_key // ""' <<<"${runtime}")"
   secret_key="$(jq -r '.secret_key // ""' <<<"${runtime}")"
-  cfg="$(n2k_cloud_target_required_config_json "${manifest}")"
+  cfg="$(n2k_cloud_target_required_config_json "${manifest}")" || return $?
   storage_id="$(jq -r '.storage_id // ""' <<<"${cfg}")"
   n2k_cloud_require_credentials "${endpoint}" "${api_key}" "${secret_key}" || return $?
   pool_json="$(n2k_cloud_target_storage_pool_json "${endpoint}" "${api_key}" "${secret_key}" "${storage_id}")" || return $?
@@ -1135,6 +1165,7 @@ n2k_cloud_target_verify_vm_nics_json() {
               source_key: $wanted.source_key,
               network_id: $wanted.network_id,
               expected_mac: ($wanted.mac | ascii_downcase),
+              expected_ipv4: $wanted.ipv4,
               actual: (
                 [
                   $actual[]
@@ -1148,6 +1179,7 @@ n2k_cloud_target_verify_vm_nics_json() {
           | . + {
               matched: (
                 .actual != null
+                and (.expected_ipv4 == null or .actual.ipaddress == .expected_ipv4)
                 and ((.actual.macaddress // "") | tostring | ascii_downcase) ==
                   .expected_mac
                 and (
@@ -1418,7 +1450,7 @@ n2k_cloud_target_cutover_impl() {
   n2k_guest_config_frozen_options "$manifest" || return $?
   n2k_controller_resume_check "$manifest" || return $?
   n2k_controller_check_target "$manifest" "$endpoint" "$api_key" "$secret_key" || return $?
-  cfg="$(n2k_cloud_target_required_config_json "${manifest}")"
+  cfg="$(n2k_cloud_target_required_config_json "${manifest}")" || return $?
   n2k_cloud_target_validate_config "${manifest}" "${runtime}" || return $?
 
   if jq -e '(.target.guest_configuration_plan.version==1 or .target.guest_configuration_plan.version==2) and ((.runtime.cloud.checkpoint.vm_id // "")!="")' "$manifest" >/dev/null; then
