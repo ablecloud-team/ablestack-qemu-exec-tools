@@ -2667,7 +2667,7 @@ import sys
 session_path, artifacts_dir, state_path, now, artifact_spec_path, checkpoint_tool = sys.argv[1:7]
 sys.path.insert(0, os.path.dirname(checkpoint_tool))
 from dr_export_ownership import backing_identity, backing_matches, BackingChanged
-from dr_rbd_snapshot import RbdSnapshot, SnapshotOwnershipError, metadata_key, owner as snapshot_owner
+from dr_rbd_snapshot import RbdSnapshot, SnapshotOwnershipError, metadata_key, owner as snapshot_owner, prepare_test_clone
 with open(session_path, "r", encoding="utf-8") as fh:
     session = json.load(fh)
 try:
@@ -2918,7 +2918,14 @@ else:
                     check_lease()
                     subprocess.run(["rbd", "clone", snap_spec, clone_spec], check=True)
                     records[-1]["backingIdentity"] = backing_identity(f"rbd:{clone_spec}")
-                    records[-1]["state"] = "CREATED"
+                # The clone pins its seal. Copying data must not hold the
+                # checkpoint publication lock or delay the next replication.
+                try:
+                    prepare_test_clone(source_rbd, clone_spec, snapshot,
+                                       source_identity, records[-1]["backingIdentity"])
+                except SnapshotOwnershipError as exc:
+                    fail(46, f"DR_TEST_MATERIALIZATION_FAILED: {exc}")
+                records[-1]["state"] = "CREATED"
             except CheckpointError as exc:
                 fail(46, str(exc) if ":" in str(exc) else f"{exc}: checkpoint lease validation failed")
             except (SnapshotOwnershipError, subprocess.CalledProcessError) as exc:
